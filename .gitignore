@@ -4,6 +4,37 @@
 /data/
 example_files/
 
+# Real photos kept beside the code for checking things by hand: where and
+# when they were taken travels inside them.
+/shoebox-samples/
+
+# And, as a second line of defence wherever a photo ends up in the tree:
+# photo, video and sidecar files of every kind a camera, a phone or Apple
+# Photos writes, in any letter case (git matches case-sensitively on a
+# case-sensitive file system). Tests generate their images, so nothing here
+# should ever need committing; an exception would be added below with "!"
+# and a reason, after review.
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[hH][eE][iI][cC]
+*.[hH][eE][iI][fF]
+*.[aA][vV][iI][fF]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[dD][nN][gG]
+*.[cC][rR][23]
+*.[cC][rR][wW]
+*.[nN][eE][fF]
+*.[aA][rR][wW]
+*.[oO][rR][fF]
+*.[rR][aA][fF]
+*.[rR][wW]2
+*.[mM][oO][vV]
+*.[mM][pP]4
+*.[mM]4[vV]
+*.[xX][mM][pP]
+*.[aA][aA][eE]
+
 # Session output: renders, captured diffs, inspected images.
 .scratch/
 

@@ -1,6 +1,6 @@
 # Shoebox — plan
 
-Shoebox is a self-hosted photo album: albums and collections, photo indexes, slideshows, users
+Shoebox is a self-hosted photo album: albums within albums, photo indexes, slideshows, users
 and groups, passkey and password sign-in, four kinds of album visibility, and photo metadata
 stripped from the images and shown only to whoever is allowed to see it. It is named after
 where most people's photos actually lived for decades.
@@ -332,11 +332,17 @@ a portrait matte, and an HDR gain map.
   EXIF, XMP and IPTC tags, which our EXIF parser reads natively (EXIF *is* TIFF). Location is
   deliberately included: Shoebox needs it to be able to grant it, and it is stripped from every
   file Shoebox serves either way. "Export Unmodified Original" also works, but loses the edits.
+- **"Export Unmodified Original"** writes, for each photo, the original HEIC, an `.xmp` sidecar
+  when "Export IPTC as XMP" is ticked (title, caption, keywords), and for a Live Photo its
+  `.mov`. The importer reads the sidecar and lets it take precedence over the metadata embedded
+  in the photo, since it is the newer of the two; it pairs files by name. The `.mov` is set
+  aside for now — a Live Photo is imported as its still — and the importer says how many it
+  set aside, rather than dropping them silently.
 - **Later: a PhotoKit helper** (Swift, with the user's permission prompt) that imports a named
   album straight from the library, with no export step.
 
 **Topic folders** map naturally to albums: `shoebox import` proposes one album per folder,
-titled after it, and nested folders as collections. Proposals are reviewed before anything is
+titled after it, and nested folders as albums within albums. Proposals are reviewed before anything is
 published, because a folder name can say more than its owner meant to show ("Home — 12 Elm
 St"), and an album title is shown to every visitor.
 
@@ -391,9 +397,37 @@ fetched by anyone who can see it through any album; its metadata is shown only b
 the album it is being viewed in, so adding a photo to a public album never quietly exposes the
 location granted in a private one.
 
-**Collections:** albums can be grouped (a collection per year, or "Travels"), and collections
-nested, so the home page of a collection spanning decades is a few dozen entries rather than
-a few hundred.
+### Albums within albums
+
+"Trip to Melbourne" holds "Day 1", "Day 2", …; "2019" holds that year's trips. An album holds
+photos, other albums, or both — the trip can have its own highlights *and* its days — so
+there is one idea, not two: no separate "collection" that groups albums but cannot hold a
+photo.
+
+- **A tree.** Each album sits in at most one parent; a photo can still be in any number of
+  albums. Moving an album refuses to create a loop. The depth is unlimited, though a page
+  never shows more than one level of albums at a time.
+- **Pages.** An album's page shows its own photos, then the albums inside it as cards, with a
+  breadcrumb (Trip to Melbourne › Day 2) above. An album can instead show its sub-albums as
+  **sections of one index** — a heading per day and that day's photos beneath — which is how a
+  trip reads best. Dates and photo counts on a card cover everything inside it.
+- **Slideshows** of an album can include its sub-albums, in order, each introduced by a title
+  slide ("Day 2 — Great Ocean Road"). That needs a title-slide type in Clack: a slide is
+  already modelled as a typed media item, so it is an addition, not a rework.
+- **Access is inherited by default.** A new sub-album's access is "same as its parent", and
+  stays in step when the parent's changes. Any album can instead have grants of its own:
+  - *narrower* than its parent (one private day in a public trip): visitors who can see the
+    trip simply don't see that day;
+  - *wider* than its parent (one public day of a private trip): allowed, because "share just
+    this day" is a real wish, but the admin is warned that visitors to it cannot see the album
+    it is in. Those visitors see it where its nearest visible ancestor would be — on the home
+    page, if none is — and the breadcrumb shows only the albums they may see. A visitor never
+    learns that an album they can't see exists, not even its name.
+- **Metadata grants follow the same rule**, since they are part of an album's grants.
+- **Moving an album that inherits changes who can see it.** Before a move takes effect, the
+  admin is shown the change ("visible to: everyone → only the Family group") and confirms it.
+- **The access-control matrix test** (see [Reviews](#reviews)) covers the tree: inheritance,
+  narrower and wider overrides, a wider album under a hidden one, and moves.
 
 **Users and groups:** many-to-many. A user is a site admin or not; finer roles (an editor who
 can upload but not manage users) can be added later as capabilities on the same model.
@@ -596,7 +630,8 @@ the one before:
 3. **Access control is tested as a matrix, and deny is the default.** Every route is
    registered with an access policy, and registering one without a policy fails the build. A
    generated test walks every route × every kind of visitor (anonymous, link holder, password
-   holder, user with and without a grant, group member, admin) × every album mode, and checks
+   holder, user with and without a grant, group member, admin) × every album mode, at the top
+   level and nested under albums with inherited, narrower and wider access, and checks
    both the response and that no metadata of a class not granted appears in it.
 4. **Parsers are fuzzed continuously**: EXIF, XMP, IPTC, JPEG/PNG/WebP segment walking, ICC,
    CBOR/COSE, theme and manifest files. Crashes found become regression tests.
@@ -648,8 +683,8 @@ brought up to date.
 - HEIC through macOS, TIFF from Photos exports, albums proposed from topic folders.
 - `shoebox import` from a directory tree, built for the whole collection from the start: parallel,
   resumable, duplicate-aware, with progress; the local whole-collection parser check.
-- Public albums only; collections; home, paged index, photo page, slideshow; site themes; all
-  of it run locally.
+- Public albums only; albums within albums; home, paged index, photo page, slideshow; site
+  themes; all of it run locally.
 
 **3 — Accounts and access**
 - WebAuthn, passwords with TOTP, invitations, recovery codes, sessions, step-up, throttling,
@@ -689,6 +724,7 @@ brought up to date.
 | first deployment | locally, for testing | [Deployment](#deployment) |
 | scale | a handful of users; a few albums of ~100 photos first, a collection of 125,000+ eventually | [A collection that starts in 1999](#a-collection-that-starts-in-1999) |
 | sources | topic folders and Apple Photos, mostly JPEG and HEIC | [HEIC, and Apple Photos](#heic-and-apple-photos) |
+| albums within albums | one kind of album, holding photos, albums or both; access inherited by default | [Albums within albums](#albums-within-albums) |
 
 Still to be settled by measurement rather than preference: the SQLite driver (phase 2), whether
 `tsgo` replaces the `typescript` package (phase 0), whether HEIC needs the Swift helper
