@@ -321,6 +321,28 @@ a portrait matte, and an HDR gain map.
   `shoebox import`, until a server-side decoder is chosen (an external `heif-convert`, configured
   by the operator, who then owns its licence questions).
 
+**Verified on real photos (phase 0, 42 iPhone HEICs and 44 JPEGs).** Recorded here as
+structure only; nothing from the files is committed.
+
+- **Rotation is the EXIF tag.** No file used HEIF's `irot`; portraits are landscape pixels with
+  EXIF orientation 6. Both are honoured, and never both at once.
+- **The profiles are not simple.** Every HEIC is "Adaptive HDR" with an ICC v4 lookup-table
+  profile and a gain map; 33 JPEGs carry Apple's "Wide Color Sharing Profile", also a v4
+  lookup-table profile; 11 JPEGs have no profile and are, as browsers assume, sRGB. So on a
+  Mac, ColorSync (through `sips -m`) converts anything that is not sRGB, Display P3 or another
+  matrix-and-curve profile into Display P3 at import; simple profiles are kept as they are,
+  since converting sRGB into the wider space at 8 bits invites banding. An ICC v4 lookup-table
+  evaluator of our own is the later route for a server that is not a Mac.
+- **`sips` is enough; the Swift helper is not needed.** It decodes HEIC to a TIFF at full size
+  and full (8-bit) depth, with a Display P3 matrix profile and the sRGB tone curve, and leaves
+  the orientation for us to apply. It drops the gain map, so photos are standard range for
+  now.
+- **What the stripper must drop, in practice:** GPS with altitude, speed, accuracy and the
+  direction the camera faced; Apple maker notes with unique photo and Live Photo identifiers;
+  the device model; Photographic Styles data; skin and person segmentation mattes; gain maps
+  (MPF in JPEG, auxiliary images in HEIC). The `.xmp` sidecars hold location and time too, and
+  are as sensitive as the photos.
+
 **Apple Photos** is read through an export, not its library:
 
 - **Not the library database.** A Photos library is a package around an undocumented SQLite
@@ -728,7 +750,7 @@ brought up to date.
 
 Still to be settled by measurement rather than preference: the SQLite driver (phase 2), whether
 `tsgo` replaces the `typescript` package (phase 0), whether HEIC needs the Swift helper
-(phase 0), and whether we write our own JPEG encoder (phase 5).
+(phase 0: it does not), and whether we write our own JPEG encoder (phase 5).
 
 ## Not planned
 
