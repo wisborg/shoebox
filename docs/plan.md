@@ -193,7 +193,7 @@ data/
 Clack's design — embedding, progression, sizing and the full-size view, image loading,
 metadata display, accessibility, and the theme format with its built-in themes — is in
 [Clack's plan](https://github.com/wisborg/clack/blob/main/docs/plan.md) (locally,
-`../clack/docs/plan.md`). Shoebox relies on four things from it:
+`../clack/docs/plan.md`). Shoebox relies on five things from it:
 
 - **The manifest format**, which Shoebox produces per album *and per visitor*: it contains only
   the photos and the metadata classes that visitor's grants allow.
@@ -201,6 +201,8 @@ metadata display, accessibility, and the theme format with its built-in themes �
   from an image file, which is what makes Shoebox's stripping meaningful.
 - **Works under Shoebox's strict Content-Security-Policy** with no exceptions.
 - **The theme format**, which Shoebox extends rather than duplicates.
+- **The index, `<clack-index>`**, which lays out an album's photos as a justified grid or a
+  contact sheet from the theme, and opens the slideshow at the photo chosen.
 
 ### Shoebox extends the theme format
 
@@ -219,10 +221,12 @@ site versions of Clack's five built-in themes.
 - **Home:** the albums this visitor may see, as cards — cover photo, title, date range,
   photo count — in a responsive grid. Unlisted albums are never listed (except to admins).
 - **Album index:** every photo in a **justified grid** (rows of equal height, each photo in its
-  own aspect ratio, filling the width — the layout serious photo sites use). It is done in CSS
-  alone (`flex-grow` proportional to aspect ratio), so it needs no script and never reflows,
-  with lazy loading, `srcset`, and ThumbHash placeholders. Title, description, and a
-  "Slideshow" entry point.
+  own aspect ratio, filling the width — the layout serious photo sites use) or, with the
+  Contact sheet theme, as strips of film. Clack's `<clack-index>` draws it (decided
+  2026-11-01), so the index and the slideshow share one theme and one implementation of
+  `srcset`, lazy loading and ThumbHash placeholders. Shoebox sends it as plain links to each
+  photo's page, which is a complete index without script, styled as a simple grid by
+  Shoebox's own stylesheet. Title, description, and a "Slideshow" entry point.
 - **Photo page:** each photo has a permanent URL showing it large, with caption, the metadata
   this visitor may see, and previous/next — complete without script. The slideshow enhances
   this page rather than replacing it, and keeps the URL in step.
@@ -735,6 +739,7 @@ brought up to date.
 | question | decision | where it shows |
 |---|---|---|
 | names | Shoebox (the album), Clack (the slideshow, `<clack-show>`) | everywhere |
+| album index | drawn by Clack's `<clack-index>`, from the theme; plain links without script | [Pages](#pages) |
 | languages | Go for Shoebox; TypeScript, no runtime dependencies, for Clack | [Decision 1](#decision-1-languages) |
 | toolchain | no Node: esbuild via Go, tsgo, our own WebDriver client | [Decision 2](#decision-2-build-and-test-tooling--no-node) |
 | licence | Apache-2.0, both repositories | [Repositories](#repositories) |
