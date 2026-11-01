@@ -193,7 +193,7 @@ data/
 Clack's design — embedding, progression, sizing and the full-size view, image loading,
 metadata display, accessibility, and the theme format with its built-in themes — is in
 [Clack's plan](https://github.com/wisborg/clack/blob/main/docs/plan.md) (locally,
-`../clack/docs/plan.md`). Shoebox relies on five things from it:
+`../clack/docs/plan.md`). Shoebox relies on six things from it:
 
 - **The manifest format**, which Shoebox produces per album *and per visitor*: it contains only
   the photos and the metadata classes that visitor's grants allow.
@@ -202,7 +202,11 @@ metadata display, accessibility, and the theme format with its built-in themes �
 - **Works under Shoebox's strict Content-Security-Policy** with no exceptions.
 - **The theme format**, which Shoebox extends rather than duplicates.
 - **The index, `<clack-index>`**, which lays out an album's photos as a justified grid or a
-  contact sheet from the theme, and opens the slideshow at the photo chosen.
+  contact sheet from the theme, opens the slideshow at the photo chosen, and can show an
+  album's sub-albums as sections (a heading for each, its photos beneath). It enhances the
+  index Shoebox sends in place, without moving it (see [Pages](#pages)).
+- **Title slides**, a slide type of its own, to introduce each sub-album in a slideshow that
+  takes them in.
 
 ### Shoebox extends the theme format
 
@@ -218,15 +222,21 @@ site versions of Clack's five built-in themes.
 
 ### Pages
 
-- **Home:** the albums this visitor may see, as cards — cover photo, title, date range,
-  photo count — in a responsive grid. Unlisted albums are never listed (except to admins).
+- **Home:** this visitor's top-level albums — those they may see that have no album above
+  them they may also see — as cards: cover photo, title, date range, photo count, in a
+  responsive grid. Sub-albums appear inside their albums, not here. Unlisted albums are never
+  listed (except to admins).
 - **Album index:** every photo in a **justified grid** (rows of equal height, each photo in its
   own aspect ratio, filling the width — the layout serious photo sites use) or, with the
   Contact sheet theme, as strips of film. Clack's `<clack-index>` draws it (decided
   2026-11-01), so the index and the slideshow share one theme and one implementation of
-  `srcset`, lazy loading and ThumbHash placeholders. Shoebox sends it as plain links to each
-  photo's page, which is a complete index without script, styled as a simple grid by
-  Shoebox's own stylesheet. Title, description, and a "Slideshow" entry point.
+  `srcset`, lazy loading and ThumbHash placeholders. Shoebox sends it as links to each
+  photo's page, already laid out as the justified grid by its own stylesheet — in CSS alone
+  (`flex-grow` in proportion to each photo's shape, every box sized before its photo
+  arrives), from the same theme tokens — so the index is complete and in its final place
+  without script. `<clack-index>` then enhances it in place, with the same rows, so nothing
+  moves when the script runs and a visitor returning with Back lands where they were. Title,
+  description, and a "Slideshow" entry point.
 - **Photo page:** each photo has a permanent URL showing it large, with caption, the metadata
   this visitor may see, and previous/next — complete without script. The slideshow enhances
   this page rather than replacing it, and keeps the URL in step.
@@ -251,14 +261,19 @@ For each photo:
    Into the database, as structured fields plus the raw blocks for later.
 3. **Apply orientation.** Browsers rotate by the EXIF orientation tag; once that tag is
    stripped, an unrotated portrait shows sideways. The pixels are rotated before anything else.
-4. **Keep the colour profile.** The ICC profile is the one piece of metadata that must survive:
-   without it, a Display P3 or Adobe RGB photo shows washed out or oversaturated. Renditions
-   carry the source profile; resizing is done in linear light using that profile's tone curve
-   (gamma-correct downscaling — the difference between crisp and muddy fine detail).
+4. **Keep the colour.** The ICC profile is the one piece of metadata that must survive:
+   without it, a Display P3 or Adobe RGB photo shows washed out or oversaturated. A simple
+   profile (a matrix and tone curves, as sRGB, Display P3 and Adobe RGB are) is kept as it is.
+   A lookup-table profile (ICC v4, as on every iPhone photo checked in phase 0) is converted
+   to Display P3 at import, keeping the colours and replacing the profile: browsers and our
+   resampler both need the simple kind. Renditions carry the resulting profile; resizing is
+   done in linear light using its tone curve (gamma-correct downscaling — the difference
+   between crisp and muddy fine detail).
 5. **Make renditions** at a ladder of widths (320 … 3840) with a high-quality Lanczos filter we
    write, and a light post-resize sharpen. Every rendition is a newly encoded image, so it
    carries no metadata by construction.
-6. **Make the full-size file by stripping, not re-encoding.** The JPEG is rewritten segment by
+6. **Make the full-size file by stripping, not re-encoding**, where the photo's profile is
+   kept (step 4). The JPEG is rewritten segment by
    segment, keeping only an allow-list (image data, tables, the ICC profile, the Adobe colour
    transform marker) and dropping everything else — EXIF, GPS, XMP, IPTC, maker notes (which
    hold serial numbers), embedded thumbnails (which can show the photo *before* it was cropped),
@@ -269,7 +284,8 @@ For each photo:
    gets a **new** EXIF block that we write, holding the orientation tag and nothing else — it
    reveals nothing, and browsers honour it. (Rotating the JPEG losslessly instead, as
    `jpegtran` does, means rewriting its compressed blocks; worth doing only if we write our own
-   JPEG codec anyway.)
+   JPEG codec anyway.) A photo whose colour had to be converted, and every HEIC, gets a
+   high-quality JPEG instead (below); each photo records which kind of full-size file it has.
 7. **The original is not kept.** The stripped full-size file holds every pixel of the original
    and its colour profile, and the metadata is in the database, so nothing Shoebox needs is lost:
    renditions can be regenerated from it later with a better resampler or encoder. What *is*
@@ -311,12 +327,12 @@ a portrait matte, and an HDR gain map.
 - **The decoding is the operating system's.** HEVC is a very large codec, and it is covered by
   patent pools; writing a decoder, or bundling one (libde265, via libheif), would put licence
   questions into an Apache-2.0 project that we cannot answer cheaply. macOS ships a licensed
-  decoder. `shoebox import`, run on a Mac, asks the system to decode each HEIC losslessly into a
-  temporary TIFF with its colour profile — first with Apple's `sips`, and if that loses bit depth
-  or the profile, through a small Swift helper using ImageIO directly. Both are Apple's own, not
-  a third party's. From the decoded pixels on, the photo goes through the same pipeline as any
-  other.
-- **The full-size file is a high-quality JPEG** (4:4:4, high quality, the source's profile).
+  decoder. `shoebox import`, run on a Mac, asks the system to decode each HEIC into a temporary
+  TIFF with Apple's own `sips`, converting a lookup-table profile to Display P3 on the way
+  (step 4). Phase 0 found `sips` enough: full size, full depth, the colour kept (see below).
+  From the decoded pixels on, the photo goes through the same pipeline as any other.
+- **The full-size file is a high-quality JPEG** (4:4:4, high quality, in Display P3 or the
+  source's own simple profile).
   Only Safari displays HEIC, so serving the stripped HEIC would leave everyone else without a
   full-size view. This is the one case where the full-size file is not the original bytes
   stripped, and each photo records which kind it has. With originals not kept, the HEIC itself
@@ -436,10 +452,17 @@ photo.
 - **Pages.** An album's page shows its own photos, then the albums inside it as cards, with a
   breadcrumb (Trip to Melbourne › Day 2) above. An album can instead show its sub-albums as
   **sections of one index** — a heading per day and that day's photos beneath — which is how a
-  trip reads best. Dates and photo counts on a card cover everything inside it.
+  trip reads best. Dates and photo counts on a card cover everything inside it **that this
+  visitor may see**: worked out per visitor, so a hidden day neither adds to the count nor
+  stretches the dates.
 - **Slideshows** of an album can include its sub-albums, in order, each introduced by a title
   slide ("Day 2 — Great Ocean Road"). That needs a title-slide type in Clack: a slide is
   already modelled as a typed media item, so it is an addition, not a rework.
+- **A combined view judges each photo by the album it comes from.** In an index with
+  sections, or a slideshow that takes in sub-albums, each sub-album's photos appear only if the
+  visitor may see that sub-album, and with only the metadata *its* grants allow (and none of a
+  class hidden in it); each photo links to its page in that sub-album. Otherwise a day kept
+  narrower so as not to show where the house is would show it through the trip.
 - **Access is inherited by default.** A new sub-album's access is "same as its parent", and
   stays in step when the parent's changes. Any album can instead have grants of its own:
   - *narrower* than its parent (one private day in a public trip): visitors who can see the
@@ -450,10 +473,15 @@ photo.
     page, if none is — and the breadcrumb shows only the albums they may see. A visitor never
     learns that an album they can't see exists, not even its name.
 - **Metadata grants follow the same rule**, since they are part of an album's grants.
-- **Moving an album that inherits changes who can see it.** Before a move takes effect, the
-  admin is shown the change ("visible to: everyone → only the Family group") and confirms it.
+- **Any change that changes who sees what is confirmed.** Before an album is moved, or an
+  album's grants change, the admin is shown what changes for it and for every album that
+  inherits from it ("2019 and the 14 albums in it: visible to only the Family group →
+  everyone; location: Family → everyone"), and confirms it. Widening a parent's access is
+  the quickest way to publish many albums at once, so it is never silent.
 - **The access-control matrix test** (see [Reviews](#reviews)) covers the tree: inheritance,
-  narrower and wider overrides, a wider album under a hidden one, and moves.
+  narrower and wider overrides, a wider album under a hidden one, moves and changes to a
+  parent's grants, combined views of a parent and its sub-albums, and card counts and dates
+  per visitor.
 
 **Users and groups:** many-to-many. A user is a site admin or not; finer roles (an editor who
 can upload but not manage users) can be added later as capabilities on the same model.
@@ -686,9 +714,11 @@ brought up to date.
 - Verify the Node-free toolchain: esbuild through Go, tsgo, the WebDriver harness on all three
   engines.
 - Verify the HEIC path on real iPhone photos: does `sips` keep the colour profile and bit
-  depth, and does it apply `irot`/`imir` or leave them to us? Does a Photos TIFF export carry
-  title, caption, keywords and location where we expect them? The answers decide whether the
-  Swift helper is needed. Nothing from these files is committed.
+  depth, and does it apply `irot`/`imir` or leave them to us? *(done: `sips` is enough, with
+  lookup-table profiles converted to Display P3; see [HEIC, and Apple
+  Photos](#heic-and-apple-photos))* Does a Photos TIFF export carry title, caption, keywords
+  and location where we expect them? *(still to check, with an export from the user)*
+  Nothing from these files is committed.
 - Design: the visual language and the five themes as static mock-ups with real photographs,
   reviewed on phone, laptop and large screen. Draft theme and manifest schemas.
 

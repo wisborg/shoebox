@@ -9,16 +9,28 @@ example_files/
 /shoebox-samples/
 
 # And, as a second line of defence wherever a photo ends up in the tree:
-# photo, video and sidecar files of every kind a camera, a phone or Apple
-# Photos writes, in any letter case (git matches case-sensitively on a
-# case-sensitive file system). Tests generate their images, so nothing here
-# should ever need committing; an exception would be added below with "!"
-# and a reason, after review.
+# the photo, video and sidecar formats that cameras, phones, Apple Photos and
+# common editors write -- any of which can carry where and when -- in any
+# letter case (git matches case-sensitively on a case-sensitive file system).
+# Screenshots and many exports are PNG, so PNG, WebP and GIF are here too.
+# Tests generate their images, so nothing here should ever need committing;
+# an exception (an icon, say) would be added below with "!" and a reason,
+# after review. A format missing from this list is a bug in it.
 *.[jJ][pP][gG]
 *.[jJ][pP][eE][gG]
+*.[jJ][pP][eE]
+*.[jJ][xX][lL]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
+*.[gG][iI][fF]
+*.[bB][mM][pP]
 *.[hH][eE][iI][cC]
+*.[hH][eE][iI][cC][sS]
 *.[hH][eE][iI][fF]
+*.[hH][iI][fF]
 *.[aA][vV][iI][fF]
+*.[pP][sS][dD]
+*.[pP][sS][bB]
 *.[tT][iI][fF]
 *.[tT][iI][fF][fF]
 *.[dD][nN][gG]
@@ -29,9 +41,21 @@ example_files/
 *.[oO][rR][fF]
 *.[rR][aA][fF]
 *.[rR][wW]2
+*.[pP][eE][fF]
+*.[sS][rR][wW]
+*.[xX]3[fF]
+*.[rR][aA][wW]
 *.[mM][oO][vV]
 *.[mM][pP]4
 *.[mM]4[vV]
+*.3[gG][pP]
+*.[mM][tT][sS]
+*.[mM]2[tT][sS]
+*.[aA][vV][iI]
+*.[mM][kK][vV]
+*.[wW][eE][bB][mM]
+*.[iI][nN][sS][pP]
+*.[iI][nN][sS][vV]
 *.[xX][mM][pP]
 *.[aA][aA][eE]
 

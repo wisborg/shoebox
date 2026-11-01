@@ -1,6 +1,6 @@
 # Shoebox
 
-A self-hosted photo album: albums and collections, photo indexes and slideshows, users and
+A self-hosted photo album: albums within albums, photo indexes and slideshows, users and
 groups, passkey and password sign-in, and four kinds of album visibility — public, unlisted,
 password-protected, and restricted to chosen users and groups.
 
