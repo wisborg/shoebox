@@ -183,3 +183,23 @@ func TestRebuildAlwaysHasAWhitePoint(t *testing.T) {
 		}
 	}
 }
+
+// A named space's profile, made from nothing, is called by its name and
+// read as simple.
+func TestMake(t *testing.T) {
+	for _, name := range []string{"sRGB", "Display P3", "Adobe RGB (1998)"} {
+		b, err := Make(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := Parse(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		curves, ok := p.Simple()
+		c, _ := p.Colorants()
+		if !ok || Name(c, curves) != name {
+			t.Errorf("%s: made, read back as %q", name, Name(c, curves))
+		}
+	}
+}

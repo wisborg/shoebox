@@ -56,6 +56,41 @@ var named = []struct {
 	{"Adobe RGB (1998)", [3][3]float64{{0.6097, 0.3111, 0.0195}, {0.2053, 0.6257, 0.0609}, {0.1492, 0.0632, 0.7446}}, gamma(563.0 / 256)},
 }
 
+// Make makes the profile of a named space ("Display P3", "Adobe RGB
+// (1998)", "sRGB"), as Rebuild would make it of the space's own: for a
+// photo that says its space (a PNG's cICP) and gives no profile of it.
+func Make(name string) ([]byte, error) {
+	for _, n := range named {
+		if n.name != name {
+			continue
+		}
+		xyz := func(v [3]float64) []byte {
+			b := append([]byte("XYZ "), 0, 0, 0, 0)
+			for _, c := range v {
+				b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(c*65536))))
+			}
+			return b
+		}
+		var trc []byte
+		switch c := n.curve.(type) {
+		case SRGBCurve:
+			trc = append([]byte("para"), 0, 0, 0, 0, 0, 3, 0, 0)
+			for _, v := range []float64{2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045} {
+				trc = binary.BigEndian.AppendUint32(trc, uint32(int32(math.Round(v*65536))))
+			}
+		case gamma:
+			trc = append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1)
+			trc = binary.BigEndian.AppendUint16(trc, uint16(math.Round(float64(c)*256)))
+		}
+		p := &Profile{Version: 4, Space: "RGB ", PCS: "XYZ ", Tags: map[string][]byte{
+			"wtpt": d50, "rXYZ": xyz(n.xyz[0]), "gXYZ": xyz(n.xyz[1]), "bXYZ": xyz(n.xyz[2]),
+			"rTRC": trc, "gTRC": trc, "bTRC": trc,
+		}}
+		return Rebuild(p, 4)
+	}
+	return nil, errors.New("icc: no space called " + name)
+}
+
 // Name is what a profile of these primaries and curves is called: a
 // common space's name, if both are that space's, or "RGB". Primaries
 // alone would call BT.709, of sRGB's primaries but another curve, sRGB.
@@ -184,20 +219,22 @@ func exactly(d []byte) ([]byte, bool) {
 	if len(d) < 12 {
 		return nil, false
 	}
-	n := 0
+	// In 64 bits: a count read from the file must not wrap on a 32-bit
+	// machine into a length that passes.
+	var n uint64
 	switch string(d[:4]) {
 	case "XYZ ":
 		n = 20
 	case "curv":
-		n = 12 + 2*int(binary.BigEndian.Uint32(d[8:]))
+		n = 12 + 2*uint64(binary.BigEndian.Uint32(d[8:]))
 	case "para":
 		if fn := int(binary.BigEndian.Uint16(d[8:])); fn < len(paraCounts) {
-			n = 12 + 4*paraCounts[fn]
+			n = 12 + 4*uint64(paraCounts[fn])
 		}
 	case "sf32":
 		n = 8 + 4*9
 	}
-	if n == 0 || n > len(d) {
+	if n == 0 || n > uint64(len(d)) {
 		return nil, false
 	}
 	out := append([]byte{}, d[:n]...)

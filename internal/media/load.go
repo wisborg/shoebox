@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -131,8 +132,13 @@ func load(ctx context.Context, path string) (*photo, error) {
 }
 
 func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
-	if err := checkSize(jpeg.DecodeConfig(bytes.NewReader(b))); err != nil {
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(b))
+	if err := checkSize(cfg, err); err != nil {
 		return nil, err
+	}
+	if cfg.ColorModel == color.CMYKModel {
+		// Go would take CMYK into RGB with no regard to ink: the system's.
+		return throughSips(ctx, b, "jpg")
 	}
 	raw, err := jpegseg.ICC(b)
 	if err != nil {
@@ -141,7 +147,7 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 		// to lose the photo.
 		return throughSips(ctx, b, "jpg")
 	}
-	c, ok := colourOf(raw, "")
+	c, ok := colourOf(matching(raw, cfg.ColorModel), "")
 	if !ok {
 		return throughSips(ctx, b, "jpg")
 	}
@@ -156,7 +162,8 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 // loadPNG reads a PNG. fromSips: it is sips's decoding of a photo, whose
 // colour must be one Go reads by now.
 func loadPNG(ctx context.Context, b []byte, fromSips bool) (*photo, error) {
-	if err := checkSize(png.DecodeConfig(bytes.NewReader(b))); err != nil {
+	cfg, err := png.DecodeConfig(bytes.NewReader(b))
+	if err := checkSize(cfg, err); err != nil {
 		return nil, err
 	}
 	f, err := pngchunk.Read(b)
@@ -164,10 +171,20 @@ func loadPNG(ctx context.Context, b []byte, fromSips bool) (*photo, error) {
 		return nil, err
 	}
 	raw, err := f.ICC()
-	c, ok := colourOf(raw, pngSpace(f.Colour(), raw != nil))
-	if err != nil || !ok {
+	var c colour
+	ok := err == nil
+	if ok {
+		// sips's own PNG carries a cICP beside its profile that agrees
+		// with it, whatever the space; anyone else's is checked.
+		said := ""
+		if !fromSips {
+			said = pngSpace(f.Colour(), raw != nil)
+		}
+		c, ok = colourOf(matching(raw, cfg.ColorModel), said)
+	}
+	if !ok {
 		if fromSips {
-			return nil, errors.New("sips gave colour Shoebox cannot read, though asked for Display P3")
+			return nil, errors.New("sips gave colour Shoebox cannot read")
 		}
 		return throughSips(ctx, b, "png")
 	}
@@ -175,7 +192,30 @@ func loadPNG(ctx context.Context, b []byte, fromSips bool) (*photo, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A photo is opaque, and is served as JPEG, which has no transparency:
+	// what is transparent would show what was under it.
+	if o, ok := img.(interface{ Opaque() bool }); ok && !o.Opaque() {
+		return nil, errors.New("it has transparency, which a photo has not, and a JPEG cannot keep")
+	}
 	return newPhoto(img, c, orientation(f.Exif())), nil
+}
+
+// matching is raw if its colour space is the image's, else nil: a grey
+// profile on a colour image, or an RGB one on a grey image, is passed
+// over, as browsers pass over it.
+func matching(raw []byte, model color.Model) []byte {
+	if raw == nil {
+		return nil
+	}
+	p, err := icc.Parse(raw)
+	if err != nil {
+		return raw // whether it is readable is colourOf's to say
+	}
+	grey := model == color.GrayModel || model == color.Gray16Model
+	if (p.Space == "GRAY") != grey {
+		return nil
+	}
+	return raw
 }
 
 // pngSpace is the space a PNG's colour chunks say it is in, besides its
@@ -216,7 +256,12 @@ func checkSize(c image.Config, err error) error {
 }
 
 func checkPixels(w, h int) error {
-	if w <= 0 || h <= 0 || int64(w)*int64(h) > MaxPixels {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("a size of %d by %d pixels, which is none", w, h)
+	}
+	// Side by side, so that two large sides cannot overflow their product
+	// into one that passes.
+	if w > MaxPixels/h {
 		return fmt.Errorf("%d by %d pixels, more than the %d a photo may be", w, h, MaxPixels)
 	}
 	return nil
@@ -244,7 +289,19 @@ type colour struct {
 func colourOf(raw []byte, said string) (colour, bool) {
 	srgbColour := colour{srgb, srgb, nil, "sRGB", icc.SRGBColorants, nil}
 	if raw == nil {
-		return srgbColour, said == "" || said == "sRGB"
+		switch said {
+		case "", "sRGB":
+			return srgbColour, true
+		case "?":
+			return colour{}, false
+		}
+		// A space said and no profile of it given: its own, made.
+		made, err := icc.Make(said)
+		if err != nil {
+			return colour{}, false
+		}
+		raw = made
+		said = ""
 	}
 	p, err := icc.Parse(raw)
 	if err != nil {
@@ -266,15 +323,21 @@ func colourOf(raw []byte, said string) (colour, bool) {
 	if said != "" && said != name {
 		return colour{}, false
 	}
-	t := newTransfer(curves)
 	if name == "sRGB" {
-		return colour{t, t, nil, name, colorants, nil}, true
+		return srgbColour, true
 	}
+	t := newTransfer(curves)
 	rebuilt, err := icc.Rebuild(p, p.Version)
 	if err != nil {
 		return colour{}, false
 	}
-	return colour{t, t, rebuilt, name, colorants, rebuilt}, true
+	// A named space is hashed by its name: the same photo in Display P3
+	// is the same, whichever P3 profile, in whatever form, it came with.
+	key := rebuilt
+	if name != "RGB" {
+		key = []byte(name)
+	}
+	return colour{t, t, rebuilt, name, colorants, key}, true
 }
 
 // readable reports whether Go can read by a raw profile, without making
@@ -345,7 +408,12 @@ func throughSips(ctx context.Context, b []byte, ext string) (*photo, error) {
 			}
 		}
 	}
-	out := filepath.Join(dir, "decoded.png")
+	return sipsDecode(ctx, in, filepath.Join(dir, "decoded.png"), convert)
+}
+
+// sipsDecode decodes in with sips into a PNG at out, converted to Display
+// P3 if convert, and reads it.
+func sipsDecode(ctx context.Context, in, out string, convert bool) (*photo, error) {
 	args := []string{"-s", "format", "png"}
 	if convert {
 		args = append(args, "-m", displayP3)
@@ -357,7 +425,11 @@ func throughSips(ctx context.Context, b []byte, ext string) (*photo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sips's PNG: %w", err)
 	}
-	return loadPNG(ctx, decoded, true)
+	p, err := loadPNG(ctx, decoded, true)
+	if err != nil && convert {
+		return nil, fmt.Errorf("sips gave colour Shoebox cannot read, though asked for Display P3: %w", err)
+	}
+	return p, err
 }
 
 // sips runs macOS's sips, and returns what it wrote, or its own words.

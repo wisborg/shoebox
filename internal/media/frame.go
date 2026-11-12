@@ -37,10 +37,16 @@ type transfer struct {
 	toCode [3][]uint8
 }
 
-// newTransfer makes the transfer for a photo's curves.
+// newTransfer makes the transfer for a photo's curves. A curve the same as
+// one before it -- red, green and blue are usually one curve -- shares its
+// tables.
 func newTransfer(curves [3]icc.Curve) *transfer {
 	t := &transfer{}
 	for c, curve := range curves {
+		if same := sameAs(curves[:c], curve); same >= 0 {
+			t.toLinear[c], t.toCode[c] = t.toLinear[same], t.toCode[same]
+			continue
+		}
 		lin := make([]float32, 65536)
 		for i := range lin {
 			lin[i] = float32(curve.Linear(float64(i) / 65535))
@@ -67,6 +73,21 @@ func newTransfer(curves [3]icc.Curve) *transfer {
 		t.toCode[c] = code
 	}
 	return t
+}
+
+// sameAs is the index of a curve among those given that is the same as
+// c, at every 8-bit value and between; -1 if none is.
+func sameAs(curves []icc.Curve, c icc.Curve) int {
+	for i, d := range curves {
+		same := true
+		for v := 0; v <= 1024 && same; v++ {
+			same = d.Linear(float64(v)/1024) == c.Linear(float64(v)/1024)
+		}
+		if same {
+			return i
+		}
+	}
+	return -1
 }
 
 // encode is the 8-bit value of light v in channel c.
@@ -122,6 +143,22 @@ func sampler(img image.Image) func(x, y int) (r, g, b uint16) {
 		return func(x, y int) (uint16, uint16, uint16) {
 			v := uint16(src.Pix[y*src.Stride+x]) * 0x101
 			return v, v, v
+		}
+	case *image.Gray16:
+		return func(x, y int) (uint16, uint16, uint16) {
+			i := y*src.Stride + x*2
+			v := uint16(src.Pix[i])<<8 | uint16(src.Pix[i+1])
+			return v, v, v
+		}
+	case *image.Paletted:
+		var palette [256][3]uint16
+		for i, c := range src.Palette {
+			n := color.NRGBA64Model.Convert(c).(color.NRGBA64)
+			palette[i] = [3]uint16{n.R, n.G, n.B}
+		}
+		return func(x, y int) (uint16, uint16, uint16) {
+			c := palette[src.Pix[y*src.Stride+x]]
+			return c[0], c[1], c[2]
 		}
 	}
 	return func(x, y int) (uint16, uint16, uint16) {

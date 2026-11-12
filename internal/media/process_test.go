@@ -277,10 +277,15 @@ func TestProcessTakesStrayBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := os.ReadFile(path)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sos := bytes.Index(b, []byte{0xff, 0xda})
 	b = append(append(append([]byte{}, b[:sos]...), 0, 0), b[sos:]...)
-	os.WriteFile(path, b, 0o644)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	stray, err := Process(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
@@ -305,7 +310,7 @@ func TestSRGBTaggedIsSRGB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tagged, err := Process(t.Context(), writeJPEGOf(t, dir, "tagged.png", img, b))
+	tagged, err := Process(t.Context(), writePNGWithProfile(t, dir, "tagged.png", img, b))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,23 +322,16 @@ func TestSRGBTaggedIsSRGB(t *testing.T) {
 	}
 }
 
-// writeJPEGOf writes img as a PNG with an iCCP profile: lossless, so its
-// pixels are the plain PNG's.
-func writeJPEGOf(t testing.TB, dir, name string, img image.Image, profile []byte) string {
+// writePNGWithProfile writes img as a PNG with an iCCP profile: lossless,
+// so its pixels are the plain PNG's.
+func writePNGWithProfile(t testing.TB, dir, name string, img image.Image, profile []byte) string {
 	t.Helper()
 	path := writePNG(t, dir, name, img, 0)
-	b, _ := os.ReadFile(path)
 	var z bytes.Buffer
 	w := zlib.NewWriter(&z)
 	w.Write(profile)
 	w.Close()
-	data := append([]byte("sRGB\x00\x00"), z.Bytes()...)
-	chunk := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
-	chunk = append(append(chunk, "iCCP"...), data...)
-	chunk = binary.BigEndian.AppendUint32(chunk, crc32.Update(crc32.ChecksumIEEE([]byte("iCCP")), crc32.IEEETable, data))
-	at := 8 + 12 + 13
-	b = append(append(append([]byte{}, b[:at]...), chunk...), b[at:]...)
-	os.WriteFile(path, b, 0o644)
+	withChunk(t, path, "iCCP", append([]byte("profile\x00\x00"), z.Bytes()...))
 	return path
 }
 
@@ -374,12 +372,17 @@ func TestProcessGrey(t *testing.T) {
 // withChunk puts a chunk into a PNG file, after its header.
 func withChunk(t testing.TB, path, typ string, data []byte) {
 	t.Helper()
-	b, _ := os.ReadFile(path)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	chunk := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
 	chunk = append(append(chunk, typ...), data...)
 	chunk = binary.BigEndian.AppendUint32(chunk, crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, data))
 	at := 8 + 12 + 13
-	os.WriteFile(path, append(append(append([]byte{}, b[:at]...), chunk...), b[at:]...), 0o644)
+	if err := os.WriteFile(path, append(append(append([]byte{}, b[:at]...), chunk...), b[at:]...), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // A Display P3 PNG with a cICP that agrees, as macOS writes them, is read
@@ -388,8 +391,8 @@ func withChunk(t testing.TB, path, typ string, data []byte) {
 func TestPNGColourChunksThatAgree(t *testing.T) {
 	dir := t.TempDir()
 	img := marked(300, 200)
-	plain := writeJPEGOf(t, dir, "plain.png", img, simpleProfile(t))
-	agreeing := writeJPEGOf(t, dir, "agreeing.png", img, simpleProfile(t))
+	plain := writePNGWithProfile(t, dir, "plain.png", img, simpleProfile(t))
+	agreeing := writePNGWithProfile(t, dir, "agreeing.png", img, simpleProfile(t))
 	withChunk(t, agreeing, "cICP", []byte{12, 13, 0, 1})
 	a, err1 := Process(t.Context(), plain)
 	b, err2 := Process(t.Context(), agreeing)
@@ -411,7 +414,10 @@ func TestPNGColourChunksThatAgree(t *testing.T) {
 	}
 	gamma := writePNG(t, dir, "gamma.png", img, 0)
 	withChunk(t, gamma, "gAMA", []byte{0, 0, 0xb1, 0x8f})
-	srgbPlain, _ := Process(t.Context(), writePNG(t, dir, "srgb.png", img, 0))
+	srgbPlain, err := Process(t.Context(), writePNG(t, dir, "srgb.png", img, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
 	g, err := Process(t.Context(), gamma)
 	if err != nil || g.PixelHash != srgbPlain.PixelHash {
 		t.Errorf("a gAMA of 1/2.2 alone not read as sRGB: %v", err)
@@ -451,24 +457,26 @@ func TestKind(t *testing.T) {
 	}
 }
 
+// greyProfile is a grey profile of one tone curve, a gamma of n/256.
+func greyProfile(n uint16) []byte {
+	header := make([]byte, 128)
+	copy(header[12:], "mntr")
+	copy(header[16:], "GRAY")
+	copy(header[20:], "XYZ ")
+	copy(header[36:], "acsp")
+	ktrc := append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1, byte(n>>8), byte(n))
+	table := binary.BigEndian.AppendUint32(nil, 1)
+	table = append(table, "kTRC"...)
+	table = binary.BigEndian.AppendUint32(table, 128+4+12)
+	table = binary.BigEndian.AppendUint32(table, uint32(len(ktrc)))
+	b := append(append(header, table...), ktrc...)
+	binary.BigEndian.PutUint32(b, uint32(len(b)))
+	return b
+}
+
 // Two grey photos of the same values but different curves are not the
 // same photo, nor either the same as one untagged.
 func TestGreyCurvesHashApart(t *testing.T) {
-	greyProfile := func(gamma uint16) []byte {
-		header := make([]byte, 128)
-		copy(header[12:], "mntr")
-		copy(header[16:], "GRAY")
-		copy(header[20:], "XYZ ")
-		copy(header[36:], "acsp")
-		ktrc := append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1, byte(gamma>>8), byte(gamma))
-		table := binary.BigEndian.AppendUint32(nil, 1)
-		table = append(table, "kTRC"...)
-		table = binary.BigEndian.AppendUint32(table, 128+4+12)
-		table = binary.BigEndian.AppendUint32(table, uint32(len(ktrc)))
-		b := append(append(header, table...), ktrc...)
-		binary.BigEndian.PutUint32(b, uint32(len(b)))
-		return b
-	}
 	dir := t.TempDir()
 	grey := image.NewGray(image.Rect(0, 0, 40, 30))
 	for i := range grey.Pix {
@@ -478,7 +486,7 @@ func TestGreyCurvesHashApart(t *testing.T) {
 	for i, profile := range [][]byte{greyProfile(256), greyProfile(563), nil} {
 		path := writePNG(t, dir, fmt.Sprintf("g%d.png", i), grey, 0)
 		if profile != nil {
-			path = writeJPEGOf(t, dir, fmt.Sprintf("g%d.png", i), grey, profile)
+			path = writePNGWithProfile(t, dir, fmt.Sprintf("g%d.png", i), grey, profile)
 		}
 		r, err := Process(t.Context(), path)
 		if err != nil {
@@ -491,32 +499,122 @@ func TestGreyCurvesHashApart(t *testing.T) {
 	}
 }
 
-// A PNG whose colour is given by cICP, with no profile, is not taken for
-// sRGB: on a Mac, sips reads it; elsewhere it is refused.
-func TestProcessDoesNotTakeCICPForSRGB(t *testing.T) {
+// A PNG whose colour is given by a cICP of Display P3 alone is read by
+// Go, as Display P3; one of a space Shoebox does not know (BT.2100) is not
+// taken for sRGB: on a Mac, sips reads it; elsewhere it is refused.
+func TestProcessCICPWithoutAProfile(t *testing.T) {
 	dir := t.TempDir()
-	path := writePNG(t, dir, "cicp.png", marked(300, 200), 0)
-	b, _ := os.ReadFile(path)
-	_ = b
-	withChunk(t, path, "cICP", []byte{12, 13, 0, 1}) // Display P3's primaries, sRGB's curve
-	r, err := Process(t.Context(), path)
+	img := marked(300, 200)
+	p3 := writePNG(t, dir, "p3.png", img, 0)
+	withChunk(t, p3, "cICP", []byte{12, 13, 0, 1})
+	r, err := Process(t.Context(), p3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withProfile, err := Process(t.Context(), writePNGWithProfile(t, dir, "p3profile.png", img, simpleProfile(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Space != "Display P3" || r.Profile == nil || r.PixelHash != withProfile.PixelHash {
+		t.Errorf("a cICP of Display P3 alone came out in %q, or hashed apart from the same in a P3 profile", r.Space)
+	}
+
+	hdr := writePNG(t, dir, "hdr.png", img, 0)
+	withChunk(t, hdr, "cICP", []byte{9, 16, 0, 1})
+	r, err = Process(t.Context(), hdr)
 	if runtime.GOOS != "darwin" {
 		if err == nil {
 			t.Error("taken off macOS, where only sips could read it")
 		}
 		return
 	}
+	if err == nil && r.Space == "sRGB" {
+		t.Error("its cICP colour taken for sRGB")
+	}
+}
+
+// The same pixels in Display P3, whichever P3 profile they come with --
+// macOS's, or one written otherwise -- are the same photo.
+func TestP3HashesByItsName(t *testing.T) {
+	apple, err := os.ReadFile(displayP3)
+	if err != nil {
+		t.Skip("needs macOS's Display P3 profile")
+	}
+	dir := t.TempDir()
+	img := marked(300, 200)
+	a, err1 := Process(t.Context(), writePNGWithProfile(t, dir, "a.png", img, apple))
+	b, err2 := Process(t.Context(), writePNGWithProfile(t, dir, "b.png", img, simpleProfile(t)))
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if a.PixelHash != b.PixelHash {
+		t.Error("the same P3 pixels under two P3 profiles hashed apart")
+	}
+}
+
+// A grey profile on a colour photo is passed over, as browsers pass over
+// it: the photo is as if untagged.
+func TestAProfileOfAnotherSpaceIsPassedOver(t *testing.T) {
+	dir := t.TempDir()
+	img := marked(300, 200)
+	plain, err := Process(t.Context(), writePNG(t, dir, "plain.png", img, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Space == "sRGB" {
-		t.Error("its cICP colour taken for sRGB")
+	tagged, err := Process(t.Context(), writePNGWithProfile(t, dir, "grey.png", img, greyProfile(563)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tagged.PixelHash != plain.PixelHash || tagged.Space != "sRGB" {
+		t.Error("a grey profile on a colour photo was used")
+	}
+}
+
+func TestTransparencyIsRefused(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 40, 30))
+	for i := range img.Pix {
+		img.Pix[i] = []uint8{255, 0, 0, 0}[i%4]
+	}
+	if _, err := Process(t.Context(), writePNG(t, t.TempDir(), "clear.png", img, 0)); err == nil {
+		t.Error("a transparent PNG taken")
+	}
+}
+
+func TestCheckPixels(t *testing.T) {
+	for _, wh := range [][2]int{{0, 10}, {10, 0}, {math.MaxInt32, math.MaxInt32}, {MaxPixels, 2}, {20000, 20000}} {
+		if err := checkPixels(wh[0], wh[1]); err == nil {
+			t.Errorf("%v: taken", wh)
+		}
+	}
+	if err := checkPixels(4032, 3024); err != nil {
+		t.Error(err)
+	}
+}
+
+// On a Mac: a HEIC in BT.709, a profile Go reads, which sips writes into
+// its PNG with a cICP of BT.709's, is converted rather than lost.
+func TestProcessHEICInBT709(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("HEIC is decoded by macOS's sips")
+	}
+	dir := t.TempDir()
+	src := writePNG(t, dir, "src.png", marked(300, 200), 0)
+	heic := filepath.Join(dir, "709.heic")
+	if out, err := exec.Command("/usr/bin/sips", "-m", "/System/Library/ColorSync/Profiles/ITU-709.icc", "-s", "format", "heic", src, "--out", heic).CombinedOutput(); err != nil {
+		t.Skipf("sips cannot write this HEIC here: %v\n%s", err, out)
+	}
+	if _, err := Process(t.Context(), heic); err != nil {
+		t.Error(err)
 	}
 }
 
 // A photo too tall for a JPEG at its own width is served narrower, and
 // its sizes only ever grow.
 func TestSizesKeepToWhatAJPEGHolds(t *testing.T) {
+	// Too tall for its width to be a JPEG even one pixel wide: none.
+	if got := sizes(1, 120_000_000); got != nil {
+		t.Errorf("1 by 120000000: %v", got)
+	}
 	for _, wh := range [][2]int{{1500, 70000}, {700, 143358}, {330, 67583}, {320, 70000}} {
 		got := sizes(wh[0], wh[1])
 		for i, s := range got {

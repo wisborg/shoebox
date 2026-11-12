@@ -27,7 +27,8 @@ const maxSide = 65535
 
 // sizes are the sizes of a w by h photo's renditions, narrowest first:
 // the ladder's widths narrower than it, and its own width if that is
-// narrower than the widest; none taller than a JPEG may be.
+// narrower than the widest; none taller than a JPEG may be. None at all
+// for a photo too tall for its width to be a JPEG even one pixel wide.
 func sizes(w, h int) [][2]int {
 	widths := slices.DeleteFunc(slices.Clone(Ladder), func(l int) bool { return l >= w })
 	widths = append(widths, min(w, Ladder[len(Ladder)-1]))
@@ -37,6 +38,9 @@ func sizes(w, h int) [][2]int {
 		if rh > maxSide {
 			rw = max(1, int(int64(maxSide)*int64(w)/int64(h)))
 			rh = max(1, int((int64(h)*int64(rw)+int64(w)/2)/int64(w)))
+			if rh > maxSide {
+				return nil
+			}
 		}
 		// Only ever wider: a width made smaller to fit may come to one no
 		// wider than the last, and every width after it would too.
@@ -85,6 +89,10 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	pw, ph := p.w, p.h
+	ladder := sizes(pw, ph)
+	if ladder == nil {
+		return nil, fmt.Errorf("%s: %d by %d pixels, narrower for its height than a JPEG can be at any width", path, pw, ph)
+	}
 	r := &Result{Width: pw, Height: ph, PixelHash: p.pixelHash, Profile: p.rebuilt, Space: p.space}
 
 	// Widest first, each made from the one before it, unsharpened: a
@@ -93,7 +101,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	// full-size frame is let go once the widest is made of it.
 	from := p.frame
 	p.frame = nil
-	for _, size := range slices.Backward(sizes(pw, ph)) {
+	for _, size := range slices.Backward(ladder) {
 		w, h := size[0], size[1]
 		f := from.resize(w, h)
 		from = f
