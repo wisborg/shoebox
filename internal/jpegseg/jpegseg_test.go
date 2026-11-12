@@ -88,6 +88,22 @@ func TestExif(t *testing.T) {
 	}
 }
 
+// Stray bytes between segments, as some cameras leave after a table, are
+// passed over, as Go's decoder passes over them.
+func TestSegmentsPassOverStrayBytes(t *testing.T) {
+	j := encoded(t)
+	with, _ := WithICC(j, []byte("p"))
+	// After the profile's segment: two zero bytes.
+	at := 2 + 4 + len(iccHeader) + 2 + 1
+	stray := append(append(append([]byte{}, with[:at]...), 0, 0), with[at:]...)
+	if got, err := ICC(stray); err != nil || string(got) != "p" {
+		t.Errorf("%q, %v", got, err)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(stray)); err != nil {
+		t.Errorf("Go's decoder refuses it too: %v", err)
+	}
+}
+
 func TestSegmentsRefuses(t *testing.T) {
 	j := encoded(t)
 	for name, b := range map[string][]byte{

@@ -5,6 +5,8 @@ import (
 	"image/color"
 	"math"
 	"testing"
+
+	"github.com/wisborg/shoebox/internal/icc"
 )
 
 // The point of resizing in linear light: a fine pattern of black and
@@ -21,7 +23,7 @@ func TestResizeIsInLinearLight(t *testing.T) {
 			img.Set(x, y, color.RGBA{v, v, v, 255})
 		}
 	}
-	out := fromImage(img, srgb).resize(16, 16).toRGBA(srgb)
+	out := fromImage(img, srgb, 1).resize(16, 16).toRGBA(srgb)
 	if got := out.RGBAAt(8, 8).R; got < 186 || got > 190 {
 		t.Errorf("a black and white checkerboard, shrunk: %d, want about 188", got)
 	}
@@ -33,7 +35,7 @@ func TestFlatStaysFlat(t *testing.T) {
 	for i := range img.Pix {
 		img.Pix[i] = []uint8{200, 60, 30, 255}[i%4]
 	}
-	out := fromImage(img, srgb).resize(17, 11).sharpen(0.3).toRGBA(srgb)
+	out := fromImage(img, srgb, 1).resize(17, 11).sharpen(0.3).toRGBA(srgb)
 	for i := 0; i < len(out.Pix); i += 4 {
 		if out.Pix[i] != 200 || out.Pix[i+1] != 60 || out.Pix[i+2] != 30 {
 			t.Fatalf("pixel %d: %v", i/4, out.Pix[i:i+3])
@@ -47,7 +49,7 @@ func TestTransferRoundTrips(t *testing.T) {
 	for x := range 256 {
 		img.Set(x, 0, color.RGBA{uint8(x), uint8(x), uint8(x), 255})
 	}
-	out := fromImage(img, srgb).toRGBA(srgb)
+	out := fromImage(img, srgb, 1).toRGBA(srgb)
 	for x := range 256 {
 		if got := out.RGBAAt(x, 0).R; int(got) != x {
 			t.Errorf("%d came back as %d", x, got)
@@ -56,25 +58,80 @@ func TestTransferRoundTrips(t *testing.T) {
 }
 
 // Each orientation puts the pixel marked at the top left of the stored
-// image where TIFF says it belongs in the image shown.
+// image where TIFF says it belongs in the image shown; and stored undoes
+// shown, for every pixel.
 func TestOrient(t *testing.T) {
 	// 3 wide, 2 high; the top left pixel marked.
-	f := newFrame(3, 2)
-	f.px[0] = 1
+	img := image.NewRGBA(image.Rect(0, 0, 3, 2))
+	img.Set(0, 0, color.RGBA{255, 255, 255, 255})
 	for o, want := range map[int][2]int{ // where the mark lands, x and y
 		1: {0, 0}, 2: {2, 0}, 3: {2, 1}, 4: {0, 1},
 		5: {0, 0}, 6: {1, 0}, 7: {1, 2}, 8: {0, 2},
 	} {
-		g := f.orient(o)
-		if o >= 5 && (g.w != 2 || g.h != 3) {
-			t.Errorf("%d: %dx%d, want 2x3", o, g.w, g.h)
+		f := fromImage(img, srgb, o)
+		if o >= 5 && (f.w != 2 || f.h != 3) {
+			t.Errorf("%d: %dx%d, want 2x3", o, f.w, f.h)
 		}
-		if got := g.px[(want[1]*g.w+want[0])*3]; got != 1 {
+		if got := f.px[(want[1]*f.w+want[0])*3]; got != 1 {
 			t.Errorf("%d: the mark is not at %v", o, want)
+		}
+		for y := range 2 {
+			for x := range 3 {
+				nx, ny := shown(o, 3, 2, x, y)
+				if sx, sy := stored(o, 3, 2, nx, ny); sx != x || sy != y {
+					t.Errorf("%d: %d,%d shown at %d,%d, stored back at %d,%d", o, x, y, nx, ny, sx, sy)
+				}
+			}
 		}
 	}
 }
 
+// A pure gamma curve puts many values in little light: each comes back as
+// it went in, the darkest too.
+func TestShadowsComeBack(t *testing.T) {
+	for _, g := range []float64{2.2, 2.6} {
+		tr := newTransfer([3]icc.Curve{gammaCurve(g), gammaCurve(g), gammaCurve(g)})
+		img := image.NewRGBA(image.Rect(0, 0, 256, 1))
+		for x := range 256 {
+			img.Set(x, 0, color.RGBA{uint8(x), uint8(x), uint8(x), 255})
+		}
+		out := fromImage(img, tr, 1).toRGBA(tr)
+		for x := range 256 {
+			if got := out.RGBAAt(x, 0).R; int(got) != x {
+				t.Errorf("gamma %v: %d came back as %d", g, x, got)
+			}
+		}
+	}
+}
+
+type gammaCurve float64
+
+func (g gammaCurve) Linear(v float64) float64 {
+	return math.Pow(math.Min(1, math.Max(0, v)), float64(g))
+}
+
+// sRGB in sRGB is itself; Display P3's white is sRGB's; and a muted P3
+// colour is a more saturated sRGB one, as the wider space's values mean.
+func TestToSRGB(t *testing.T) {
+	p3 := [3][3]float64{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}
+	f := newFrame(2, 1)
+	copy(f.px, []float32{1, 1, 1, 0.4, 0.3, 0.3})
+	same := f.toSRGB(srgbColorants)
+	for i := range f.px {
+		if math.Abs(float64(same.px[i]-f.px[i])) > 1e-4 {
+			t.Fatalf("sRGB to sRGB changed %v to %v", f.px, same.px)
+		}
+	}
+	got := f.toSRGB(p3)
+	for c := range 3 {
+		if math.Abs(float64(got.px[c])-1) > 0.01 {
+			t.Errorf("P3's white: %v", got.px[:3])
+		}
+	}
+	if got.px[3] <= 0.4 || got.px[4] >= 0.3 {
+		t.Errorf("a muted P3 red in sRGB: %v, want redder", got.px[3:])
+	}
+}
 func TestLanczosWeightsSumToOne(t *testing.T) {
 	for _, nm := range [][2]int{{100, 10}, {4032, 320}, {7, 7}, {10, 9}} {
 		ws := newWeights(nm[0], nm[1])

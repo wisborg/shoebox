@@ -1,14 +1,15 @@
 // Package media makes, of one photo file, what Shoebox serves of it: its
 // pixels turned the right way up, resized in linear light to a ladder of
-// widths and encoded as JPEGs that carry the photo's colour profile and
-// nothing else; its ThumbHash; and a hash of its pixels, by which the same
-// photo is known again (docs/plan.md, "The media pipeline").
+// widths and encoded as JPEGs that carry the photo's colour and nothing
+// else; its ThumbHash; and a hash of its pixels, by which the same photo
+// is known again (docs/plan.md, "The media pipeline").
 package media
 
 import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 
 	"github.com/wisborg/shoebox/internal/icc"
 )
@@ -30,7 +31,9 @@ type transfer struct {
 	// toLinear holds each channel's curve at every 16-bit value.
 	toLinear [3][]float32
 	// toCode holds, for each channel, the 8-bit value whose light is
-	// nearest, at 65536 even steps of linear light.
+	// nearest, at 65536 even steps of the square root of linear light:
+	// fine in the shadows, where a gamma curve puts many values in little
+	// light, as even steps of light itself would not be.
 	toCode [3][]uint8
 }
 
@@ -55,10 +58,14 @@ func newTransfer(curves [3]icc.Curve) *transfer {
 			lin[i] = float32(curve.Linear(float64(i) / 65535))
 		}
 		t.toLinear[c] = lin
-		// The light of each 8-bit value, then each linear step's nearest.
+		// The light of each 8-bit value, on the square-root scale, made
+		// never to fall, so that the walk below can only go up.
 		var levels [256]float64
 		for v := range levels {
-			levels[v] = curve.Linear(float64(v) / 255)
+			levels[v] = math.Sqrt(curve.Linear(float64(v) / 255))
+			if v > 0 {
+				levels[v] = max(levels[v], levels[v-1])
+			}
 		}
 		code := make([]uint8, 65536)
 		v := 0
@@ -74,37 +81,112 @@ func newTransfer(curves [3]icc.Curve) *transfer {
 	return t
 }
 
-// srgb is the transfer of a photo with no profile.
+// encode is the 8-bit value of light v in channel c.
+func (t *transfer) encode(c int, v float32) uint8 {
+	step := int(math.Round(math.Sqrt(float64(min(max(v, 0), 1))) * 65535))
+	return t.toCode[c][step]
+}
+
+// srgb is the transfer of a photo with no profile, and of a ThumbHash.
 var srgb = newTransfer([3]icc.Curve{srgbCurve{}, srgbCurve{}, srgbCurve{}})
 
-// fromImage takes an image's pixels into linear light, through t.
-func fromImage(img image.Image, t *transfer) *frame {
-	b := img.Bounds()
-	f := newFrame(b.Dx(), b.Dy())
-	set := func(i int, r, g, bl uint32) {
-		f.px[i] = t.toLinear[0][r]
-		f.px[i+1] = t.toLinear[1][g]
-		f.px[i+2] = t.toLinear[2][bl]
-	}
+// sampler reads a decoded image's pixel at x, y (from its bounds' corner)
+// as 16-bit red, green and blue, as stored: by the image's own type where
+// it is one decoders give, without an allocation a pixel.
+func sampler(img image.Image) func(x, y int) (r, g, b uint16) {
+	o := img.Bounds().Min
 	switch src := img.(type) {
 	case *image.YCbCr:
-		// JPEG's own: converted here, without an interface call a pixel.
-		for y := range f.h {
-			for x := range f.w {
-				yi := src.YOffset(b.Min.X+x, b.Min.Y+y)
-				ci := src.COffset(b.Min.X+x, b.Min.Y+y)
-				r, g, bl := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
-				set((y*f.w+x)*3, uint32(r)*0x101, uint32(g)*0x101, uint32(bl)*0x101)
-			}
+		return func(x, y int) (uint16, uint16, uint16) {
+			yi, ci := src.YOffset(o.X+x, o.Y+y), src.COffset(o.X+x, o.Y+y)
+			r, g, b := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+			return uint16(r) * 0x101, uint16(g) * 0x101, uint16(b) * 0x101
 		}
-	default:
-		// Anything else, at 16 bits: a PNG from sips may be 8 or 16.
-		// Photos are opaque; what alpha there is is not drawn.
-		for y := range f.h {
-			for x := range f.w {
-				c := color.NRGBA64Model.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64)
-				set((y*f.w+x)*3, uint32(c.R), uint32(c.G), uint32(c.B))
-			}
+	case *image.RGBA, *image.NRGBA:
+		// Photos are opaque, so premultiplied or not, the colour is the
+		// same; what alpha there is is not drawn.
+		var pix []uint8
+		var stride int
+		if s, ok := src.(*image.RGBA); ok {
+			pix, stride = s.Pix, s.Stride
+		} else {
+			s := src.(*image.NRGBA)
+			pix, stride = s.Pix, s.Stride
+		}
+		return func(x, y int) (uint16, uint16, uint16) {
+			i := y*stride + x*4
+			return uint16(pix[i]) * 0x101, uint16(pix[i+1]) * 0x101, uint16(pix[i+2]) * 0x101
+		}
+	case *image.RGBA64, *image.NRGBA64:
+		var pix []uint8
+		var stride int
+		if s, ok := src.(*image.RGBA64); ok {
+			pix, stride = s.Pix, s.Stride
+		} else {
+			s := src.(*image.NRGBA64)
+			pix, stride = s.Pix, s.Stride
+		}
+		return func(x, y int) (uint16, uint16, uint16) {
+			i := y*stride + x*8
+			return uint16(pix[i])<<8 | uint16(pix[i+1]), uint16(pix[i+2])<<8 | uint16(pix[i+3]), uint16(pix[i+4])<<8 | uint16(pix[i+5])
+		}
+	case *image.Gray:
+		return func(x, y int) (uint16, uint16, uint16) {
+			v := uint16(src.Pix[y*src.Stride+x]) * 0x101
+			return v, v, v
+		}
+	}
+	return func(x, y int) (uint16, uint16, uint16) {
+		c := color.NRGBA64Model.Convert(img.At(o.X+x, o.Y+y)).(color.NRGBA64)
+		return c.R, c.G, c.B
+	}
+}
+
+// shown is where stored pixel x, y of a w by h image goes when it is
+// turned to EXIF orientation o (1 to 8, as TIFF numbers them), and the
+// size it is shown at.
+func shown(o, w, h, x, y int) (int, int) {
+	switch o {
+	case 2: // mirrored
+		return w - 1 - x, y
+	case 3: // turned half round
+		return w - 1 - x, h - 1 - y
+	case 4: // mirrored, upside down
+		return x, h - 1 - y
+	case 5: // mirrored about the top-left to bottom-right diagonal
+		return y, x
+	case 6: // to be turned a quarter clockwise
+		return h - 1 - y, x
+	case 7: // mirrored about the other diagonal
+		return h - 1 - y, w - 1 - x
+	case 8: // to be turned a quarter anticlockwise
+		return y, w - 1 - x
+	}
+	return x, y
+}
+
+// shownSize is a w by h image's size turned to orientation o.
+func shownSize(o, w, h int) (int, int) {
+	if o >= 5 && o <= 8 {
+		return h, w
+	}
+	return w, h
+}
+
+// fromImage takes an image's pixels into linear light, through t, each
+// put where it is shown at orientation o: one pass, one frame.
+func fromImage(img image.Image, t *transfer, o int) *frame {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	fw, fh := shownSize(o, w, h)
+	f := newFrame(fw, fh)
+	at := sampler(img)
+	for y := range h {
+		for x := range w {
+			r, g, bl := at(x, y)
+			nx, ny := shown(o, w, h, x, y)
+			i := (ny*fw + nx) * 3
+			f.px[i], f.px[i+1], f.px[i+2] = t.toLinear[0][r], t.toLinear[1][g], t.toLinear[2][bl]
 		}
 	}
 	return f
@@ -115,48 +197,68 @@ func (f *frame) toRGBA(t *transfer) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, f.w, f.h))
 	for i := range f.w * f.h {
 		for c := range 3 {
-			v := f.px[i*3+c]
-			step := int(math.Round(float64(min(max(v, 0), 1)) * 65535))
-			img.Pix[i*4+c] = t.toCode[c][step]
+			img.Pix[i*4+c] = t.encode(c, f.px[i*3+c])
 		}
 		img.Pix[i*4+3] = 255
 	}
 	return img
 }
 
-// orient turns f to EXIF orientation o (1 to 8, as TIFF numbers them):
-// what is shown is the photo the right way up.
-func (f *frame) orient(o int) *frame {
-	if o <= 1 || o > 8 {
-		return f
-	}
-	w, h := f.w, f.h
-	ow, oh := w, h
-	if o >= 5 {
-		ow, oh = h, w
-	}
-	out := newFrame(ow, oh)
-	for y := range h {
-		for x := range w {
-			var nx, ny int
-			switch o {
-			case 2: // mirrored
-				nx, ny = w-1-x, y
-			case 3: // turned half round
-				nx, ny = w-1-x, h-1-y
-			case 4: // mirrored, upside down
-				nx, ny = x, h-1-y
-			case 5: // mirrored about the top-left to bottom-right diagonal
-				nx, ny = y, x
-			case 6: // to be turned a quarter clockwise
-				nx, ny = h-1-y, x
-			case 7: // mirrored about the other diagonal
-				nx, ny = h-1-y, w-1-x
-			case 8: // to be turned a quarter anticlockwise
-				nx, ny = y, w-1-x
-			}
-			copy(out.px[(ny*ow+nx)*3:][:3], f.px[(y*w+x)*3:][:3])
+// toSRGB is f, in a profile of the given primaries (D50 XYZ, by
+// channel), in sRGB's primaries: for what is drawn as sRGB whatever the
+// photo's space, as a ThumbHash is. Colours sRGB cannot show are clipped.
+func (f *frame) toSRGB(colorants [3][3]float64) *frame {
+	m := mul(inverse(columns(srgbColorants)), columns(colorants))
+	out := newFrame(f.w, f.h)
+	for i := 0; i < len(f.px); i += 3 {
+		r, g, b := float64(f.px[i]), float64(f.px[i+1]), float64(f.px[i+2])
+		for c := range 3 {
+			out.px[i+c] = float32(min(max(m[c][0]*r+m[c][1]*g+m[c][2]*b, 0), 1))
 		}
 	}
 	return out
+}
+
+// srgbColorants are sRGB's primaries, D50, as its profile gives them.
+var srgbColorants = [3][3]float64{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}
+
+// columns makes the matrix whose columns are the colorants: RGB to XYZ.
+func columns(c [3][3]float64) [3][3]float64 {
+	var m [3][3]float64
+	for i := range 3 {
+		for j := range 3 {
+			m[j][i] = c[i][j]
+		}
+	}
+	return m
+}
+
+func mul(a, b [3][3]float64) [3][3]float64 {
+	var m [3][3]float64
+	for i := range 3 {
+		for j := range 3 {
+			for k := range 3 {
+				m[i][j] += a[i][k] * b[k][j]
+			}
+		}
+	}
+	return m
+}
+
+func inverse(m [3][3]float64) [3][3]float64 {
+	det := m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1]) - m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0]) + m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0])
+	var inv [3][3]float64
+	for i := range 3 {
+		for j := range 3 {
+			// The cofactor of m[j][i], over the determinant.
+			r := slices.DeleteFunc([]int{0, 1, 2}, func(k int) bool { return k == j })
+			c := slices.DeleteFunc([]int{0, 1, 2}, func(k int) bool { return k == i })
+			minor := m[r[0]][c[0]]*m[r[1]][c[1]] - m[r[0]][c[1]]*m[r[1]][c[0]]
+			if (i+j)%2 == 1 {
+				minor = -minor
+			}
+			inv[i][j] = minor / det
+		}
+	}
+	return inv
 }

@@ -8,12 +8,15 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/icc"
 	"github.com/wisborg/shoebox/internal/jpegseg"
@@ -106,14 +109,53 @@ func redAt(t *testing.T, r Rendition, fx, fy float64) bool {
 	return c.R > 180 && c.G < 90 && c.B < 90
 }
 
-// simpleProfile is a profile Shoebox keeps: macOS's Display P3 where there
-// is one, else one built here of sRGB's curves.
-func simpleProfile(t *testing.T) []byte {
-	if b, err := os.ReadFile(displayP3); err == nil {
+// simpleProfile is a profile Shoebox keeps, of Display P3's primaries and
+// sRGB's curve, made here (as a camera's own might be, its header naming
+// its maker and a date), so the tests need no system's profiles.
+func simpleProfile(t testing.TB) []byte {
+	xyz := func(x, y, z float64) []byte {
+		b := append([]byte("XYZ "), 0, 0, 0, 0)
+		for _, v := range []float64{x, y, z} {
+			b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(v*65536))))
+		}
 		return b
 	}
-	t.Skip("no Display P3 profile here to test with")
-	return nil
+	trc := append([]byte("para"), 0, 0, 0, 0, 0, 3, 0, 0)
+	for _, v := range []float64{2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045} {
+		trc = binary.BigEndian.AppendUint32(trc, uint32(int32(math.Round(v*65536))))
+	}
+	tags := []struct {
+		sig  string
+		data []byte
+	}{
+		{"wtpt", xyz(0.9642, 1, 0.8249)},
+		{"rXYZ", xyz(0.5151, 0.2412, -0.0011)}, {"gXYZ", xyz(0.2920, 0.6922, 0.0419)}, {"bXYZ", xyz(0.1571, 0.0666, 0.7841)},
+		{"rTRC", trc}, {"gTRC", trc}, {"bTRC", trc},
+		{"dmnd", []byte("desc\x00\x00\x00\x00 ACME Camera Co.")},
+	}
+	header := make([]byte, 128)
+	header[8] = 4
+	copy(header[12:], "mntr")
+	copy(header[16:], "RGB ")
+	copy(header[20:], "XYZ ")
+	copy(header[24:], "\x07\xea\x00\x05\x00\x11") // a date
+	copy(header[36:], "acsp")
+	copy(header[48:], "ACME")
+	copy(header[52:], "CAM1")
+	table := binary.BigEndian.AppendUint32(nil, uint32(len(tags)))
+	var data []byte
+	for _, tg := range tags {
+		table = append(table, tg.sig...)
+		table = binary.BigEndian.AppendUint32(table, uint32(128+4+12*len(tags)+len(data)))
+		table = binary.BigEndian.AppendUint32(table, uint32(len(tg.data)))
+		data = append(data, tg.data...)
+		for len(data)%4 != 0 {
+			data = append(data, 0)
+		}
+	}
+	b := append(append(header, table...), data...)
+	binary.BigEndian.PutUint32(b, uint32(len(b)))
+	return b
 }
 
 func TestProcessTurnsSizesAndKeepsTheProfileAlone(t *testing.T) {
@@ -136,8 +178,8 @@ func TestProcessTurnsSizesAndKeepsTheProfileAlone(t *testing.T) {
 			t.Errorf("%d wide: %d high, want %d", rend.Width, rend.Height, want)
 		}
 		got, err := jpegseg.ICC(rend.JPEG)
-		if err != nil || !bytes.Equal(got, profile) {
-			t.Errorf("%d wide: carries %d bytes of profile, want the photo's %d", rend.Width, len(got), len(profile))
+		if err != nil || !bytes.Equal(got, r.Profile) {
+			t.Errorf("%d wide: carries %d bytes of profile, want the rebuilt %d", rend.Width, len(got), len(r.Profile))
 		}
 		if exif, _ := jpegseg.Exif(rend.JPEG); exif != nil {
 			t.Errorf("%d wide: carries EXIF", rend.Width)
@@ -151,6 +193,14 @@ func TestProcessTurnsSizesAndKeepsTheProfileAlone(t *testing.T) {
 	}
 	if len(r.ThumbHash) < 5 || len(r.PixelHash) != 64 {
 		t.Errorf("thumbhash %x, pixel hash %q", r.ThumbHash, r.PixelHash)
+	}
+	// The profile served is the photo's colour, rebuilt: called by its
+	// space's name, naming no maker, camera or date.
+	if r.Space != "Display P3" || bytes.Contains(r.Profile, []byte("ACME")) || bytes.Contains(r.Profile, []byte("CAM1")) || bytes.Contains(r.Profile, []byte("\x07\xea")) {
+		t.Errorf("space %q; the profile served keeps something of the camera's", r.Space)
+	}
+	if bytes.Equal(r.Profile, profile) {
+		t.Error("the photo's own profile served as it was")
 	}
 }
 
@@ -217,6 +267,40 @@ func TestPixelHashIsOfThePhotoShown(t *testing.T) {
 	}
 }
 
+// Stray bytes between a JPEG's segments, as some cameras leave, do not
+// lose the photo.
+func TestProcessTakesStrayBytes(t *testing.T) {
+	dir := t.TempDir()
+	path := writeJPEG(t, dir, "stray.jpg", marked(400, 300), 1, simpleProfile(t))
+	b, _ := os.ReadFile(path)
+	sos := bytes.Index(b, []byte{0xff, 0xda})
+	b = append(append(append([]byte{}, b[:sos]...), 0, 0), b[sos:]...)
+	os.WriteFile(path, b, 0o644)
+	if _, err := Process(t.Context(), path); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestProcessRefusesWhatIsNotAFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no FIFOs")
+	}
+	fifo := filepath.Join(t.TempDir(), "photo.jpg")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skip(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := Process(t.Context(), fifo); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a FIFO taken")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a FIFO read, and waited on")
+	}
+}
+
 func TestProcessRefuses(t *testing.T) {
 	dir := t.TempDir()
 	text := filepath.Join(dir, "photo.jpg")
@@ -252,11 +336,33 @@ func TestProcessHEIC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Width != 800 || r.Height != 600 || r.Profile == nil {
-		t.Errorf("%dx%d, profile %d bytes", r.Width, r.Height, len(r.Profile))
+	// Made of a PNG with no profile: sRGB, and kept so.
+	if r.Width != 800 || r.Height != 600 || r.Space != "sRGB" {
+		t.Errorf("%dx%d, in %q", r.Width, r.Height, r.Space)
 	}
 	if !redAt(t, r.Renditions[len(r.Renditions)-1], 0.03, 0.03) {
 		t.Error("the marked corner is not at the top left")
+	}
+}
+
+// On a Mac: a HEIC already in sRGB stays sRGB: converting it to the wider
+// space at 8 bits would only invite banding.
+func TestProcessKeepsAHEICsSimpleProfile(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("HEIC is decoded by macOS's sips")
+	}
+	dir := t.TempDir()
+	src := writePNG(t, dir, "src.png", marked(400, 300), 0)
+	heic := filepath.Join(dir, "srgb.heic")
+	if out, err := exec.Command("/usr/bin/sips", "-m", "/System/Library/ColorSync/Profiles/sRGB Profile.icc", "-s", "format", "heic", src, "--out", heic).CombinedOutput(); err != nil {
+		t.Skipf("sips cannot write HEIC here: %v\n%s", err, out)
+	}
+	r, err := Process(t.Context(), heic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Space != "sRGB" {
+		t.Errorf("an sRGB HEIC came out in %q", r.Space)
 	}
 }
 
@@ -267,8 +373,12 @@ func TestProcessConvertsAProfileThatIsNotSimple(t *testing.T) {
 	if err != nil || runtime.GOOS != "darwin" {
 		t.Skip("needs macOS, its sips and its ROMM RGB profile")
 	}
-	path := writeJPEG(t, t.TempDir(), "romm.jpg", marked(400, 300), 0, romm)
-	r, err := Process(t.Context(), path)
+	// Named as a sips option would be, and given relatively, as an
+	// import of "." gives names: still the photo's name, to sips.
+	dir := t.TempDir()
+	writeJPEG(t, dir, "-x.jpg", marked(400, 300), 0, romm)
+	t.Chdir(dir)
+	r, err := Process(t.Context(), "-x.jpg")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,8 +386,8 @@ func TestProcessConvertsAProfileThatIsNotSimple(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := p.Simple(); !ok || bytes.Equal(r.Profile, romm) {
-		t.Error("the renditions do not carry a simple profile in place of ROMM RGB")
+	if _, ok := p.Simple(); !ok || r.Space != "Display P3" {
+		t.Errorf("the renditions carry %q in place of ROMM RGB", r.Space)
 	}
 	if !redAt(t, r.Renditions[len(r.Renditions)-1], 0.03, 0.03) {
 		t.Error("the marked corner is lost")

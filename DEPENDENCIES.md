@@ -46,6 +46,9 @@ built files, pinned by hash.
 
 ## Programs used from the system
 
+Called by the tools, and by the server's import (`sips`).
+
 | program | for | maintained by | licence | checked by |
 |---|---|---|---|---|
+| sips (macOS's, at `/usr/bin/sips`) | `shoebox import` on a Mac: decoding a HEIC, and a photo whose colour profile is lookup tables, into a PNG, converted to macOS's Display P3 profile where its own is not simple (`internal/media`) | Apple | part of macOS | — (the system's own). HEVC is a patent-pooled codec, and the system's decoder is licensed; writing or bundling one is not (docs/plan.md, "HEIC, and Apple Photos"). What it gives is read by our own PNG reader, under the same limits as any photo, and its sizes are asked for before it decodes. Neither its output's profile nor Apple's Display P3 profile is served: renditions carry a profile rebuilt from the colour alone (`internal/icc`). Elsewhere than macOS, such photos are refused with the reason |
 | git | the gofmt gate's list of files; `dev clack` reading a Clack commit (`rev-parse`, `cat-file`) | the Git project | GPL-2.0 | — (the system's own, with the user's config as usual: `safe.directory`, a global excludes file). What it gives is not trusted: the commit, its trees and their blobs are each hashed against their SHA-1 ids, and replace refs are not followed, so neither config, attributes nor a damaged or borrowed object store changes what is built; and it runs without the caller's `GIT_*` variables, which could aim it at another repository |

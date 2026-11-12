@@ -3,13 +3,11 @@ package media
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"image/jpeg"
 	"slices"
 
+	"github.com/wisborg/shoebox/internal/icc"
 	"github.com/wisborg/shoebox/internal/jpegseg"
 	"github.com/wisborg/shoebox/internal/thumbhash"
 )
@@ -22,7 +20,7 @@ var Ladder = []int{320, 640, 1280, 1920, 2560, 3840}
 // quality is the renditions' JPEG quality.
 const quality = 90
 
-// sharpness is how much each rendition is sharpened after it is resized.
+// sharpness is how much each rendition made smaller is sharpened.
 const sharpness = 0.2
 
 // Rendition is one size of a photo: an encoded JPEG.
@@ -38,36 +36,51 @@ type Result struct {
 	// Renditions are its sizes, narrowest first; the widest stands in for
 	// the full-size file until the stripper is written.
 	Renditions []Rendition
-	// ThumbHash is its blurred impression, for Clack's placeholder.
+	// ThumbHash is its blurred impression, in sRGB, for Clack's placeholder.
 	ThumbHash []byte
-	// PixelHash is the SHA-256, in hex, of its pixels the right way up,
-	// as 8-bit values in its own colour space: the same photo imported
-	// twice, from two files, has the same.
+	// PixelHash is the SHA-256, in hex, of its pixels as decoded, shown
+	// the right way up, with its profile: the same photo imported twice,
+	// from two files, has the same (pixelHash).
 	PixelHash string
-	// Profile is the colour profile its renditions carry; nil for sRGB.
+	// Profile is the colour profile its renditions carry, rebuilt from its
+	// colour alone (icc.Rebuild); nil for sRGB, which they carry none of.
 	Profile []byte
+	// Space is what that profile is called: "sRGB" for none.
+	Space string
 }
 
 // Process makes the renditions, ThumbHash and pixel hash of the photo at
-// path. Every rendition is encoded anew, carrying its colour profile and
-// nothing else: no EXIF, no GPS, no maker notes, by construction.
+// path. Every rendition is encoded anew, carrying its colour profile --
+// rebuilt, naming no device or date -- and nothing else: no EXIF, no GPS,
+// no maker notes, by construction.
 func Process(ctx context.Context, path string) (*Result, error) {
 	p, err := load(ctx, path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	r := &Result{Width: p.w, Height: p.h, Profile: p.profile}
-	r.PixelHash = pixelHash(p)
+	r := &Result{Width: p.w, Height: p.h, PixelHash: p.pixelHash, Space: "sRGB"}
+	var colorants [3][3]float64
+	if p.profile != nil {
+		if r.Profile, err = icc.Rebuild(p.profile, p.profile.Version); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if colorants, err = p.profile.Colorants(); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		r.Space = icc.Name(colorants)
+	}
 
 	widths := slices.DeleteFunc(slices.Clone(Ladder), func(w int) bool { return w >= p.w })
-	if p.w < Ladder[len(Ladder)-1] {
-		widths = append(widths, p.w)
-	} else {
-		widths = append(widths, Ladder[len(Ladder)-1])
-	}
-	for _, w := range slices.Compact(widths) {
+	widths = append(widths, min(p.w, Ladder[len(Ladder)-1]))
+	widths = slices.Compact(widths)
+	// Widest first, each made from the one before it, unsharpened: a
+	// resize of the whole photo costs much the same whatever its width,
+	// and at these ratios a cascade is indistinguishable from it.
+	from := p.frame
+	for _, w := range slices.Backward(widths) {
 		h := max(1, int((int64(p.h)*int64(w)+int64(p.w)/2)/int64(p.w)))
-		f := p.frame.resize(w, h)
+		f := from.resize(w, h)
+		from = f
 		if w != p.w {
 			f = f.sharpen(sharpness)
 		}
@@ -76,28 +89,24 @@ func Process(ctx context.Context, path string) (*Result, error) {
 			return nil, err
 		}
 		data := b.Bytes()
-		if p.profile != nil {
-			if data, err = jpegseg.WithICC(data, p.profile); err != nil {
+		if r.Profile != nil {
+			if data, err = jpegseg.WithICC(data, r.Profile); err != nil {
 				return nil, err
 			}
 		}
 		r.Renditions = append(r.Renditions, Rendition{w, h, data})
 	}
+	slices.Reverse(r.Renditions)
 
-	// ThumbHash takes at most 100 pixels a side.
+	// ThumbHash takes at most 100 pixels a side, and is drawn as sRGB.
 	scale := min(1, 100/float64(max(p.w, p.h)))
 	tw, th := max(1, int(float64(p.w)*scale)), max(1, int(float64(p.h)*scale))
-	small := p.frame.resize(tw, th).toRGBA(p.transfer)
-	if r.ThumbHash, err = thumbhash.Encode(tw, th, small.Pix); err != nil {
+	small := from.resize(tw, th)
+	if p.profile != nil {
+		small = small.toSRGB(colorants)
+	}
+	if r.ThumbHash, err = thumbhash.Encode(tw, th, small.toRGBA(srgb).Pix); err != nil {
 		return nil, err
 	}
 	return r, nil
-}
-
-// pixelHash hashes a photo's size and its pixels as 8-bit values.
-func pixelHash(p *photo) string {
-	h := sha256.New()
-	binary.Write(h, binary.BigEndian, [2]uint32{uint32(p.w), uint32(p.h)})
-	h.Write(p.frame.toRGBA(p.transfer).Pix)
-	return hex.EncodeToString(h.Sum(nil))
 }

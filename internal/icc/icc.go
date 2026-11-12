@@ -17,6 +17,8 @@ import (
 
 // Profile is a parsed ICC profile.
 type Profile struct {
+	// Version is the header's major version: 2 or 4.
+	Version byte
 	// Class, Space and PCS are the header's device class ("mntr"), data
 	// colour space ("RGB ") and connection space ("XYZ " or "Lab ").
 	Class, Space, PCS string
@@ -37,7 +39,7 @@ func Parse(b []byte) (*Profile, error) {
 	if string(b[36:40]) != "acsp" {
 		return nil, errors.New("icc: no profile signature (acsp)")
 	}
-	p := &Profile{Class: string(b[12:16]), Space: string(b[16:20]), PCS: string(b[20:24]), Tags: map[string][]byte{}}
+	p := &Profile{Version: b[8], Class: string(b[12:16]), Space: string(b[16:20]), PCS: string(b[20:24]), Tags: map[string][]byte{}}
 	n := uint64(binary.BigEndian.Uint32(b[128:]))
 	if 132+n*12 > size {
 		return nil, fmt.Errorf("icc: %d tags, more than %d bytes hold", n, size)
@@ -124,6 +126,11 @@ func ParseCurve(d []byte) (Curve, error) {
 			t := make(table, n)
 			for i := range t {
 				t[i] = float64(binary.BigEndian.Uint16(d[12+2*i:])) / 65535
+				// Checked at the table's own points, not only at the
+				// steps below: a dip between them would be missed.
+				if i > 0 && t[i] < t[i-1] {
+					return nil, errors.New("icc: a curve table that falls")
+				}
 			}
 			c = t
 		}

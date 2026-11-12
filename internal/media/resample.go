@@ -92,21 +92,27 @@ func (f *frame) resize(w, h int) *frame {
 
 // sharpen lightly undoes the softening a resize leaves: f, plus amount of
 // how much each pixel stands out from its neighbours' 3x3 average,
-// clamped. Flat areas are left as they are.
+// clamped. Flat areas are left as they are. The 3x3 sums are made across,
+// then down, so a pixel costs six additions, not nine of each channel.
 func (f *frame) sharpen(amount float32) *frame {
+	row := 3 * f.w
+	across := make([]float32, len(f.px))
+	for y := range f.h {
+		src, dst := f.px[y*row:][:row], across[y*row:][:row]
+		for x := range f.w {
+			l, r := clampIndex(x-1, f.w)*3, clampIndex(x+1, f.w)*3
+			for c := range 3 {
+				dst[x*3+c] = src[l+c] + src[x*3+c] + src[r+c]
+			}
+		}
+	}
 	out := newFrame(f.w, f.h)
 	for y := range f.h {
-		for x := range f.w {
-			for c := range 3 {
-				var sum float32
-				for dy := -1; dy <= 1; dy++ {
-					for dx := -1; dx <= 1; dx++ {
-						sum += f.px[(clampIndex(y+dy, f.h)*f.w+clampIndex(x+dx, f.w))*3+c]
-					}
-				}
-				v := f.px[(y*f.w+x)*3+c]
-				out.px[(y*f.w+x)*3+c] = min(max(v+amount*(v-sum/9), 0), 1)
-			}
+		up, down := across[clampIndex(y-1, f.h)*row:][:row], across[clampIndex(y+1, f.h)*row:][:row]
+		mid, src, dst := across[y*row:][:row], f.px[y*row:][:row], out.px[y*row:][:row]
+		for i, v := range src {
+			avg := (up[i] + mid[i] + down[i]) / 9
+			dst[i] = min(max(v+amount*(v-avg), 0), 1)
 		}
 	}
 	return out

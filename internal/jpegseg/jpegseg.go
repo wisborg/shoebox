@@ -35,9 +35,13 @@ func Segments(jpeg []byte) ([]Segment, error) {
 	}
 	var segs []Segment
 	for at := 2; ; {
-		// Any number of 0xff fill bytes may come before a marker.
-		if at >= len(jpeg) || jpeg[at] != 0xff {
-			return nil, fmt.Errorf("jpegseg: no marker at byte %d", at)
+		// Stray bytes between segments, as some cameras and editors leave,
+		// are passed over, as decoders and browsers pass over them; then
+		// any number of 0xff fill bytes may come before a marker.
+		if next := bytes.IndexByte(jpeg[min(at, len(jpeg)):], 0xff); next < 0 {
+			return nil, fmt.Errorf("jpegseg: no marker after byte %d", at)
+		} else {
+			at += next
 		}
 		for at < len(jpeg) && jpeg[at] == 0xff {
 			at++
