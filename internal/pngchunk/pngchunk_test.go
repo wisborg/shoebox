@@ -63,6 +63,14 @@ func TestICCAndExif(t *testing.T) {
 	}
 }
 
+func TestColour(t *testing.T) {
+	p := with(encoded(t), chunk("cICP", []byte{12, 13, 0, 1}), chunk("gAMA", []byte{0, 0, 0xb1, 0x8f}))
+	cicp, gama, chrm, srgb, err := Colour(p)
+	if err != nil || !cicp || !gama || chrm || srgb {
+		t.Errorf("%v %v %v %v %v", cicp, gama, chrm, srgb, err)
+	}
+}
+
 func TestRefuses(t *testing.T) {
 	p := encoded(t)
 	bad := with(p, chunk("eXIf", []byte("x")))

@@ -128,7 +128,7 @@ func ParseCurve(d []byte) (Curve, error) {
 				t[i] = float64(binary.BigEndian.Uint16(d[12+2*i:])) / 65535
 				// Checked at the table's own points, not only at the
 				// steps below: a dip between them would be missed.
-				if i > 0 && t[i] < t[i-1] {
+				if i > 0 && t[i] < t[i-1]-fallTolerance {
 					return nil, errors.New("icc: a curve table that falls")
 				}
 			}
@@ -153,19 +153,42 @@ func ParseCurve(d []byte) (Curve, error) {
 		return nil, fmt.Errorf("icc: a curve of type %q", d[:4])
 	}
 	// Never falling, at a fine step, and from 0 to near 1: as an encoded
-	// value is undone, a falling curve would have no one answer.
+	// value is undone, a falling curve would have no one answer. A fall too
+	// small to see is let be, as at the seam of a parametric curve's two
+	// parts (ROMM RGB's, which drops by 1e-4 of the light at its toe); the
+	// transfer that undoes a curve takes it as level (media).
 	last := -1.0
 	for i := 0; i <= 1024; i++ {
 		v := c.Linear(float64(i) / 1024)
-		if math.IsNaN(v) || v < last-1e-9 {
+		if math.IsNaN(v) || v < last-fallTolerance {
 			return nil, errors.New("icc: a curve that falls, or is not a number")
 		}
-		last = v
+		last = max(last, v)
 	}
 	if c.Linear(0) > 0.01 || c.Linear(1) < 0.99 {
 		return nil, errors.New("icc: a curve that does not run from 0 to 1")
 	}
 	return c, nil
+}
+
+// fallTolerance is the most of the light a curve may fall by, between two
+// neighbouring points, and still be taken.
+const fallTolerance = 1e-3
+
+// Grey returns a grey profile's tone curve (kTRC), if it is one of a tone
+// curve alone; a grey photo's values are each the light of all three of
+// sRGB's channels alike.
+func (p *Profile) Grey() (Curve, bool) {
+	if p.Space != "GRAY" || p.PCS != "XYZ " {
+		return nil, false
+	}
+	for _, t := range lutTags {
+		if _, ok := p.Tags[t]; ok {
+			return nil, false
+		}
+	}
+	c, err := ParseCurve(p.Tags["kTRC"])
+	return c, err == nil
 }
 
 type gamma float64

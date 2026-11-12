@@ -102,3 +102,26 @@ func Exif(png []byte) ([]byte, error) {
 	}
 	return nil, nil
 }
+
+// Colour says which of the chunks that give a PNG's colour, other than
+// iCCP, it has: cICP (which takes precedence over iCCP), gAMA and cHRM
+// (which iCCP and sRGB take precedence over), and sRGB.
+func Colour(png []byte) (cicp, gama, chrm, srgb bool, err error) {
+	chunks, err := Chunks(png)
+	if err != nil {
+		return false, false, false, false, err
+	}
+	for _, c := range chunks {
+		switch c.Type {
+		case "cICP":
+			cicp = true
+		case "gAMA":
+			gama = true
+		case "cHRM":
+			chrm = true
+		case "sRGB":
+			srgb = true
+		}
+	}
+	return cicp, gama, chrm, srgb, nil
+}

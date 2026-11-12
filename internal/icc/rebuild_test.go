@@ -2,6 +2,7 @@ package icc
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"testing"
 )
@@ -54,7 +55,8 @@ func TestRebuild(t *testing.T) {
 		if a != o {
 			t.Errorf("%s: primaries differ", c.file)
 		}
-		if got := Name(a); got != c.name {
+		cs, _ := p.Simple()
+		if got := Name(a, cs); got != c.name {
 			t.Errorf("%s: called %q, want %q", c.file, got, c.name)
 		}
 		for _, field := range [][2]int{{4, 8}, {40, 68}, {80, 100}} {
@@ -89,8 +91,71 @@ func TestATableThatDipsIsRefused(t *testing.T) {
 	for i := range points {
 		points[i] = uint16(i * 16)
 	}
-	points[546] = 0 // between the steps the check walks
+	points[546] = 0 // between the steps the check walks, and far below its neighbours
 	if _, err := ParseCurve(curv(points...)); err == nil {
 		t.Error("a table with a dip taken")
+	}
+}
+
+// Of sRGB's primaries but BT.709's curve: not called sRGB.
+func TestNameNeedsTheCurveToo(t *testing.T) {
+	b, err := os.ReadFile("/System/Library/ColorSync/Profiles/ITU-709.icc")
+	if err != nil {
+		t.Skip("no macOS profiles here")
+	}
+	p, _ := Parse(b)
+	c, _ := p.Colorants()
+	cs, _ := p.Simple()
+	if got := Name(c, cs); got == "sRGB" {
+		t.Errorf("BT.709 called %q", got)
+	}
+}
+
+// A tag declared longer than its value carries nothing past it into the
+// rebuilt profile: a maker's name hidden there stays behind.
+func TestRebuildTakesEachValueAndNoMore(t *testing.T) {
+	tags := matrixProfile(srgb)
+	tags["rXYZ"] = append(xyz(), "ACME Camera Co."...)
+	trc := append(append([]byte{}, srgb...), " MODEL-7 "...)
+	trc[5] = 'X' // a reserved byte, not zero
+	tags["rTRC"] = trc
+	p, err := Parse(profile("RGB ", tags))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := Rebuild(p, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(out, []byte("ACME")) || bytes.Contains(out, []byte("MODEL")) {
+		t.Error("something past a tag's value was carried across")
+	}
+	q, err := Parse(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := q.Tags["rTRC"]; !bytes.Equal(r[4:8], []byte{0, 0, 0, 0}) {
+		t.Errorf("rTRC's reserved bytes carried across: %q", r[4:8])
+	}
+}
+
+// ROMM RGB's curve drops by 1e-4 of the light at the seam of its two
+// parts: matrix and curves, and kept as such.
+func TestROMMIsSimple(t *testing.T) {
+	b, err := os.ReadFile("/System/Library/ColorSync/Profiles/ROMM RGB.icc")
+	if err != nil {
+		t.Skip("no macOS profiles here")
+	}
+	p, _ := Parse(b)
+	if _, ok := p.Simple(); !ok {
+		t.Error("ROMM RGB not simple")
+	}
+}
+
+func TestGrey(t *testing.T) {
+	p, _ := Parse(profile("GRAY", map[string][]byte{"kTRC": curv(563), "wtpt": xyz()}))
+	c, ok := p.Grey()
+	if !ok || math.Abs(c.Linear(0.5)-math.Pow(0.5, 563.0/256)) > 1e-6 {
+		t.Errorf("a grey profile of gamma 2.2: %v", ok)
 	}
 }

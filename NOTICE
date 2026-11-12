@@ -2,9 +2,11 @@ Shoebox
 Copyright 2026 Jesper Wisborg Krogh
 
 This product includes Clack (https://github.com/wisborg/clack), Copyright 2026
-Jesper Wisborg Krogh, under the Apache License 2.0. Clack's ThumbHash decoder
-follows the format's reference implementation, and carries its notice, which
-is reproduced here as Clack's NOTICE does:
+Jesper Wisborg Krogh, under the Apache License 2.0. Clack's ThumbHash decoder,
+and Shoebox's ThumbHash encoder (internal/thumbhash, a copy of Clack's tools'
+own, built into the shoebox binary), follow the format's reference
+implementation, and carry its notice, which is reproduced here as Clack's
+NOTICE does:
 
 ThumbHash (https://github.com/evanw/thumbhash)
 Copyright (c) 2023 Evan Wallace

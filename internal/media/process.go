@@ -23,6 +23,29 @@ const quality = 90
 // sharpness is how much each rendition made smaller is sharpened.
 const sharpness = 0.2
 
+// maxSide is the most pixels a JPEG may be on a side.
+const maxSide = 65535
+
+// sizes are the sizes of a w by h photo's renditions, narrowest first:
+// the ladder's widths narrower than it, and its own width if that is
+// narrower than the widest; none taller than a JPEG may be.
+func sizes(w, h int) [][2]int {
+	widths := slices.DeleteFunc(slices.Clone(Ladder), func(l int) bool { return l >= w })
+	widths = append(widths, min(w, Ladder[len(Ladder)-1]))
+	var out [][2]int
+	for _, rw := range widths {
+		rh := max(1, int((int64(h)*int64(rw)+int64(w)/2)/int64(w)))
+		if rh > maxSide {
+			rw = max(1, int(int64(maxSide)*int64(w)/int64(h)))
+			rh = max(1, int((int64(h)*int64(rw)+int64(w)/2)/int64(w)))
+		}
+		if len(out) == 0 || out[len(out)-1][0] != rw {
+			out = append(out, [2]int{rw, rh})
+		}
+	}
+	return out
+}
+
 // Rendition is one size of a photo: an encoded JPEG.
 type Rendition struct {
 	Width, Height int
@@ -39,11 +62,12 @@ type Result struct {
 	// ThumbHash is its blurred impression, in sRGB, for Clack's placeholder.
 	ThumbHash []byte
 	// PixelHash is the SHA-256, in hex, of its pixels as decoded, shown
-	// the right way up, with its profile: the same photo imported twice,
-	// from two files, has the same (pixelHash).
+	// the right way up, with its colour space: the same photo imported
+	// twice, from two files, has the same (pixelHash).
 	PixelHash string
 	// Profile is the colour profile its renditions carry, rebuilt from its
-	// colour alone (icc.Rebuild); nil for sRGB, which they carry none of.
+	// colour alone (icc.Rebuild); nil for sRGB -- a photo tagged sRGB as
+	// well as one not tagged, or a grey one -- which they carry none of.
 	Profile []byte
 	// Space is what that profile is called: "sRGB" for none.
 	Space string
@@ -58,34 +82,32 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	r := &Result{Width: p.w, Height: p.h, PixelHash: p.pixelHash, Space: "sRGB"}
+	pw, ph := p.w, p.h
+	r := &Result{Width: pw, Height: ph, PixelHash: p.pixelHash, Profile: p.rebuilt, Space: "sRGB"}
 	var colorants [3][3]float64
 	if p.profile != nil {
-		if r.Profile, err = icc.Rebuild(p.profile, p.profile.Version); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
+		curves, _ := p.profile.Simple()
 		if colorants, err = p.profile.Colorants(); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		r.Space = icc.Name(colorants)
+		r.Space = icc.Name(colorants, curves)
 	}
 
-	widths := slices.DeleteFunc(slices.Clone(Ladder), func(w int) bool { return w >= p.w })
-	widths = append(widths, min(p.w, Ladder[len(Ladder)-1]))
-	widths = slices.Compact(widths)
 	// Widest first, each made from the one before it, unsharpened: a
 	// resize of the whole photo costs much the same whatever its width,
-	// and at these ratios a cascade is indistinguishable from it.
+	// and at these ratios a cascade is indistinguishable from it. The
+	// full-size frame is let go once the widest is made of it.
 	from := p.frame
-	for _, w := range slices.Backward(widths) {
-		h := max(1, int((int64(p.h)*int64(w)+int64(p.w)/2)/int64(p.w)))
+	p.frame = nil
+	for _, size := range slices.Backward(sizes(pw, ph)) {
+		w, h := size[0], size[1]
 		f := from.resize(w, h)
 		from = f
-		if w != p.w {
+		if w != pw {
 			f = f.sharpen(sharpness)
 		}
 		var b bytes.Buffer
-		if err := jpeg.Encode(&b, f.toRGBA(p.transfer), &jpeg.Options{Quality: quality}); err != nil {
+		if err := jpeg.Encode(&b, f.toRGBA(p.out), &jpeg.Options{Quality: quality}); err != nil {
 			return nil, err
 		}
 		data := b.Bytes()
@@ -99,10 +121,10 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	slices.Reverse(r.Renditions)
 
 	// ThumbHash takes at most 100 pixels a side, and is drawn as sRGB.
-	scale := min(1, 100/float64(max(p.w, p.h)))
-	tw, th := max(1, int(float64(p.w)*scale)), max(1, int(float64(p.h)*scale))
+	scale := min(1, 100/float64(max(pw, ph)))
+	tw, th := max(1, int(float64(pw)*scale)), max(1, int(float64(ph)*scale))
 	small := from.resize(tw, th)
-	if p.profile != nil {
+	if p.rebuilt != nil {
 		small = small.toSRGB(colorants)
 	}
 	if r.ThumbHash, err = thumbhash.Encode(tw, th, small.toRGBA(srgb).Pix); err != nil {

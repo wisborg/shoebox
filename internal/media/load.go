@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"syscall"
 
 	"github.com/wisborg/shoebox/internal/exif"
 	"github.com/wisborg/shoebox/internal/icc"
@@ -40,12 +41,14 @@ const (
 const displayP3 = "/System/Library/ColorSync/Profiles/Display P3.icc"
 
 // photo is a photo as loaded: its pixels in linear light, the right way
-// up; the profile they are in (nil for none: sRGB, as browsers take it),
-// with its transfer; and the hash of its pixels.
+// up; the transfers they came in by and go out by; the profile they go
+// out in, rebuilt (nil: sRGB, which is served with none); and the hash of
+// its pixels.
 type photo struct {
 	*frame
+	in, out   *transfer
 	profile   *icc.Profile
-	transfer  *transfer
+	rebuilt   []byte
 	pixelHash string
 }
 
@@ -65,31 +68,22 @@ func kind(b []byte) string {
 	return ""
 }
 
-// readFile reads a regular file of at most MaxBytes, opened once: not a
-// FIFO or a device, which would block or never end, nor a file that grew
-// past the limit after it was looked at.
+// readFile reads a regular file of at most MaxBytes: opened without
+// blocking, since opening a FIFO waits for a writer, and refused if it is
+// not a regular file once open; read through a limit, so that one that
+// grew past it after it was looked at is refused too.
 func readFile(path string) ([]byte, error) {
-	// Looked at before it is opened: opening a FIFO blocks until
-	// something writes to it.
-	before, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !before.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
-	}
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	// And the file opened is that file, not one put in its place since.
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(before, info) {
-		return nil, errors.New("changed while it was being opened")
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, MaxBytes+1))
 	if err != nil {
@@ -109,18 +103,18 @@ func load(ctx context.Context, path string) (*photo, error) {
 	}
 	switch kind(b) {
 	case "jpeg":
-		return loadJPEG(ctx, path, b)
+		return loadJPEG(ctx, b)
 	case "png":
-		return loadPNG(ctx, path, b, false)
+		return loadPNG(ctx, b, false)
 	case "heic":
 		// Decoded by the system's own decoder (docs/plan.md, "HEIC, and
 		// Apple Photos").
-		return throughSips(ctx, path, true)
+		return throughSips(ctx, b, "heic")
 	}
 	return nil, errors.New("not a photo Shoebox takes: JPEG, PNG or HEIC, by its contents")
 }
 
-func loadJPEG(ctx context.Context, path string, b []byte) (*photo, error) {
+func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 	if err := checkSize(jpeg.DecodeConfig(bytes.NewReader(b))); err != nil {
 		return nil, err
 	}
@@ -129,44 +123,52 @@ func loadJPEG(ctx context.Context, path string, b []byte) (*photo, error) {
 		// A profile that cannot be put together is the system's to make
 		// sense of, as a browser's colour management would, not a reason
 		// to lose the photo.
-		return throughSips(ctx, path, false)
+		return throughSips(ctx, b, "jpg")
 	}
-	profile, t, simple := transferOf(raw)
-	if !simple {
-		return throughSips(ctx, path, false)
+	c, ok := colourOf(raw)
+	if !ok {
+		return throughSips(ctx, b, "jpg")
 	}
 	img, err := jpeg.Decode(bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
 	tiff, _ := jpegseg.Exif(b) // malformed: no orientation (orientation)
-	return newPhoto(img, profile, raw, t, orientation(tiff)), nil
+	return newPhoto(img, c, orientation(tiff)), nil
 }
 
 // loadPNG reads a PNG. fromSips: it is sips's decoding of a photo, whose
-// profile must be simple by now.
-func loadPNG(ctx context.Context, path string, b []byte, fromSips bool) (*photo, error) {
+// colour must be a simple profile by now (sips writes a cICP beside it,
+// which agrees).
+func loadPNG(ctx context.Context, b []byte, fromSips bool) (*photo, error) {
 	if err := checkSize(png.DecodeConfig(bytes.NewReader(b))); err != nil {
 		return nil, err
 	}
 	raw, err := pngchunk.ICC(b)
-	profile, t, simple := transferOf(raw)
-	if err != nil || !simple {
+	c, ok := colourOf(raw)
+	if err == nil && ok && !fromSips {
+		// Colour given otherwise than by a profile Go can read: cICP,
+		// which comes before iCCP, or gAMA or cHRM where there is neither
+		// iCCP nor sRGB. The system's to read, not taken for sRGB.
+		cicp, gama, chrm, isSRGB, cerr := pngchunk.Colour(b)
+		ok = cerr == nil && !cicp && (raw != nil || isSRGB || (!gama && !chrm))
+	}
+	if err != nil || !ok {
 		if fromSips {
-			return nil, errors.New("sips gave a profile that is not simple, though asked for Display P3")
+			return nil, errors.New("sips gave colour Shoebox cannot read, though asked for Display P3")
 		}
-		return throughSips(ctx, path, false)
+		return throughSips(ctx, b, "png")
 	}
 	img, err := png.Decode(bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
 	tiff, _ := pngchunk.Exif(b)
-	return newPhoto(img, profile, raw, t, orientation(tiff)), nil
+	return newPhoto(img, c, orientation(tiff)), nil
 }
 
-func newPhoto(img image.Image, profile *icc.Profile, raw []byte, t *transfer, o int) *photo {
-	return &photo{fromImage(img, t, o), profile, t, pixelHash(img, o, raw)}
+func newPhoto(img image.Image, c colour, o int) *photo {
+	return &photo{fromImage(img, c.in, o), c.in, c.out, c.profile, c.rebuilt, pixelHash(img, o, c.rebuilt)}
 }
 
 func checkSize(c image.Config, err error) error {
@@ -183,21 +185,48 @@ func checkPixels(w, h int) error {
 	return nil
 }
 
-// transferOf is a raw profile parsed, its transfer, and whether it is
-// simple: nil (sRGB) is; one that cannot be parsed is not.
-func transferOf(raw []byte) (*icc.Profile, *transfer, bool) {
+// colour is how a photo's values are read and written: the transfer they
+// come in by, the one they go out by, and the profile they go out in,
+// rebuilt (nil for sRGB).
+type colour struct {
+	in, out *transfer
+	profile *icc.Profile
+	rebuilt []byte
+}
+
+// colourOf is the colour of a raw profile, and whether Go can read by it:
+// none, sRGB itself, any other simple RGB profile, or a grey one of a
+// tone curve. A photo in sRGB, tagged or not, is served as sRGB, with no
+// profile -- the same photo either way. A grey photo's values are read by
+// its curve and written as sRGB's.
+func colourOf(raw []byte) (colour, bool) {
 	if raw == nil {
-		return nil, srgb, true
+		return colour{srgb, srgb, nil, nil}, true
 	}
 	p, err := icc.Parse(raw)
 	if err != nil {
-		return nil, nil, false
+		return colour{}, false
+	}
+	if g, ok := p.Grey(); ok {
+		return colour{newTransfer([3]icc.Curve{g, g, g}), srgb, nil, nil}, true
 	}
 	curves, ok := p.Simple()
 	if !ok {
-		return nil, nil, false
+		return colour{}, false
 	}
-	return p, newTransfer(curves), true
+	t := newTransfer(curves)
+	colorants, err := p.Colorants()
+	if err != nil {
+		return colour{}, false
+	}
+	if icc.Name(colorants, curves) == "sRGB" {
+		return colour{t, t, nil, nil}, true
+	}
+	rebuilt, err := icc.Rebuild(p, p.Version)
+	if err != nil {
+		return colour{}, false
+	}
+	return colour{t, t, p, rebuilt}, true
 }
 
 // orientation is the EXIF orientation in tiff, or 1. EXIF from cameras of
@@ -216,29 +245,31 @@ func orientation(tiff []byte) int {
 
 var sipsSize = regexp.MustCompile(`(?m)^\s*pixel(Width|Height): (\d+)$`)
 
-// throughSips decodes the photo at path with macOS's sips, into a PNG,
-// which it reads: converted to Display P3 unless it is a HEIC whose own
-// profile is simple, which is kept (converting sRGB into the wider space
-// at 8 bits invites banding). A HEIC's size is asked of sips, from its
-// header, before it is decoded. Only on macOS: elsewhere such a photo is
-// refused, with the reason.
-func throughSips(ctx context.Context, path string, heic bool) (*photo, error) {
+// throughSips decodes a photo, the bytes already read and checked, with
+// macOS's sips, into a PNG, which it reads. The bytes are written to a
+// file of its own for sips, so that what sips decodes is what was checked,
+// whatever has become of the photo's own file since, and no name of the
+// photo's reaches sips's options. Converted to Display P3 unless it is a
+// HEIC whose own profile Go can read, which is kept (converting sRGB into
+// the wider space at 8 bits invites banding). A HEIC's size is asked of
+// sips, from its header, before it is decoded. Only on macOS: elsewhere
+// such a photo is refused, with the reason.
+func throughSips(ctx context.Context, b []byte, ext string) (*photo, error) {
 	if runtime.GOOS != "darwin" {
-		return nil, errors.New("a HEIC, or a photo whose colour profile is lookup tables, needs macOS's sips to import (shoebox import, on a Mac)")
-	}
-	// Absolute, so that no name is taken for one of sips's options.
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
+		return nil, errors.New("its colour is read only through macOS's sips: a HEIC; a colour profile of lookup tables, of CMYK or that cannot be read; a PNG's colour given by cICP, gAMA or cHRM (shoebox import, on a Mac)")
 	}
 	dir, err := os.MkdirTemp("", "shoebox-sips-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	in := filepath.Join(dir, "photo."+ext)
+	if err := os.WriteFile(in, b, 0o600); err != nil {
+		return nil, err
+	}
 	convert := true
-	if heic {
-		out, err := sips(ctx, "-g", "pixelWidth", "-g", "pixelHeight", abs)
+	if ext == "heic" {
+		out, err := sips(ctx, "-g", "pixelWidth", "-g", "pixelHeight", in)
 		if err != nil {
 			return nil, err
 		}
@@ -249,13 +280,13 @@ func throughSips(ctx context.Context, path string, heic bool) (*photo, error) {
 		if err := checkPixels(size["Width"], size["Height"]); err != nil {
 			return nil, err
 		}
-		// Its profile: kept if it is simple. None at all is sRGB.
+		// Its profile: kept if Go can read by it. None at all is sRGB.
 		extracted := filepath.Join(dir, "profile.icc")
-		if _, err := sips(ctx, "--extractProfile", extracted, abs); err != nil {
+		if _, err := sips(ctx, "--extractProfile", extracted, in); err != nil {
 			convert = false
 		} else if raw, err := os.ReadFile(extracted); err == nil {
-			_, _, simple := transferOf(raw)
-			convert = !simple
+			_, ok := colourOf(raw)
+			convert = !ok
 		}
 	}
 	out := filepath.Join(dir, "decoded.png")
@@ -263,14 +294,14 @@ func throughSips(ctx context.Context, path string, heic bool) (*photo, error) {
 	if convert {
 		args = append(args, "-m", displayP3)
 	}
-	if _, err := sips(ctx, append(args, abs, "--out", out)...); err != nil {
+	if _, err := sips(ctx, append(args, in, "--out", out)...); err != nil {
 		return nil, err
 	}
-	b, err := readFile(out)
+	decoded, err := readFile(out)
 	if err != nil {
 		return nil, fmt.Errorf("sips's PNG: %w", err)
 	}
-	return loadPNG(ctx, out, b, true)
+	return loadPNG(ctx, decoded, true)
 }
 
 // sips runs macOS's sips, and returns what it wrote, or its own words.
@@ -308,9 +339,10 @@ func stored(o, w, h, x, y int) (int, int) {
 }
 
 // pixelHash is the SHA-256 of a photo's pixels as decoded, in the order
-// they are shown, 16 bits a channel, with its size and its profile: the
-// same photo, stored upright or turned with a tag, from two files, hashes
-// alike; the same values in two colour spaces do not. Decoded values, not
+// they are shown, 16 bits a channel, with its size and its colour space
+// (its profile as rebuilt, none for sRGB): the same photo, stored upright
+// or turned with a tag, tagged sRGB or not, from two files, hashes alike;
+// the same values in two colour spaces do not. Decoded values, not
 // Shoebox's own arithmetic on them, so that a change to that does not
 // change every photo's hash. (A photo decoded by sips is hashed as sips
 // decodes it.)

@@ -13,6 +13,12 @@ are kept apart from the tools' (`docs/plan.md`, "Dependencies").
 
 Nothing else yet.
 
+## Code that follows another's
+
+| what | for | follows | licence | kept in step by |
+|---|---|---|---|---|
+| `internal/thumbhash`, the ThumbHash encoder and decoder, built into the binary | each photo's placeholder, made at import | ThumbHash's reference implementation (Evan Wallace), the format's only definition; a copy of Clack's `tools/internal/thumbhash`, ours | ours, Apache-2.0; it carries the reference implementation's MIT notice (`NOTICE`) | `testdata/thumbhash.json`, a copy of Clack's shared fixture, which its tests must reproduce byte for byte: so what Shoebox makes is what Clack's decoder is tested on |
+
 ## Served to the browser
 
 | what | for | why not ours | maintained by | licence | checked by |

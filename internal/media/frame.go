@@ -37,18 +37,6 @@ type transfer struct {
 	toCode [3][]uint8
 }
 
-// srgbCurve is sRGB's tone curve: what a photo with no profile is taken
-// to be in, as browsers take it.
-type srgbCurve struct{}
-
-func (srgbCurve) Linear(v float64) float64 {
-	v = math.Min(1, math.Max(0, v))
-	if v <= 0.04045 {
-		return v / 12.92
-	}
-	return math.Pow((v+0.055)/1.055, 2.4)
-}
-
 // newTransfer makes the transfer for a photo's curves.
 func newTransfer(curves [3]icc.Curve) *transfer {
 	t := &transfer{}
@@ -88,7 +76,7 @@ func (t *transfer) encode(c int, v float32) uint8 {
 }
 
 // srgb is the transfer of a photo with no profile, and of a ThumbHash.
-var srgb = newTransfer([3]icc.Curve{srgbCurve{}, srgbCurve{}, srgbCurve{}})
+var srgb = newTransfer([3]icc.Curve{icc.SRGBCurve{}, icc.SRGBCurve{}, icc.SRGBCurve{}})
 
 // sampler reads a decoded image's pixel at x, y (from its bounds' corner)
 // as 16-bit red, green and blue, as stored: by the image's own type where

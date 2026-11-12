@@ -24,25 +24,42 @@ func (p *Profile) Colorants() ([3][3]float64, error) {
 	return m, nil
 }
 
-// named are the spaces a rebuilt profile is called by, when its primaries
-// are theirs: D50 colorants as their own profiles give them.
-var named = []struct {
-	name string
-	xyz  [3][3]float64
-}{
-	{"sRGB", [3][3]float64{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}},
-	{"Display P3", [3][3]float64{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}},
-	{"Adobe RGB (1998)", [3][3]float64{{0.6097, 0.3111, 0.0195}, {0.2053, 0.6257, 0.0609}, {0.1492, 0.0632, 0.7446}}},
+// SRGBCurve is sRGB's tone curve.
+type SRGBCurve struct{}
+
+func (SRGBCurve) Linear(v float64) float64 {
+	v = clamp(v)
+	if v <= 0.04045 {
+		return v / 12.92
+	}
+	return math.Pow((v+0.055)/1.055, 2.4)
 }
 
-// Name is what a rebuilt profile of these primaries is called: a common
-// space's name, or "RGB".
-func Name(colorants [3][3]float64) string {
+// named are the spaces a rebuilt profile is called by, when its primaries
+// and tone curve are theirs: D50 colorants as their own profiles give
+// them.
+var named = []struct {
+	name  string
+	xyz   [3][3]float64
+	curve Curve
+}{
+	{"sRGB", [3][3]float64{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}, SRGBCurve{}},
+	{"Display P3", [3][3]float64{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}, SRGBCurve{}},
+	{"Adobe RGB (1998)", [3][3]float64{{0.6097, 0.3111, 0.0195}, {0.2053, 0.6257, 0.0609}, {0.1492, 0.0632, 0.7446}}, gamma(563.0 / 256)},
+}
+
+// Name is what a profile of these primaries and curves is called: a
+// common space's name, if both are that space's, or "RGB". Primaries
+// alone would call BT.709, of sRGB's primaries but another curve, sRGB.
+func Name(colorants [3][3]float64, curves [3]Curve) string {
 	for _, n := range named {
 		close := true
 		for i := range 3 {
 			for j := range 3 {
 				close = close && math.Abs(n.xyz[i][j]-colorants[i][j]) < 0.003
+			}
+			for _, v := range []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9} {
+				close = close && math.Abs(n.curve.Linear(v)-curves[i].Linear(v)) < 1e-3
 			}
 		}
 		if close {
@@ -61,23 +78,36 @@ func Name(colorants [3][3]float64) string {
 // The profile is of the version the original was (2 or 4), so that its
 // tags are of types that version has.
 func Rebuild(p *Profile, version byte) ([]byte, error) {
-	if _, ok := p.Simple(); !ok {
+	curves, ok := p.Simple()
+	if !ok {
 		return nil, errors.New("icc: only a simple profile is rebuilt")
 	}
 	colorants, err := p.Colorants()
 	if err != nil {
 		return nil, err
 	}
-	name := Name(colorants)
+	name := Name(colorants, curves)
 	type tag struct {
 		sig  string
 		data []byte
 	}
 	var tags []tag
+	// Each written anew, of its type's own length and nothing past it,
+	// its reserved bytes zero: a tag declared longer than its value, or
+	// overlapping another, carries nothing more across.
 	for _, sig := range []string{"wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "chad"} {
-		if d, ok := p.Tags[sig]; ok {
-			tags = append(tags, tag{sig, d})
+		d, ok := p.Tags[sig]
+		if !ok {
+			continue
 		}
+		exact, ok := exactly(d)
+		if !ok {
+			if sig == "chad" || sig == "wtpt" {
+				continue // not needed to draw the colour; dropped if odd
+			}
+			return nil, errors.New("icc: tag " + sig + " is of no type a rebuilt profile holds")
+		}
+		tags = append(tags, tag{sig, exact})
 	}
 	if version >= 4 {
 		tags = append(tags, tag{"desc", mluc(name)}, tag{"cprt", mluc("No copyright, use freely")})
@@ -125,6 +155,38 @@ func Rebuild(p *Profile, version byte) ([]byte, error) {
 	out := append(append(header, table...), data...)
 	binary.BigEndian.PutUint32(out, uint32(len(out)))
 	return out, nil
+}
+
+// exactly is a tag's value of one of the types a rebuilt profile holds
+// (XYZ, curv, para, sf32 of a 3x3 matrix), of its type's length and
+// nothing past it, its reserved bytes zero; false if it is none of those.
+func exactly(d []byte) ([]byte, bool) {
+	if len(d) < 12 {
+		return nil, false
+	}
+	n := 0
+	switch string(d[:4]) {
+	case "XYZ ":
+		n = 20
+	case "curv":
+		n = 12 + 2*int(binary.BigEndian.Uint32(d[8:]))
+	case "para":
+		counts := []int{1, 3, 4, 5, 7}
+		if fn := int(binary.BigEndian.Uint16(d[8:])); fn < len(counts) {
+			n = 12 + 4*counts[fn]
+		}
+	case "sf32":
+		n = 8 + 4*9
+	}
+	if n == 0 || n > len(d) {
+		return nil, false
+	}
+	out := append([]byte{}, d[:n]...)
+	clear(out[4:8])
+	if string(out[:4]) == "para" {
+		clear(out[10:12])
+	}
+	return out, true
 }
 
 // mluc is a multiLocalizedUnicodeType of one record, in English.
