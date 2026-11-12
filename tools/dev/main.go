@@ -250,14 +250,15 @@ func cmdGates(ctx context.Context, args []string) error {
 		status[i] = "ok"
 		err := g.run()
 		if ctx.Err() != nil {
-			// Interrupted, whatever this gate said: it says so, with what
-			// it said (which may be a failure of its own), and the run fails.
+			// The run fails, interrupted. A gate that failed then may have
+			// been cut off, or failed of itself: said, with what it said.
+			// One that finished keeps what it found.
+			failed = true
 			if err != nil {
 				fmt.Println(err)
+				status[i] = "interrupted"
+				continue
 			}
-			status[i] = "interrupted"
-			failed = true
-			continue
 		}
 		if errors.Is(err, errSkipped) {
 			// Not checked is not passed: the run fails, saying why.
@@ -275,6 +276,9 @@ func cmdGates(ctx context.Context, args []string) error {
 	fmt.Println()
 	for i, g := range gates {
 		fmt.Printf("  %-14s %s\n", g.name, status[i])
+	}
+	if ctx.Err() != nil {
+		fmt.Println("\n  interrupted: the run did not finish")
 	}
 	if failed {
 		return silent
@@ -400,8 +404,9 @@ const defaultClack = "../clack"
 // pinned are the files of Clack's build that Shoebox serves.
 var pinned = []string{"clack.min.js", "clack.min.js.map"}
 
-// commitHash is a SHA-1 object id as git writes it: a commit's, or any.
-var commitHash = regexp.MustCompile(`^[0-9a-f]{40}$`)
+// objectID is a SHA-1 object id as git writes it: a commit's, a tree's,
+// a blob's.
+var objectID = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func cmdClack(ctx context.Context, args []string) error {
 	rev, repo, verify, err := clackArgs(args)
@@ -464,7 +469,7 @@ func buildClack(ctx context.Context, repo, rev string) (string, map[string][]byt
 		return "", nil, fmt.Errorf("dev clack: %q in %s (if it is Clack's, fetched there?): %w", rev, repo, err)
 	}
 	commit := strings.TrimSpace(string(out))
-	if !commitHash.MatchString(commit) {
+	if !objectID.MatchString(commit) {
 		return "", nil, fmt.Errorf("dev clack: git gave %q for %s", commit, rev)
 	}
 	// The commit as it is, not the working tree: whatever is uncommitted
@@ -605,9 +610,14 @@ func gitOutput(ctx context.Context, repo string, args ...string) ([]byte, error)
 // reads is checked object by object whatever any config says.
 func gitIn(ctx context.Context, repo string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-C", repo}, args...)...)
-	cmd.Env = withoutGit(os.Environ())
+	cmd.Env = append(withoutGit(os.Environ()), gitEnv...)
 	return cmd
 }
+
+// gitEnv is added to the environment of every git gitIn makes: nothing,
+// but for the tests, which keep the machine's own git config away from
+// the code they test.
+var gitEnv []string
 
 // withoutGit is env without the variables that tell git where a
 // repository is or how to read it.
@@ -650,7 +660,7 @@ func isRepository(ctx context.Context, repo string) error {
 // outside dir, nor two names one disk takes for the same overwrite each
 // other.
 func extract(ctx context.Context, repo, commit, dir string) (err error) {
-	// SHA-1 only: a pin names a commit by a SHA-1 id (commitHash), and a
+	// SHA-1 only: a pin names a commit by a SHA-1 id (objectID), and a
 	// repository of SHA-256 objects has none.
 	format, err := gitOutput(ctx, repo, "rev-parse", "--show-object-format")
 	if err != nil {
@@ -672,7 +682,7 @@ func extract(ctx context.Context, repo, commit, dir string) (err error) {
 	// way through writing an object no one will read.
 	defer func() {
 		if err != nil {
-			store.abort()
+			err = store.abort(err)
 		}
 	}()
 	body, err := store.read(commit, "commit")
@@ -694,7 +704,7 @@ func extract(ctx context.Context, repo, commit, dir string) (err error) {
 func writeTree(store *objects, root *os.Root, id, path string) error {
 	body, err := store.read(id, "tree")
 	if err != nil {
-		return fmt.Errorf("tree %s: %w", path, err)
+		return fmt.Errorf("tree %q: %w", "/"+path, err)
 	}
 	size := sha1.Size
 	for len(body) > 0 {
@@ -740,15 +750,30 @@ func writeTree(store *objects, root *os.Root, id, path string) error {
 
 // checkoutName reports whether git would check out a tree entry of this
 // name, so that what is built is the tree a checkout would be: not empty,
-// ".", "..", nor holding a slash, a backslash or a colon (Windows' path
-// and stream separators, which git refuses everywhere by default), nor
-// .git in any of the spellings a disk takes for it (any case; trailing
-// dots or spaces, which Windows drops; NTFS's short name; the characters
-// HFS+ ignores).
+// ".", "..", nor holding a slash, nor .git in any of the spellings a disk
+// takes for it -- any case; trailing dots or spaces, which Windows drops;
+// NTFS's short name (git~1) and its streams (.git:...); a part after a
+// backslash, which Windows takes for a separator; the characters HFS+
+// ignores. A colon or a backslash elsewhere is a name git checks out on
+// a Mac or Linux, as it is here.
 func checkoutName(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\:") {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
 		return false
 	}
+	for _, part := range strings.Split(name, "\\") {
+		if part == "." || part == ".." {
+			return false
+		}
+		stream, _, _ := strings.Cut(part, ":")
+		if isDotGit(part) || isDotGit(stream) {
+			return false
+		}
+	}
+	return true
+}
+
+// isDotGit reports whether a disk could take name for ".git".
+func isDotGit(name string) bool {
 	folded := strings.Map(func(r rune) rune {
 		if (r >= 0x200c && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x206a && r <= 0x206f) || r == 0xfeff {
 			return -1
@@ -756,7 +781,7 @@ func checkoutName(name string) bool {
 		return r
 	}, name)
 	folded = strings.TrimRight(folded, ". ")
-	return !strings.EqualFold(folded, ".git") && !strings.EqualFold(folded, "git~1")
+	return strings.EqualFold(folded, ".git") || strings.EqualFold(folded, "git~1")
 }
 
 // oneName says, of a file or directory that was there before it was
@@ -793,6 +818,10 @@ func openObjects(ctx context.Context, repo string) (*objects, error) {
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	// However it ends, not waited for long once cat-file has gone for
+	// what it started (a partial clone's lazy fetch) to let go of stderr.
+	// (Such a child is not stopped with it, and may finish on its own.)
+	cmd.WaitDelay = time.Second
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -802,42 +831,42 @@ func openObjects(ctx context.Context, repo string) (*objects, error) {
 // read reads the object with the given id, which must be of the type
 // asked for and must hash to its id.
 func (o *objects) read(id, kind string) ([]byte, error) {
-	if !commitHash.MatchString(id) {
+	if !objectID.MatchString(id) {
 		return nil, fmt.Errorf("%q is not an object id", id)
 	}
 	if _, err := io.WriteString(o.in, id+"\n"); err != nil {
-		o.abort()
-		return nil, err
+		return nil, o.abort(err)
 	}
 	// Refused part way, the stream is out of step: stopped here, for
 	// every caller.
 	data, err := readObject(o.out, id, kind)
 	if err != nil {
-		o.abort()
-		return nil, err
+		return nil, o.abort(err)
 	}
 	h := sha1.New()
 	fmt.Fprintf(h, "%s %d\x00", kind, len(data))
 	h.Write(data)
 	if got := hex.EncodeToString(h.Sum(nil)); got != id {
-		o.abort()
-		return nil, fmt.Errorf("the repository's %s %s hashes to %s: it is not what the commit holds", kind, id, got)
+		return nil, o.abort(fmt.Errorf("the repository's %s %s hashes to %s: it is not what the commit holds", kind, id, got))
 	}
 	return data, nil
 }
 
-// abort stops the cat-file, without waiting for it to finish writing, nor
-// long for what it started (a lazy fetch, in a partial clone) to let go
-// of its stderr.
-func (o *objects) abort() {
+// abort stops the cat-file, without waiting for it to finish writing, and
+// returns err with what git said, if anything: why it stopped, when that
+// was its doing.
+func (o *objects) abort(err error) error {
 	if o.done {
-		return
+		return err
 	}
 	o.done = true
-	o.cmd.WaitDelay = time.Second
 	o.cmd.Process.Kill()
 	o.in.Close()
 	o.cmd.Wait()
+	if said := strings.TrimSpace(o.stderr.String()); said != "" {
+		return fmt.Errorf("%w\ngit cat-file said: %s", err, said)
+	}
+	return err
 }
 
 // close ends the cat-file, and says if it failed.
@@ -911,7 +940,7 @@ func readPin() (string, map[string]string, error) {
 		fields := strings.Fields(text)
 		switch {
 		case text == "" || strings.HasPrefix(text, "#"):
-		case len(fields) == 2 && fields[0] == "commit" && commitHash.MatchString(fields[1]) && commit == "":
+		case len(fields) == 2 && fields[0] == "commit" && objectID.MatchString(fields[1]) && commit == "":
 			commit = fields[1]
 		case len(fields) == 3 && fields[0] == "sha256" && len(fields[1]) == 64 && slices.Contains(pinned, fields[2]) && want[fields[2]] == "":
 			want[fields[2]] = fields[1]
