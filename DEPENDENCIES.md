@@ -7,17 +7,17 @@ are kept apart from the tools' (`docs/plan.md`, "Dependencies").
 
 ## The server (`go.mod`)
 
-| module | for | why not ours | maintained by | licence |
-|---|---|---|---|---|
-| Go toolchain, pinned by `toolchain` in `go.mod` | building the server | — | the Go team | BSD-3-Clause |
+| module | for | why not ours | maintained by | licence | checked by |
+|---|---|---|---|---|---|
+| Go toolchain, pinned by `toolchain` in `go.mod` | building the server | — | the Go team | BSD-3-Clause | the Go checksum database |
 
 Nothing else yet.
 
 ## Served to the browser
 
-| what | for | from | how the copy is checked |
-|---|---|---|---|
-| Clack (`web/clack/`) | slideshows, and later the album index | ours: `github.com/wisborg/clack`, built at the commit named in `web/clack/PIN` by `go run ./tools/dev clack <commit>` | the SHA-256 of each file is in the pin, and the gates check them. Apache-2.0; it carries the MIT notice of the ThumbHash reference implementation it follows (`NOTICE`). |
+| what | for | why not ours | maintained by | licence | checked by |
+|---|---|---|---|---|---|
+| Clack (`web/clack/`), built at the commit named in `web/clack/PIN` by `go run ./tools/dev clack <commit>` | slideshows, and later the album index | it is ours: `github.com/wisborg/clack` | us | Apache-2.0; it carries the MIT notice of the ThumbHash reference implementation it follows (`NOTICE`) | the gates: each file's SHA-256 against the pin, and the pinned commit built again and compared, where Clack is checked out beside Shoebox |
 
 ## The tools (`tools/go.mod`)
 
@@ -38,3 +38,9 @@ by default.
 runs what Clack's build uses: `github.com/evanw/esbuild` (MIT, Evan Wallace), checked by Clack's
 `go.sum`. Its record is Clack's `DEPENDENCIES.md`. Nothing of it reaches Shoebox but the
 built files, pinned by hash.
+
+## Programs used from the system
+
+| program | for | maintained by | licence | checked by |
+|---|---|---|---|---|
+| git | the gofmt gate's list of files; `dev clack` reading a Clack commit (`rev-parse`, `ls-tree`, `cat-file`) | the Git project | GPL-2.0 | — (the system's own; run without the caller's `GIT_*` variables, and reading blobs raw, so no config or attribute changes what is built) |

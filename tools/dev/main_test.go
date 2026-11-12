@@ -1,8 +1,7 @@
 package main
 
 import (
-	"archive/tar"
-	"bytes"
+	"bufio"
 	"errors"
 	"fmt"
 	"os"
@@ -11,51 +10,135 @@ import (
 	"testing"
 )
 
-func tarOf(t *testing.T, entries map[string]string) *bytes.Buffer {
+// repo makes a git repository of files (name to contents) in a fresh
+// directory, with one commit, and returns the directory and the commit.
+func repo(t *testing.T, files map[string]string) (string, string) {
 	t.Helper()
-	var b bytes.Buffer
-	w := tar.NewWriter(&b)
-	for name, body := range entries {
-		if err := w.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
-			t.Fatal(err)
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		cmd := gitIn(t.Context(), dir, args...)
+		cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_GLOBAL=/dev/null")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
-		w.Write([]byte(body))
+		return strings.TrimSpace(string(out))
 	}
-	w.Close()
-	return &b
+	git("init", "-q")
+	for name, body := range files {
+		must(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o755))
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
+	}
+	git("add", "-A")
+	git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "c")
+	return dir, git("rev-parse", "HEAD")
 }
 
-func TestUntarWritesTheTree(t *testing.T) {
-	dir := t.TempDir()
-	if err := untar(tarOf(t, map[string]string{"a/b/c.txt": "hello"}), dir); err != nil {
+func TestExtractWritesTheCommitsTreeAsStored(t *testing.T) {
+	dir, commit := repo(t, map[string]string{"a/b/c.css": "x {\n}\n", "top.txt": "top\n"})
+	// A user's setting that git archive would apply: not applied.
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.autocrlf'='true'")
+	out := t.TempDir()
+	if err := extract(t.Context(), dir, commit, out); err != nil {
 		t.Fatal(err)
 	}
+	for name, want := range map[string]string{"a/b/c.css": "x {\n}\n", "top.txt": "top\n"} {
+		if got, err := os.ReadFile(filepath.Join(out, name)); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+}
+
+func TestExtractRefusesLinks(t *testing.T) {
+	dir, _ := repo(t, map[string]string{"a.txt": "a"})
+	must(t, os.Symlink("/etc/passwd", filepath.Join(dir, "link")))
+	cmd := gitIn(t.Context(), dir, "add", "link")
+	must(t, cmd.Run())
+	cmd = gitIn(t.Context(), dir, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "link")
+	must(t, cmd.Run())
+	commit, _ := gitOutput(t.Context(), dir, "rev-parse", "HEAD")
+	if err := extract(t.Context(), dir, strings.TrimSpace(string(commit)), t.TempDir()); err == nil {
+		t.Error("a link was taken")
+	}
+}
+
+func TestWriteFileKeepsInsideItsRoot(t *testing.T) {
+	outer := t.TempDir()
+	dir := filepath.Join(outer, "in")
+	must(t, os.Mkdir(dir, 0o755))
+	root, err := os.OpenRoot(dir)
+	must(t, err)
+	defer root.Close()
+	must(t, writeFile(root, "a/b/c.txt", []byte("hello"), false))
 	if got, err := os.ReadFile(filepath.Join(dir, "a/b/c.txt")); err != nil || string(got) != "hello" {
 		t.Errorf("a/b/c.txt = %q, %v", got, err)
 	}
-}
-
-func TestUntarRefusesNamesOutsideItsDirectory(t *testing.T) {
-	outer := t.TempDir()
-	dir := filepath.Join(outer, "in")
-	os.Mkdir(dir, 0o755)
 	for _, name := range []string{"../escaped.txt", "/abs.txt", "a/../../escaped.txt"} {
-		if err := untar(tarOf(t, map[string]string{name: "x"}), dir); err == nil {
-			t.Errorf("%s: unpacked", name)
+		if err := writeFile(root, name, []byte("x"), false); err == nil {
+			t.Errorf("%s: written", name)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(outer, "escaped.txt")); err == nil {
-		t.Error("a file was written outside the directory")
+		t.Error("a file was written outside the root")
 	}
 }
 
-func TestUntarRefusesLinks(t *testing.T) {
-	var b bytes.Buffer
-	w := tar.NewWriter(&b)
-	w.WriteHeader(&tar.Header{Name: "link", Linkname: "/etc/passwd", Typeflag: tar.TypeSymlink})
-	w.Close()
-	if err := untar(&b, t.TempDir()); err == nil {
-		t.Error("a symbolic link was taken")
+func TestReadBlobTakesOnlyWhatWasAskedFor(t *testing.T) {
+	ok := "0123 blob 5\nhello\n"
+	if data, err := readBlob(bufio.NewReader(strings.NewReader(ok)), "0123"); err != nil || string(data) != "hello" {
+		t.Errorf("%q, %v", data, err)
+	}
+	for _, bad := range []string{"0124 blob 5\nhello\n", "0123 tree 5\nhello\n", "0123 blob 5\nhello!", "0123 blob -1\n", "0123 missing\n"} {
+		if _, err := readBlob(bufio.NewReader(strings.NewReader(bad)), "0123"); err == nil {
+			t.Errorf("%q taken", bad)
+		}
+	}
+}
+
+func TestGitIsAimedAtTheRepositoryNamed(t *testing.T) {
+	clack, commit := repo(t, map[string]string{"a.txt": "a"})
+	other, _ := repo(t, map[string]string{"b.txt": "b"})
+	// A hook's GIT_DIR, of another repository: not followed.
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	out, err := gitOutput(t.Context(), clack, "rev-parse", "HEAD")
+	if err != nil || strings.TrimSpace(string(out)) != commit {
+		t.Errorf("rev-parse HEAD = %q, %v; want %s", out, err, commit)
+	}
+	// A directory inside a repository is not one of its own.
+	must(t, os.Mkdir(filepath.Join(clack, "sub"), 0o755))
+	if err := isRepository(t.Context(), filepath.Join(clack, "sub")); err == nil {
+		t.Error("a directory inside a repository was taken for one")
+	}
+	if err := isRepository(t.Context(), clack); err != nil {
+		t.Error(err)
+	}
+	// Named relatively, as the default ../clack is.
+	t.Chdir(filepath.Join(clack, "sub"))
+	if err := isRepository(t.Context(), ".."); err != nil {
+		t.Errorf("relative: %v", err)
+	}
+}
+
+func TestClackArgs(t *testing.T) {
+	callerDir = "/somewhere/shoebox/web"
+	for _, c := range []struct {
+		args       []string
+		rev, repo  string
+		verify, ok bool
+	}{
+		{[]string{"abc"}, "abc", defaultClack, false, true},
+		{[]string{"abc", "-from", "../../clack"}, "abc", "/somewhere/clack", false, true},
+		{[]string{"-from", "/abs/clack", "abc"}, "abc", "/abs/clack", false, true},
+		{[]string{"-verify"}, "", defaultClack, true, true},
+		{[]string{"abc", "extra"}, "", "", false, false},
+		{[]string{"-verify", "abc"}, "", "", false, false},
+		{[]string{"abc", "-verify"}, "", "", false, false},
+		{nil, "", "", false, false},
+	} {
+		rev, repo, verify, err := clackArgs(c.args)
+		if (err == nil) != c.ok || (c.ok && (rev != c.rev || repo != c.repo || verify != c.verify)) {
+			t.Errorf("%q: %q %q %v %v", c.args, rev, repo, verify, err)
+		}
 	}
 }
 
@@ -120,6 +203,31 @@ func TestCheckPin(t *testing.T) {
 		if err := checkPin(); err == nil {
 			t.Errorf("a pin edited to:\n%s\nwas taken", edit(goodPin()))
 		}
+	}
+}
+
+func TestWritePinLeavesNothingOfAFailedWrite(t *testing.T) {
+	inPin(t)
+	before, _ := os.ReadFile(filepath.Join(pinDir, pinFile))
+	// The pin's own staging file cannot be written: a directory is there.
+	must(t, os.Mkdir(filepath.Join(pinDir, pinFile+".new"), 0o755))
+	built := map[string][]byte{"clack.min.js": []byte("js2"), "clack.min.js.map": []byte("map2")}
+	if err := writePin("0123456789abcdef0123456789abcdef01234567", built); err == nil {
+		t.Fatal("written, though it could not be")
+	}
+	// What was staged is gone (the empty directory in the way too).
+	entries, _ := os.ReadDir(pinDir)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".new") {
+			t.Errorf("%s left behind", e.Name())
+		}
+	}
+	if err := checkPin(); err != nil {
+		t.Errorf("the old pin is not whole: %v", err)
+	}
+	after, _ := os.ReadFile(filepath.Join(pinDir, pinFile))
+	if string(after) != string(before) {
+		t.Error("the pin changed")
 	}
 }
 
