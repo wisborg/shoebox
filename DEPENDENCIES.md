@@ -17,7 +17,7 @@ Nothing else yet.
 
 | what | for | why not ours | maintained by | licence | checked by |
 |---|---|---|---|---|---|
-| Clack (`web/clack/`), built at the commit named in `web/clack/PIN` by `go run ./tools/dev clack <commit>` | slideshows, and later the album index | it is ours: `github.com/wisborg/clack` | us | Apache-2.0; it carries the MIT notice of the ThumbHash reference implementation it follows (`NOTICE`) | the gates: each file's SHA-256 against the pin, and the pinned commit built again and compared, where Clack is checked out beside Shoebox |
+| Clack (`web/clack/`), built at the commit named in `web/clack/PIN` by `go run ./tools/dev clack <commit>` | slideshows, and later the album index | it is ours: `github.com/wisborg/clack` | us | Apache-2.0; it carries the MIT notice of the ThumbHash reference implementation it follows (`NOTICE`) | the gates: each file's SHA-256 against the pin, and the pinned commit built again and compared, from Clack's repository beside Shoebox or the one named with `-clack`; every object of the commit is hashed against its id as it is read |
 
 ## The tools (`tools/go.mod`)
 
@@ -29,11 +29,13 @@ Nothing else yet.
 | `github.com/google/go-cmp`, `go-cmdtest`, `renameio` | sums only, for the tests of `x/tools` packages govulncheck uses: `go mod tidy` records them, and nothing here builds them | — | Google | BSD-3-Clause, Apache-2.0, Apache-2.0 | `go.sum` |
 | `golang.org/x/tools/go/expect`, `golang.org/x/tools/go/packages/packagestest` | sums only, likewise: modules split out of `x/tools`, now deprecated | — | the Go team | BSD-3-Clause | `go.sum` |
 
-`x/telemetry`, through govulncheck, counts its own use in files on this machine: Go's telemetry
-mode is "local" by default, so each gates run adds to a counter under the user's configuration
-directory (`go telemetry` shows the mode). Nothing leaves the machine unless it is turned on
-(`go telemetry on`); `go telemetry off` stops the counting too. The counters hold program
-names and versions, nothing of Shoebox or of any photo.
+Go's telemetry (`x/telemetry`) counts in files on this machine: its mode is "local" by
+default (`go telemetry` shows it), so each gates run adds to counters under the user's
+configuration directory — the go command's own, for every `go vet`, `go test` and `go mod` the
+gates run, and govulncheck's, of how it was run and, should it crash, where. Nothing leaves the
+machine unless telemetry is turned on (`go telemetry on`); `go telemetry off` stops the
+counting too. The counters hold program names, versions, flags and stack locations, nothing of
+Shoebox or of any photo.
 
 ## Run by the tools, from Clack
 
@@ -46,4 +48,4 @@ built files, pinned by hash.
 
 | program | for | maintained by | licence | checked by |
 |---|---|---|---|---|
-| git | the gofmt gate's list of files; `dev clack` reading a Clack commit (`rev-parse`, `ls-tree`, `cat-file`) | the Git project | GPL-2.0 | — (the system's own; run without the caller's `GIT_*` variables, and reading blobs raw, so no config or attribute changes what is built) |
+| git | the gofmt gate's list of files; `dev clack` reading a Clack commit (`rev-parse`, `cat-file`) | the Git project | GPL-2.0 | — (the system's own). What it gives is not trusted: the commit, its trees and their blobs are each hashed against their ids, so neither config, attributes, replace refs nor a tampered or borrowed object store changes what is built; and it runs without the caller's `GIT_*` variables |

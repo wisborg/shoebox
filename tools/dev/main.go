@@ -14,11 +14,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -128,6 +130,22 @@ func usage(w io.Writer) {
 	}
 }
 
+// repoFlag defines a flag naming Clack's repository, and returns how to
+// read it once parsed: a path given is from where the command was run;
+// the default, from the root, beside which Clack is checked out. It says
+// too whether one was given.
+func repoFlag(fs *flag.FlagSet, name, usage string) func() (string, bool) {
+	value := fs.String(name, defaultClack, usage)
+	return func() (string, bool) {
+		named := false
+		fs.Visit(func(f *flag.Flag) { named = named || f.Name == name })
+		if named {
+			return fromCaller(*value), true
+		}
+		return *value, false
+	}
+}
+
 // callerDir is the directory the command was run from (dispatch).
 var callerDir string
 
@@ -155,7 +173,13 @@ func parse(fs *flag.FlagSet, args []string, want int) error {
 // module is the server's module path, by which chdirRoot knows the root.
 const module = "github.com/wisborg/shoebox"
 
-var moduleLine = regexp.MustCompile(`(?m)^module\s+"?` + regexp.QuoteMeta(module) + `"?\s*(//.*)?$`)
+var moduleLine = moduleRE(module)
+
+// moduleRE matches a go.mod's module line for path, quoted or not,
+// commented or not.
+func moduleRE(path string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)^module[ \t]+"?` + regexp.QuoteMeta(path) + `"?[ \t]*(//.*)?$`)
+}
 
 // chdirRoot moves to the repository root -- the directory holding go.work
 // and the server's go.mod -- so every command works the same from any
@@ -181,16 +205,11 @@ func chdirRoot() error {
 
 func cmdGates(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("gates", flag.ContinueOnError)
-	clack := fs.String("clack", defaultClack, "the Clack repository to build the pin from again (by default, beside Shoebox)")
+	clack := repoFlag(fs, "clack", "the Clack repository to build the pin from again (by default, beside Shoebox)")
 	if err := parse(fs, args, 0); err != nil {
 		return err
 	}
-	repo := *clack
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "clack" {
-			repo = fromCaller(*clack)
-		}
-	})
+	repo, named := clack()
 	gates := []struct {
 		name string
 		run  func() error
@@ -213,7 +232,8 @@ func cmdGates(ctx context.Context, args []string) error {
 			)
 		}},
 		{"clack pin", checkPin},
-		{"clack build", func() error { return verifyPin(ctx, repo, true) }},
+		// Not there by default is a skip; not there as named, a failure.
+		{"clack build", func() error { return verifyPin(ctx, repo, !named) }},
 	}
 	status := make([]string, len(gates))
 	failed := false
@@ -227,8 +247,10 @@ func cmdGates(ctx context.Context, args []string) error {
 		fmt.Printf("--- %s\n", g.name)
 		status[i] = "ok"
 		err := g.run()
-		if ctx.Err() != nil {
-			// Cut off by the interrupt, not failed of itself.
+		if err != nil && ctx.Err() != nil {
+			// Cut off by the interrupt, perhaps: said, with what it said,
+			// which may be a failure of its own.
+			fmt.Println(err)
 			status[i] = "interrupted"
 			failed = true
 			continue
@@ -363,7 +385,10 @@ const (
 	pinFile = "PIN"
 )
 
-var clackModule = regexp.MustCompile(`(?m)^module\s+"?github\.com/wisborg/clack"?\s*(//.*)?$`)
+// clackPath is Clack's module path, by which a tree is known to be Clack's.
+const clackPath = "github.com/wisborg/clack"
+
+var clackModule = moduleRE(clackPath)
 
 // defaultClack is where Clack's repository is, from the root: beside Shoebox.
 const defaultClack = "../clack"
@@ -401,7 +426,7 @@ func cmdClack(ctx context.Context, args []string) error {
 // Clack is checked out.
 func clackArgs(args []string) (rev, repo string, verify bool, err error) {
 	fs := flag.NewFlagSet("clack", flag.ContinueOnError)
-	from := fs.String("from", defaultClack, "the Clack repository to build from (by default, beside Shoebox)")
+	from := repoFlag(fs, "from", "the Clack repository to build from (by default, beside Shoebox)")
 	fs.BoolVar(&verify, "verify", false, "build the pinned commit again and compare it with the pin, changing nothing")
 	want := 1
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -413,12 +438,7 @@ func clackArgs(args []string) (rev, repo string, verify bool, err error) {
 	if rev == "" {
 		rev = fs.Arg(0)
 	}
-	repo = *from
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "from" {
-			repo = fromCaller(*from)
-		}
-	})
+	repo, _ = from()
 	switch {
 	case verify && rev != "":
 		return "", "", false, usageError{"dev clack: -verify builds the pinned commit; name none"}
@@ -454,9 +474,14 @@ func buildClack(ctx context.Context, repo, rev string) (string, map[string][]byt
 	}
 	// Clack's, as the pin will say it is: not whatever repository -from
 	// named with a build of its own.
+	// (Against a mistake, not a fork, which names the same module: the
+	// commit id is what ties a pin to Clack.)
 	mod, err := os.ReadFile(filepath.Join(tmp, "go.mod"))
-	if err != nil || !clackModule.Match(mod) {
-		return "", nil, fmt.Errorf("dev clack: %s at %s is not github.com/wisborg/clack (its go.mod says otherwise)", repo, commit[:12])
+	if err != nil {
+		return "", nil, fmt.Errorf("dev clack: %s at %s has no go.mod, so it is not %s: %w", repo, commit[:12], clackPath, err)
+	}
+	if !clackModule.Match(mod) {
+		return "", nil, fmt.Errorf("dev clack: %s at %s is not %s: its go.mod names another module", repo, commit[:12], clackPath)
 	}
 	fmt.Printf("building Clack %s\n", commit[:12])
 	build := exec.CommandContext(ctx, "go", "run", "./tools/dev", "build")
@@ -489,7 +514,7 @@ func writePin(commit string, built map[string][]byte) error {
 	}
 	var pin strings.Builder
 	pin.WriteString("# Clack, as Shoebox serves it: built from this commit of\n")
-	pin.WriteString("# github.com/wisborg/clack by `go run ./tools/dev clack <commit>`.\n")
+	pin.WriteString("# " + clackPath + " by `go run ./tools/dev clack <commit>`.\n")
 	pin.WriteString("# Not edited by hand: pinned again instead. The gates check each file's hash,\n")
 	pin.WriteString("# and that the commit builds to them.\n")
 	fmt.Fprintf(&pin, "commit %s\n", commit)
@@ -588,98 +613,191 @@ func withoutGit(env []string) []string {
 // top, however the path was written (in another letter case on a
 // case-insensitive disk, say).
 func isRepository(ctx context.Context, repo string) error {
-	out, err := gitOutput(ctx, repo, "rev-parse", "--show-prefix")
+	out, err := gitOutput(ctx, repo, "rev-parse", "--is-inside-work-tree", "--show-prefix")
 	if err != nil {
 		return fmt.Errorf("dev clack: %s is no git repository: %w", repo, err)
 	}
-	if prefix := strings.TrimSpace(string(out)); prefix != "" {
+	// A bare repository, or a directory inside .git, is in no work tree,
+	// and has no path from a top either.
+	inside, prefix, _ := strings.Cut(string(out), "\n")
+	if inside != "true" {
+		return fmt.Errorf("dev clack: %s is no work tree of a repository (a bare one, or inside .git?)", repo)
+	}
+	if prefix = strings.TrimSpace(prefix); prefix != "" {
 		return fmt.Errorf("dev clack: %s is %s inside a repository, not one of its own", repo, prefix)
 	}
 	return nil
 }
 
 // extract writes the tree of commit in the repository at repo into dir,
-// blob by blob as git stores them: no line endings converted, no filter
-// or attribute of the user's or the clone's applied (as git archive would
-// apply them), so the tree built is the commit's on any machine.
+// as git stores it, every object checked against its id: the commit,
+// each tree it names and each blob they name are hashed as git hashes
+// them, so no clone can give other bytes for the commit -- a replaced or
+// tampered object, an alternate store -- by any way git has. Nothing is
+// converted or filtered either (as git archive would, by the user's
+// attributes and settings). Links and submodules are refused, and files
+// are written through os.Root and created anew, so one cannot land
+// outside dir, nor two names one disk takes for the same overwrite each
+// other.
 func extract(ctx context.Context, repo, commit, dir string) error {
-	list, err := gitOutput(ctx, repo, "ls-tree", "-r", "-z", "--full-tree", commit)
+	format, err := gitOutput(ctx, repo, "rev-parse", "--show-object-format")
 	if err != nil {
 		return err
 	}
-	type file struct {
-		name, blob string
-		exec       bool
-	}
-	var files []file
-	for _, entry := range strings.Split(string(list), "\x00") {
-		if entry == "" {
-			continue
-		}
-		meta, name, ok := strings.Cut(entry, "\t")
-		f := strings.Fields(meta)
-		if !ok || len(f) != 3 {
-			return fmt.Errorf("dev clack: git ls-tree gave %q", entry)
-		}
-		switch {
-		case f[0] == "100644" && f[1] == "blob":
-			files = append(files, file{name, f[2], false})
-		case f[0] == "100755" && f[1] == "blob":
-			files = append(files, file{name, f[2], true})
-		default:
-			// A link or a submodule: nothing a Clack commit holds, and
-			// nothing to follow out of the build directory.
-			return fmt.Errorf("dev clack: %s is a %s (mode %s), which a Clack commit should not hold", name, f[1], f[0])
-		}
+	var newHash func() hash.Hash
+	switch strings.TrimSpace(string(format)) {
+	case "sha1":
+		newHash = sha1.New
+	case "sha256":
+		newHash = sha256.New
+	default:
+		return fmt.Errorf("dev clack: a repository of object format %q", format)
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	cat := gitIn(ctx, repo, "cat-file", "--batch")
-	var ids strings.Builder
-	for _, f := range files {
-		ids.WriteString(f.blob + "\n")
-	}
-	cat.Stdin = strings.NewReader(ids.String())
-	var stderr bytes.Buffer
-	cat.Stderr = &stderr
-	out, err := cat.StdoutPipe()
+	store, err := openObjects(ctx, repo, newHash)
 	if err != nil {
 		return err
 	}
-	if err := cat.Start(); err != nil {
-		return err
+	defer store.close()
+	body, err := store.read(commit, "commit")
+	if err != nil {
+		return fmt.Errorf("dev clack: commit %s: %w", commit[:12], err)
 	}
-	r := bufio.NewReader(out)
-	for _, f := range files {
-		data, err := readBlob(r, f.blob)
-		if err == nil {
-			err = writeFile(root, f.name, data, f.exec)
-		}
-		if err != nil {
-			cat.Process.Kill()
-			cat.Wait()
-			return fmt.Errorf("dev clack: %s of %s: %w", f.name, commit[:12], err)
-		}
+	line, _, _ := strings.Cut(string(body), "\n")
+	tree, ok := strings.CutPrefix(line, "tree ")
+	if !ok {
+		return fmt.Errorf("dev clack: commit %s names no tree", commit[:12])
 	}
-	if err := cat.Wait(); err != nil {
-		return fmt.Errorf("dev clack: git cat-file: %w\n%s", err, stderr.String())
+	if err := writeTree(store, root, tree, ""); err != nil {
+		return fmt.Errorf("dev clack: commit %s: %w", commit[:12], err)
+	}
+	return store.close()
+}
+
+// writeTree writes the tree with the given id under root, at path.
+func writeTree(store *objects, root *os.Root, id, path string) error {
+	body, err := store.read(id, "tree")
+	if err != nil {
+		return fmt.Errorf("tree %s: %w", path, err)
+	}
+	size := store.newHash().Size()
+	for len(body) > 0 {
+		// <mode> <name>\0<id, raw>
+		head, rest, ok := bytes.Cut(body, []byte{0})
+		mode, name, ok2 := strings.Cut(string(head), " ")
+		if !ok || !ok2 || len(rest) < size || name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+			return fmt.Errorf("tree %s: an entry git would not write", path)
+		}
+		entry := hex.EncodeToString(rest[:size])
+		body = rest[size:]
+		full := name
+		if path != "" {
+			full = path + "/" + name
+		}
+		switch mode {
+		case "40000":
+			if err := root.Mkdir(full, 0o755); err != nil {
+				return err
+			}
+			if err := writeTree(store, root, entry, full); err != nil {
+				return err
+			}
+		case "100644", "100755":
+			data, err := store.read(entry, "blob")
+			if err != nil {
+				return fmt.Errorf("%s: %w", full, err)
+			}
+			if err := writeFile(root, full, data, mode == "100755"); err != nil {
+				return err
+			}
+		default:
+			// A link or a submodule: nothing a Clack commit holds, and
+			// nothing to follow out of the build directory.
+			return fmt.Errorf("%s is of mode %s, which a Clack commit should not hold", full, mode)
+		}
 	}
 	return nil
 }
 
-// readBlob reads one object of git cat-file --batch's output, which must
-// be the blob asked for: "<id> blob <size>\n", the bytes, and "\n".
-func readBlob(r *bufio.Reader, id string) ([]byte, error) {
+// objects reads a repository's objects through one git cat-file --batch,
+// and checks each against its id.
+type objects struct {
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	out     *bufio.Reader
+	stderr  *bytes.Buffer
+	newHash func() hash.Hash
+	done    bool
+}
+
+func openObjects(ctx context.Context, repo string, newHash func() hash.Hash) (*objects, error) {
+	cmd := gitIn(ctx, repo, "cat-file", "--batch")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &objects{cmd: cmd, in: in, out: bufio.NewReader(out), stderr: &stderr, newHash: newHash}, nil
+}
+
+// read reads the object with the given id, which must be of the type
+// asked for and must hash to its id.
+func (o *objects) read(id, kind string) ([]byte, error) {
+	if !regexp.MustCompile(`^[0-9a-f]+$`).MatchString(id) || len(id) != 2*o.newHash().Size() {
+		return nil, fmt.Errorf("%q is not an object id", id)
+	}
+	if _, err := io.WriteString(o.in, id+"\n"); err != nil {
+		return nil, err
+	}
+	data, err := readObject(o.out, id, kind)
+	if err != nil {
+		return nil, err
+	}
+	h := o.newHash()
+	fmt.Fprintf(h, "%s %d\x00", kind, len(data))
+	h.Write(data)
+	if got := hex.EncodeToString(h.Sum(nil)); got != id {
+		return nil, fmt.Errorf("the repository's %s %s hashes to %s: it is not what the commit holds", kind, id, got)
+	}
+	return data, nil
+}
+
+// close ends the cat-file, and says if it failed.
+func (o *objects) close() error {
+	if o.done {
+		return nil
+	}
+	o.done = true
+	o.in.Close()
+	if err := o.cmd.Wait(); err != nil {
+		return fmt.Errorf("git cat-file: %w\n%s", err, o.stderr.String())
+	}
+	return nil
+}
+
+// readObject reads one object of git cat-file --batch's output, which must
+// be the object asked for, of the type asked for: "<id> <type> <size>\n",
+// the bytes, and "\n".
+func readObject(r *bufio.Reader, id, kind string) ([]byte, error) {
 	head, err := r.ReadString('\n')
 	if err != nil {
 		return nil, err
 	}
 	f := strings.Fields(head)
-	if len(f) != 3 || f[0] != id || f[1] != "blob" {
-		return nil, fmt.Errorf("git cat-file gave %q for blob %s", strings.TrimSpace(head), id)
+	if len(f) != 3 || f[0] != id || f[1] != kind {
+		return nil, fmt.Errorf("git cat-file gave %q for %s %s", strings.TrimSpace(head), kind, id)
 	}
 	size, err := strconv.Atoi(f[2])
 	if err != nil || size < 0 {
@@ -690,13 +808,15 @@ func readBlob(r *bufio.Reader, id string) ([]byte, error) {
 		return nil, err
 	}
 	if data[size] != '\n' {
-		return nil, errors.New("git cat-file's blob was not ended by a newline")
+		return nil, errors.New("git cat-file's object was not ended by a newline")
 	}
 	return data[:size], nil
 }
 
 // writeFile writes data at name under root, making its directories:
-// through root, so a name cannot land outside it.
+// through root, so a name cannot land outside it, and as a new file, so
+// a name a case-insensitive disk takes for one already written is refused,
+// not written over it.
 func writeFile(root *os.Root, name string, data []byte, executable bool) error {
 	if d := filepath.Dir(name); d != "." {
 		if err := root.MkdirAll(d, 0o755); err != nil {
@@ -707,7 +827,12 @@ func writeFile(root *os.Root, name string, data []byte, executable bool) error {
 	if executable {
 		mode = 0o755
 	}
-	return root.WriteFile(name, data, mode)
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
 // readPin reads the pin: the commit, and each pinned file's SHA-256.

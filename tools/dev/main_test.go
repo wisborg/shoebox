@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/zlib"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,10 +18,12 @@ import (
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := gitIn(t.Context(), dir, args...)
-	cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
-	out, err := cmd.CombinedOutput()
+	cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_NOSYSTEM=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
+		t.Fatalf("git %v: %v\n%s", args, err, stderr.String())
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -42,6 +47,7 @@ func repo(t *testing.T, files map[string]string) (string, string) {
 func TestExtractWritesTheCommitsTreeAsStored(t *testing.T) {
 	dir, commit := repo(t, map[string]string{"a/b/c.css": "x {\n}\n", "top.txt": "top\n"})
 	// What git archive would apply, of the clone's own: not applied.
+	must(t, os.MkdirAll(filepath.Join(dir, ".git/info"), 0o755))
 	must(t, os.WriteFile(filepath.Join(dir, ".git/info/attributes"), []byte("* text eol=crlf\n"), 0o644))
 	git(t, dir, "config", "core.autocrlf", "true")
 	out := t.TempDir()
@@ -103,14 +109,69 @@ func TestWriteFileKeepsInsideItsRoot(t *testing.T) {
 	}
 }
 
-func TestReadBlobTakesOnlyWhatWasAskedFor(t *testing.T) {
+func TestReadObjectTakesOnlyWhatWasAskedFor(t *testing.T) {
 	ok := "0123 blob 5\nhello\n"
-	if data, err := readBlob(bufio.NewReader(strings.NewReader(ok)), "0123"); err != nil || string(data) != "hello" {
+	if data, err := readObject(bufio.NewReader(strings.NewReader(ok)), "0123", "blob"); err != nil || string(data) != "hello" {
 		t.Errorf("%q, %v", data, err)
 	}
-	for _, bad := range []string{"0124 blob 5\nhello\n", "0123 tree 5\nhello\n", "0123 blob 5\nhello!", "0123 blob -1\n", "0123 missing\n"} {
-		if _, err := readBlob(bufio.NewReader(strings.NewReader(bad)), "0123"); err == nil {
+	for _, bad := range []string{"0124 blob 5\nhello\n", "0123 tree 5\nhello\n", "0123 blob 5\nhello!", "0123 blob -1\n", "0123 blob 5x\nhello\n", "0123 missing\n"} {
+		if _, err := readObject(bufio.NewReader(strings.NewReader(bad)), "0123", "blob"); err == nil {
 			t.Errorf("%q taken", bad)
+		}
+	}
+}
+
+// A clone whose object has other bytes than its id says -- tampered, or
+// from an alternate store -- is found out, whatever way git had to give
+// them: every object is hashed as git hashes it.
+func TestExtractRefusesAnObjectThatIsNotItsId(t *testing.T) {
+	dir, commit := repo(t, map[string]string{"a.txt": "the commit's\n"})
+	blob := git(t, dir, "rev-parse", "HEAD:a.txt")
+	var forged bytes.Buffer
+	z := zlib.NewWriter(&forged)
+	z.Write([]byte("blob 7\x00forged\n"))
+	z.Close()
+	loose := filepath.Join(dir, ".git/objects", blob[:2], blob[2:])
+	must(t, os.Chmod(loose, 0o644))
+	must(t, os.WriteFile(loose, forged.Bytes(), 0o644))
+	err := extract(t.Context(), dir, commit, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "hashes to") {
+		t.Errorf("a forged object: %v", err)
+	}
+}
+
+// Two names a case-insensitive disk takes for one are refused there, not
+// one written over the other; where the disk tells them apart, both are
+// written.
+func TestExtractNeverWritesOneNameOverAnother(t *testing.T) {
+	// Committed through the index, with no files of their own: a disk
+	// that folds case could not hold both.
+	dir, _ := repo(t, map[string]string{"keep.txt": "k\n"})
+	for name, body := range map[string]string{"Theme.ts": "upper\n", "theme.ts": "lower\n"} {
+		must(t, os.WriteFile(filepath.Join(dir, "body"), []byte(body), 0o644))
+		id := git(t, dir, "hash-object", "-w", "body")
+		git(t, dir, "update-index", "--add", "--cacheinfo", "100644,"+id+","+name)
+	}
+	git(t, dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "both")
+	commit := git(t, dir, "rev-parse", "HEAD")
+	out := t.TempDir()
+	probe := filepath.Join(out, "Probe")
+	must(t, os.WriteFile(probe, nil, 0o644))
+	_, folds := os.Stat(filepath.Join(out, "probe"))
+	must(t, os.Remove(probe))
+	err := extract(t.Context(), dir, commit, out)
+	if folds == nil {
+		if err == nil {
+			t.Error("two names the disk takes for one were both written")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"Theme.ts": "upper\n", "theme.ts": "lower\n"} {
+		if got, _ := os.ReadFile(filepath.Join(out, name)); string(got) != want {
+			t.Errorf("%s = %q", name, got)
 		}
 	}
 }
@@ -124,10 +185,15 @@ func TestGitIsAimedAtTheRepositoryNamed(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(out)) != commit {
 		t.Errorf("rev-parse HEAD = %q, %v; want %s", out, err, commit)
 	}
-	// A directory inside a repository is not one of its own.
+	// A directory inside a repository is not one of its own, nor is .git,
+	// nor a bare repository.
 	must(t, os.Mkdir(filepath.Join(clack, "sub"), 0o755))
-	if err := isRepository(t.Context(), filepath.Join(clack, "sub")); err == nil {
-		t.Error("a directory inside a repository was taken for one")
+	bare := filepath.Join(t.TempDir(), "bare.git")
+	git(t, clack, "clone", "-q", "--bare", clack, bare)
+	for _, not := range []string{filepath.Join(clack, "sub"), filepath.Join(clack, ".git"), filepath.Join(clack, ".git/objects"), bare} {
+		if err := isRepository(t.Context(), not); err == nil {
+			t.Errorf("%s was taken for a repository of its own", not)
+		}
 	}
 	if err := isRepository(t.Context(), clack); err != nil {
 		t.Error(err)
@@ -344,14 +410,8 @@ func main() {
 func TestVerifyPinBuildsThePinnedCommitAndCompares(t *testing.T) {
 	clack, commit := fakeClack(t, "github.com/wisborg/clack")
 	t.Chdir(t.TempDir())
-	got, built, err := buildClack(t.Context(), clack, commit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != commit || string(built["clack.min.js"]) != "built js" || string(built["clack.min.js.map"]) != "built map" {
-		t.Fatalf("built %s: %q", got, built)
-	}
-	must(t, writePin(commit, built))
+	// Pinned as the commit builds, then built again and compared.
+	must(t, writePin(commit, map[string][]byte{"clack.min.js": []byte("built js"), "clack.min.js.map": []byte("built map")}))
 	if err := verifyPin(t.Context(), clack, false); err != nil {
 		t.Errorf("the commit's own build: %v", err)
 	}
@@ -370,4 +430,27 @@ func TestBuildClackRefusesAnotherModule(t *testing.T) {
 	if _, _, err := buildClack(t.Context(), other, commit); err == nil || !strings.Contains(err.Error(), "not github.com/wisborg/clack") {
 		t.Errorf("another module: %v", err)
 	}
+}
+
+// TestMain runs the tests with a home of their own, so that neither the
+// developer's git config (replace refs off, hooks, signing) nor anything
+// else of theirs decides what the code under test does.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "dev-test-home-")
+	if err != nil {
+		panic(err)
+	}
+	// Go's own caches stay where they are: found from the home first.
+	for _, v := range []string{"GOCACHE", "GOMODCACHE", "GOPATH"} {
+		out, err := exec.Command("go", "env", v).Output()
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv(v, strings.TrimSpace(string(out)))
+	}
+	os.Setenv("HOME", home)
+	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
 }
