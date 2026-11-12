@@ -238,12 +238,12 @@ func cmdGates(ctx context.Context, args []string) error {
 		{"clack build", func() error { return verifyPin(ctx, repo, !named) }},
 	}
 	status := make([]string, len(gates))
-	failed := false
+	failed, interrupted := false, false
 	for i, g := range gates {
 		if ctx.Err() != nil {
 			// Interrupted: what is left was not run, and is not called failed.
 			status[i] = "not run"
-			failed = true
+			failed, interrupted = true, true
 			continue
 		}
 		fmt.Printf("--- %s\n", g.name)
@@ -253,7 +253,7 @@ func cmdGates(ctx context.Context, args []string) error {
 			// The run fails, interrupted. A gate that failed then may have
 			// been cut off, or failed of itself: said, with what it said.
 			// One that finished keeps what it found.
-			failed = true
+			failed, interrupted = true, true
 			if err != nil {
 				fmt.Println(err)
 				status[i] = "interrupted"
@@ -277,7 +277,7 @@ func cmdGates(ctx context.Context, args []string) error {
 	for i, g := range gates {
 		fmt.Printf("  %-14s %s\n", g.name, status[i])
 	}
-	if ctx.Err() != nil {
+	if interrupted {
 		fmt.Println("\n  interrupted: the run did not finish")
 	}
 	if failed {
@@ -404,6 +404,11 @@ const defaultClack = "../clack"
 // pinned are the files of Clack's build that Shoebox serves.
 var pinned = []string{"clack.min.js", "clack.min.js.map"}
 
+// short is the first twelve characters of an id, or all of a shorter one.
+func short(id string) string {
+	return id[:min(12, len(id))]
+}
+
 // objectID is a SHA-1 object id as git writes it: a commit's, a tree's,
 // a blob's.
 var objectID = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -426,7 +431,7 @@ func cmdClack(ctx context.Context, args []string) error {
 	if err := writePin(commit, built); err != nil {
 		return err
 	}
-	fmt.Printf("pinned Clack %s in %s/\n", commit[:12], pinDir)
+	fmt.Printf("pinned Clack %s in %s/\n", short(commit), pinDir)
 	return checkPin()
 }
 
@@ -488,19 +493,19 @@ func buildClack(ctx context.Context, repo, rev string) (string, map[string][]byt
 	// commit id is what ties a pin to Clack.)
 	mod, err := os.ReadFile(filepath.Join(tmp, "go.mod"))
 	if err != nil {
-		return "", nil, fmt.Errorf("dev clack: %s at %s has no go.mod, so it is not %s: %w", repo, commit[:12], clackPath, err)
+		return "", nil, fmt.Errorf("dev clack: %s at %s has no go.mod, so it is not %s: %w", repo, short(commit), clackPath, err)
 	}
 	if !clackModule.Match(mod) {
-		return "", nil, fmt.Errorf("dev clack: %s at %s is not %s: its go.mod names another module", repo, commit[:12], clackPath)
+		return "", nil, fmt.Errorf("dev clack: %s at %s is not %s: its go.mod names another module", repo, short(commit), clackPath)
 	}
-	fmt.Printf("building Clack %s\n", commit[:12])
+	fmt.Printf("building Clack %s\n", short(commit))
 	build := exec.CommandContext(ctx, "go", "run", "./tools/dev", "build")
 	build.Dir = tmp
-	build.Env = append(withoutGit(os.Environ()), "GOWORK=off")
+	build.Env = append(append(withoutGit(os.Environ()), gitEnv...), "GOWORK=off")
 	// Its own output, status line and all, only if it failed, and set
 	// apart: this command's status line is the one that counts.
 	if out, err := build.CombinedOutput(); err != nil {
-		return "", nil, fmt.Errorf("dev clack: building Clack %s: %w\n  | %s", commit[:12], err, strings.ReplaceAll(strings.TrimSpace(string(out)), "\n", "\n  | "))
+		return "", nil, fmt.Errorf("dev clack: building Clack %s: %w\n  | %s", short(commit), err, strings.ReplaceAll(strings.TrimSpace(string(out)), "\n", "\n  | "))
 	}
 	built := map[string][]byte{}
 	for _, name := range pinned {
@@ -580,7 +585,7 @@ func verifyPin(ctx context.Context, repo string, optional bool) error {
 	}
 	for _, name := range pinned {
 		if got := sha256hex(built[name]); got != want[name] {
-			return fmt.Errorf("Clack %s builds %s to %s, not the %s pinned: the pin is not that commit's build", commit[:12], name, got, want[name])
+			return fmt.Errorf("Clack %s builds %s to %s, not the %s pinned: the pin is not that commit's build", short(commit), name, got, want[name])
 		}
 	}
 	return nil
@@ -614,9 +619,9 @@ func gitIn(ctx context.Context, repo string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// gitEnv is added to the environment of every git gitIn makes: nothing,
-// but for the tests, which keep the machine's own git config away from
-// the code they test.
+// gitEnv is added to the environment of every git gitIn makes, and of
+// Clack's build: nothing, but for the tests, which keep the machine's own
+// git config away from the code they test.
 var gitEnv []string
 
 // withoutGit is env without the variables that tell git where a
@@ -682,20 +687,20 @@ func extract(ctx context.Context, repo, commit, dir string) (err error) {
 	// way through writing an object no one will read.
 	defer func() {
 		if err != nil {
-			err = store.abort(err)
+			err = store.abort(err, false)
 		}
 	}()
 	body, err := store.read(commit, "commit")
 	if err != nil {
-		return fmt.Errorf("dev clack: commit %s: %w", commit[:12], err)
+		return fmt.Errorf("dev clack: commit %s: %w", short(commit), err)
 	}
 	line, _, _ := strings.Cut(string(body), "\n")
 	tree, ok := strings.CutPrefix(line, "tree ")
 	if !ok {
-		return fmt.Errorf("dev clack: commit %s names no tree", commit[:12])
+		return fmt.Errorf("dev clack: commit %s names no tree", short(commit))
 	}
 	if err := writeTree(store, root, tree, ""); err != nil {
-		return fmt.Errorf("dev clack: commit %s: %w", commit[:12], err)
+		return fmt.Errorf("dev clack: commit %s: %w", short(commit), err)
 	}
 	return store.close()
 }
@@ -704,7 +709,7 @@ func extract(ctx context.Context, repo, commit, dir string) (err error) {
 func writeTree(store *objects, root *os.Root, id, path string) error {
 	body, err := store.read(id, "tree")
 	if err != nil {
-		return fmt.Errorf("tree %q: %w", "/"+path, err)
+		return fmt.Errorf("tree %s: %w", where(path), err)
 	}
 	size := sha1.Size
 	for len(body) > 0 {
@@ -712,10 +717,10 @@ func writeTree(store *objects, root *os.Root, id, path string) error {
 		head, rest, ok := bytes.Cut(body, []byte{0})
 		mode, name, ok2 := strings.Cut(string(head), " ")
 		if !ok || !ok2 || len(rest) < size {
-			return fmt.Errorf("tree %q: an entry git would not write (cut short, or without its mode)", "/"+path)
+			return fmt.Errorf("tree %s: an entry git would not write (cut short, or without its mode)", where(path))
 		}
 		if !checkoutName(name) {
-			return fmt.Errorf("tree %q: an entry named %q, which git would not check out", "/"+path, name)
+			return fmt.Errorf("tree %s: an entry named %q, which is not written", where(path), name)
 		}
 		entry := hex.EncodeToString(rest[:size])
 		body = rest[size:]
@@ -734,7 +739,7 @@ func writeTree(store *objects, root *os.Root, id, path string) error {
 		case "100644", "100755":
 			data, err := store.read(entry, "blob")
 			if err != nil {
-				return fmt.Errorf("%s: %w", full, err)
+				return fmt.Errorf("%s: %w", where(full), err)
 			}
 			if err := writeFile(root, full, data, mode == "100755"); err != nil {
 				return oneName(full, err)
@@ -742,46 +747,29 @@ func writeTree(store *objects, root *os.Root, id, path string) error {
 		default:
 			// A link or a submodule: nothing a Clack commit holds, and
 			// nothing to follow out of the build directory.
-			return fmt.Errorf("%s is of mode %s, which a Clack commit should not hold", full, mode)
+			return fmt.Errorf("%s is of mode %s, which a Clack commit should not hold", where(full), mode)
 		}
 	}
 	return nil
 }
 
-// checkoutName reports whether git would check out a tree entry of this
-// name, so that what is built is the tree a checkout would be: not empty,
-// ".", "..", nor holding a slash, nor .git in any of the spellings a disk
-// takes for it -- any case; trailing dots or spaces, which Windows drops;
-// NTFS's short name (git~1) and its streams (.git:...); a part after a
-// backslash, which Windows takes for a separator; the characters HFS+
-// ignores. A colon or a backslash elsewhere is a name git checks out on
-// a Mac or Linux, as it is here.
+// checkoutName reports whether a tree entry of this name may be written
+// into the build: not empty, ".", "..", nor holding a slash, which no tree
+// git writes holds, nor .git in any case -- a .git in the build would be
+// read by any git run in it. That is all. The other spellings git refuses
+// on some platform or other (NTFS's and HFS+'s, after a backslash or a
+// colon) are not copied here: what is built is a tree of Clack's own,
+// and a rule copied from git, platform by platform, goes wrong one way or
+// the other on every one of them. os.Root keeps any name inside the
+// build directory whatever it is.
 func checkoutName(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
-		return false
-	}
-	for _, part := range strings.Split(name, "\\") {
-		if part == "." || part == ".." {
-			return false
-		}
-		stream, _, _ := strings.Cut(part, ":")
-		if isDotGit(part) || isDotGit(stream) {
-			return false
-		}
-	}
-	return true
+	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/") && !strings.EqualFold(name, ".git")
 }
 
-// isDotGit reports whether a disk could take name for ".git".
-func isDotGit(name string) bool {
-	folded := strings.Map(func(r rune) rune {
-		if (r >= 0x200c && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x206a && r <= 0x206f) || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, name)
-	folded = strings.TrimRight(folded, ". ")
-	return strings.EqualFold(folded, ".git") || strings.EqualFold(folded, "git~1")
+// where names a path in the tree the way every error does: from its root,
+// quoted, so a name of odd characters reads plainly.
+func where(path string) string {
+	return strconv.Quote("/" + path)
 }
 
 // oneName says, of a file or directory that was there before it was
@@ -789,7 +777,7 @@ func isDotGit(name string) bool {
 // disk takes for one (a disk that folds case).
 func oneName(name string, err error) error {
 	if errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%s: written twice -- the tree holds it twice, or another name this disk takes for the same one (a disk that folds case?): %w", name, err)
+		return fmt.Errorf("%s: written twice -- the tree holds it twice, or another name this disk takes for the same one (a disk that folds case?): %w", where(name), err)
 	}
 	return err
 }
@@ -835,27 +823,28 @@ func (o *objects) read(id, kind string) ([]byte, error) {
 		return nil, fmt.Errorf("%q is not an object id", id)
 	}
 	if _, err := io.WriteString(o.in, id+"\n"); err != nil {
-		return nil, o.abort(err)
+		return nil, o.abort(err, true)
 	}
 	// Refused part way, the stream is out of step: stopped here, for
 	// every caller.
 	data, err := readObject(o.out, id, kind)
 	if err != nil {
-		return nil, o.abort(err)
+		return nil, o.abort(err, true)
 	}
 	h := sha1.New()
 	fmt.Fprintf(h, "%s %d\x00", kind, len(data))
 	h.Write(data)
 	if got := hex.EncodeToString(h.Sum(nil)); got != id {
-		return nil, o.abort(fmt.Errorf("the repository's %s %s hashes to %s: it is not what the commit holds", kind, id, got))
+		return nil, o.abort(fmt.Errorf("the repository's %s %s hashes to %s: it is not what the commit holds", kind, id, got), false)
 	}
 	return data, nil
 }
 
-// abort stops the cat-file, without waiting for it to finish writing, and
-// returns err with what git said, if anything: why it stopped, when that
-// was its doing.
-func (o *objects) abort(err error) error {
+// abort stops the cat-file, without waiting for it to finish writing. With
+// gits, err was git's doing -- its output cut short, a pipe gone -- and is
+// given back with the last of what git said, which says why; otherwise
+// (a refusal of ours) as it is.
+func (o *objects) abort(err error, gits bool) error {
 	if o.done {
 		return err
 	}
@@ -863,10 +852,14 @@ func (o *objects) abort(err error) error {
 	o.cmd.Process.Kill()
 	o.in.Close()
 	o.cmd.Wait()
-	if said := strings.TrimSpace(o.stderr.String()); said != "" {
-		return fmt.Errorf("%w\ngit cat-file said: %s", err, said)
+	said := strings.TrimSpace(o.stderr.String())
+	if !gits || said == "" {
+		return err
 	}
-	return err
+	if len(said) > 2000 {
+		said = "..." + said[len(said)-2000:]
+	}
+	return fmt.Errorf("%w\ngit cat-file said: %s", err, said)
 }
 
 // close ends the cat-file, and says if it failed.
@@ -876,7 +869,9 @@ func (o *objects) close() error {
 	}
 	o.done = true
 	o.in.Close()
-	if err := o.cmd.Wait(); err != nil {
+	// Every object read and checked, and git gone: a pipe held open past
+	// it by something it started (an ssh master) is no failure.
+	if err := o.cmd.Wait(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return fmt.Errorf("git cat-file: %w\n%s", err, o.stderr.String())
 	}
 	return nil
@@ -980,7 +975,7 @@ func checkPin() error {
 			return err
 		}
 		if got := sha256hex(data); got != want[name] {
-			return fmt.Errorf("%s/%s is not the pinned build of Clack %s: its SHA-256 is %s, the pin says %s", pinDir, name, commit[:12], got, want[name])
+			return fmt.Errorf("%s/%s is not the pinned build of Clack %s: its SHA-256 is %s, the pin says %s", pinDir, name, short(commit), got, want[name])
 		}
 	}
 	return nil
