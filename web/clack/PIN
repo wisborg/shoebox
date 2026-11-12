@@ -1,0 +1,6 @@
+# Clack, as Shoebox serves it: built from this commit of
+# github.com/wisborg/clack by `go run ./tools/dev clack <commit>`.
+# Not edited by hand: pinned again instead. The gates check each file's hash.
+commit fa2ea3a0101e17203bf887f7db6b6f295a69d6b5
+sha256 1916aed79f5924c397f048d67928076953a57443bb1d45ce2e6825307f121fcc clack.min.js
+sha256 72487cf802a0de3ea7929fe8ad5ef41bd74c54e07c9de75db36f068513d64bd5 clack.min.js.map

@@ -656,7 +656,9 @@ Two, matching how the rest of the workspace is split by what can be used on its 
   both, so they are defined there).
 - **Shoebox** (`github.com/wisborg/shoebox`, this repository) — the Go application. It embeds a
   pinned release of Clack, copied in and checked against the release's hashes by a `tools/`
-  command, so updating Clack is a visible, reviewable commit.
+  command, so updating Clack is a visible, reviewable commit. Until Clack has releases, the
+  pin is a build of a named Clack commit (`go run ./tools/dev clack <commit>`, recorded in
+  `web/clack/PIN` with each file's SHA-256), checked by the gates.
 
 Both are Apache-2.0, with third-party licences reproduced in `NOTICE`.
 
@@ -710,7 +712,9 @@ brought up to date.
 
 **0 — Foundations**
 - Repositories, licences, `DEPENDENCIES.md`, CI gates (format, vet, test, govulncheck; type
-  check, build, browser tests, size budget).
+  check, build, browser tests, size budget). *(Shoebox: `go run ./tools/dev gates` — format,
+  vet, test, govulncheck and the Clack pin; the TypeScript and browser gates come with its
+  first script.)*
 - Verify the Node-free toolchain: esbuild through Go, tsgo, the WebDriver harness on all three
   engines.
 - Verify the HEIC path on real iPhone photos: does `sips` keep the colour profile and bit
@@ -732,6 +736,16 @@ brought up to date.
 - Then: Ken Burns, thumbnail strip, URL fragment sync.
 
 **2 — Shoebox, read-only core**
+
+*Begun 2026-11-12, before the rest of Clack's phase 1, with a thin first version so that
+Clack is seen with real albums early (decided with the user): `shoebox import <folder>` —
+JPEG, and HEIC through `sips`; orientation and colour profiles; our own Lanczos in linear
+light; ThumbHash; one album per folder — into SQLite (`modernc.org/sqlite`, to be settled by
+benchmark as below), and `shoebox serve` on loopback: home, album index, photo page and
+Clack slideshow, public albums only. Left for after it: the full EXIF/XMP/IPTC parsers, the
+segment stripper (the largest rendition stands in for the full-size file), resumable and
+parallel import, duplicates, albums within albums, site themes.*
+
 - Server skeleton, config, SQLite storage and migrations (driver decided by benchmark).
 - The media pipeline: decoding under limits, our EXIF/XMP/IPTC parser and HEIF box reader
   (fuzzed), orientation, ICC handling, Lanczos in linear light, the JPEG segment stripper,

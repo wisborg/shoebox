@@ -12,8 +12,9 @@ Named after where most people's photos actually lived for decades. Its slideshow
 
 ## Status
 
-Planning. Nothing is built yet. **[docs/plan.md](docs/plan.md) is the design this will be built
-to**, with the reasoning behind each decision and the alternatives that were rejected.
+Being built: a first version that imports folders of photos and serves them on your own
+machine is under way. **[docs/plan.md](docs/plan.md) is the design this is being built to**,
+with the reasoning behind each decision and the alternatives that were rejected.
 
 ## Licence
 

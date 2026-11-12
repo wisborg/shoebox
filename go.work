@@ -1,0 +1,10 @@
+// Both modules, so that `go run ./tools/dev` works from the repository root.
+// A release is built with GOWORK=off, from the server's module alone.
+go 1.26.0
+
+toolchain go1.27.4
+
+use (
+	.
+	./tools
+)
