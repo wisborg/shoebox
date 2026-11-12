@@ -21,7 +21,7 @@ import (
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := gitIn(t.Context(), dir, args...)
-	cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -469,14 +469,16 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// commitTree makes a commit, in dir, of a tree whose entries are given
-// as git writes them, and returns its id.
-func commitTree(t *testing.T, dir string, entries ...string) string {
+// entry is a tree entry: its mode, name and object id.
+type entry struct{ mode, name, id string }
+
+// commitTree makes a commit, in dir, of a tree of the given entries, as
+// git writes them, and returns its id.
+func commitTree(t *testing.T, dir string, entries ...entry) string {
 	t.Helper()
 	var tree bytes.Buffer
 	for _, e := range entries {
-		mode, rest, _ := strings.Cut(e, " ")
-		name, id, _ := strings.Cut(rest, " ")
+		mode, name, id := e.mode, e.name, e.id
 		raw, err := hex.DecodeString(id)
 		must(t, err)
 		tree.WriteString(mode + " " + name + "\x00")
@@ -489,13 +491,19 @@ func commitTree(t *testing.T, dir string, entries ...string) string {
 
 func TestExtractRefusesWhatGitWouldNotCheckOut(t *testing.T) {
 	dir, _ := repo(t, map[string]string{"config": "[core]\n"})
-	blob := git(t, dir, "rev-parse", "HEAD:config")
-	sub := commitTree(t, dir, "100644 config "+blob)
-	subTree := git(t, dir, "rev-parse", sub+"^{tree}")
-	for _, name := range []string{".git", ".GIT", ".git.", "git~1", ".g\u200cit"} {
-		commit := commitTree(t, dir, "40000 "+name+" "+subTree)
-		if err := extract(t.Context(), dir, commit, t.TempDir()); err == nil {
-			t.Errorf("%q was written", name)
+	subTree := git(t, dir, "rev-parse", "HEAD^{tree}")
+	for _, name := range []string{".git", ".GIT", ".git.", ".git ", "git~1", "GIT~1", ".g\u200cit", ".", "..", "x\\.git", ".git:", ".git::$INDEX_ALLOCATION"} {
+		commit := commitTree(t, dir, entry{"40000", name, subTree})
+		err := extract(t.Context(), dir, commit, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "would not check out") {
+			t.Errorf("%q: %v, want it refused by its name", name, err)
+		}
+	}
+	// What a real tree holds: written.
+	for _, name := range []string{".gitignore", ".github", "git", ".gitattributes"} {
+		commit := commitTree(t, dir, entry{"40000", name, subTree})
+		if err := extract(t.Context(), dir, commit, t.TempDir()); err != nil {
+			t.Errorf("%q: %v", name, err)
 		}
 	}
 }
@@ -506,7 +514,7 @@ func TestExtractRefusesWhatGitWouldNotCheckOut(t *testing.T) {
 func TestExtractRefusesAnObjectOfTheWrongTypePromptly(t *testing.T) {
 	dir, _ := repo(t, map[string]string{"big": strings.Repeat("x", 4<<20)})
 	blob := git(t, dir, "rev-parse", "HEAD:big")
-	commit := commitTree(t, dir, "40000 notadir "+blob)
+	commit := commitTree(t, dir, entry{"40000", "notadir", blob})
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	err := extract(ctx, dir, commit, t.TempDir())

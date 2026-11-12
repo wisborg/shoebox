@@ -48,4 +48,4 @@ built files, pinned by hash.
 
 | program | for | maintained by | licence | checked by |
 |---|---|---|---|---|
-| git | the gofmt gate's list of files; `dev clack` reading a Clack commit (`rev-parse`, `cat-file`) | the Git project | GPL-2.0 | — (the system's own). What it gives is not trusted: the commit, its trees and their blobs are each hashed against their ids, so neither config, attributes, replace refs nor a tampered or borrowed object store changes what is built; and it runs without the caller's `GIT_*` variables |
+| git | the gofmt gate's list of files; `dev clack` reading a Clack commit (`rev-parse`, `cat-file`) | the Git project | GPL-2.0 | — (the system's own, with the user's config as usual: `safe.directory`, a global excludes file). What it gives is not trusted: the commit, its trees and their blobs are each hashed against their SHA-1 ids, and replace refs are not followed, so neither config, attributes nor a damaged or borrowed object store changes what is built; and it runs without the caller's `GIT_*` variables, which could aim it at another repository |

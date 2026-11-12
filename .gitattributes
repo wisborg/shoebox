@@ -1,3 +1,10 @@
+# Go sources and the module files are LF on every checkout: gofmt takes CRLF
+# for unformatted, and go.mod is read by the dev tool line by line.
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+go.work text eol=lf
+
 # The pinned build of Clack is hashed and embedded as it is: binary to git --
 # never line-ending converted, diffed or merged as text. PIN is left as text: a
 # re-pin is reviewed by it.

@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type command struct {
@@ -249,13 +250,11 @@ func cmdGates(ctx context.Context, args []string) error {
 		status[i] = "ok"
 		err := g.run()
 		if ctx.Err() != nil {
-			// Whatever this gate said, the run was interrupted: it fails.
-			failed = true
-		}
-		if err != nil && ctx.Err() != nil {
-			// Cut off by the interrupt, perhaps: said, with what it said,
-			// which may be a failure of its own.
-			fmt.Println(err)
+			// Interrupted, whatever this gate said: it says so, with what
+			// it said (which may be a failure of its own), and the run fails.
+			if err != nil {
+				fmt.Println(err)
+			}
 			status[i] = "interrupted"
 			failed = true
 			continue
@@ -401,6 +400,7 @@ const defaultClack = "../clack"
 // pinned are the files of Clack's build that Shoebox serves.
 var pinned = []string{"clack.min.js", "clack.min.js.map"}
 
+// commitHash is a SHA-1 object id as git writes it: a commit's, or any.
 var commitHash = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func cmdClack(ctx context.Context, args []string) error {
@@ -600,12 +600,12 @@ func gitOutput(ctx context.Context, repo string, args ...string) ([]byte, error)
 // Replace objects (refs/replace) are not followed either: through them a
 // clone gives other bytes for the same object id, and cat-file still
 // names the id asked for.
-// Nor is the user's or the system's git config read: what is built is
-// checked object by object anyway (extract), and nothing of a user's
-// setup should decide what a gate does.
+// The user's and the system's git config are read as usual: safe.directory,
+// a global excludes file and the like are theirs to set, and what extract
+// reads is checked object by object whatever any config says.
 func gitIn(ctx context.Context, repo string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-C", repo}, args...)...)
-	cmd.Env = append(withoutGit(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	cmd.Env = withoutGit(os.Environ())
 	return cmd
 }
 
@@ -640,8 +640,10 @@ func isRepository(ctx context.Context, repo string) error {
 // extract writes the tree of commit in the repository at repo into dir,
 // as git stores it, every object checked against its id: the commit,
 // each tree it names and each blob they name are hashed as git hashes
-// them, so no clone can give other bytes for the commit -- a replaced or
-// tampered object, an alternate store -- by any way git has. Nothing is
+// them, so no clone gives other bytes for the commit -- a replaced or
+// damaged object, an alternate store -- by any way git has. (Against
+// accident and a clone gone wrong: not against a hostile Clack, whose
+// own tools/dev the build runs anyway.) Nothing is
 // converted or filtered either (as git archive would, by the user's
 // attributes and settings). Links and submodules are refused, and files
 // are written through os.Root and created anew, so one cannot land
@@ -699,8 +701,11 @@ func writeTree(store *objects, root *os.Root, id, path string) error {
 		// <mode> <name>\0<id, raw>
 		head, rest, ok := bytes.Cut(body, []byte{0})
 		mode, name, ok2 := strings.Cut(string(head), " ")
-		if !ok || !ok2 || len(rest) < size || !checkoutName(name) {
-			return fmt.Errorf("tree %s: an entry named %q, which git would not check out", path, name)
+		if !ok || !ok2 || len(rest) < size {
+			return fmt.Errorf("tree %q: an entry git would not write (cut short, or without its mode)", "/"+path)
+		}
+		if !checkoutName(name) {
+			return fmt.Errorf("tree %q: an entry named %q, which git would not check out", "/"+path, name)
 		}
 		entry := hex.EncodeToString(rest[:size])
 		body = rest[size:]
@@ -734,12 +739,14 @@ func writeTree(store *objects, root *os.Root, id, path string) error {
 }
 
 // checkoutName reports whether git would check out a tree entry of this
-// name: not empty, ".", "..", nor holding a slash, nor .git in any of the
-// spellings a disk takes for it (any case; trailing dots or spaces, which
-// Windows drops; NTFS's short name; the characters HFS+ ignores) -- a
-// .git in the build would be read by any git run in it.
+// name, so that what is built is the tree a checkout would be: not empty,
+// ".", "..", nor holding a slash, a backslash or a colon (Windows' path
+// and stream separators, which git refuses everywhere by default), nor
+// .git in any of the spellings a disk takes for it (any case; trailing
+// dots or spaces, which Windows drops; NTFS's short name; the characters
+// HFS+ ignores).
 func checkoutName(name string) bool {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\:") {
 		return false
 	}
 	folded := strings.Map(func(r rune) rune {
@@ -753,16 +760,14 @@ func checkoutName(name string) bool {
 }
 
 // oneName says, of a file or directory that was there before it was
-// written, that two names in the tree are one on this disk.
+// written, that the tree names it twice: as it is, or by two names this
+// disk takes for one (a disk that folds case).
 func oneName(name string, err error) error {
 	if errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%s: the tree holds another name this disk takes for the same one (a disk that folds case?): %w", name, err)
+		return fmt.Errorf("%s: written twice -- the tree holds it twice, or another name this disk takes for the same one (a disk that folds case?): %w", name, err)
 	}
 	return err
 }
-
-// objectID is a SHA-1 object id, as git writes it.
-var objectID = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // objects reads a repository's objects through one git cat-file --batch,
 // and checks each against its id. (As strong as SHA-1 ids are: git's own
@@ -797,31 +802,39 @@ func openObjects(ctx context.Context, repo string) (*objects, error) {
 // read reads the object with the given id, which must be of the type
 // asked for and must hash to its id.
 func (o *objects) read(id, kind string) ([]byte, error) {
-	if !objectID.MatchString(id) {
+	if !commitHash.MatchString(id) {
 		return nil, fmt.Errorf("%q is not an object id", id)
 	}
 	if _, err := io.WriteString(o.in, id+"\n"); err != nil {
+		o.abort()
 		return nil, err
 	}
+	// Refused part way, the stream is out of step: stopped here, for
+	// every caller.
 	data, err := readObject(o.out, id, kind)
 	if err != nil {
+		o.abort()
 		return nil, err
 	}
 	h := sha1.New()
 	fmt.Fprintf(h, "%s %d\x00", kind, len(data))
 	h.Write(data)
 	if got := hex.EncodeToString(h.Sum(nil)); got != id {
+		o.abort()
 		return nil, fmt.Errorf("the repository's %s %s hashes to %s: it is not what the commit holds", kind, id, got)
 	}
 	return data, nil
 }
 
-// abort stops the cat-file, without waiting for it to finish writing.
+// abort stops the cat-file, without waiting for it to finish writing, nor
+// long for what it started (a lazy fetch, in a partial clone) to let go
+// of its stderr.
 func (o *objects) abort() {
 	if o.done {
 		return
 	}
 	o.done = true
+	o.cmd.WaitDelay = time.Second
 	o.cmd.Process.Kill()
 	o.in.Close()
 	o.cmd.Wait()
