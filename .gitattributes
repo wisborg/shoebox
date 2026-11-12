@@ -1,3 +1,6 @@
 # The pinned build of Clack is hashed and embedded as it is: never line-ending
-# converted, and not shown as text in a diff (a re-pin is reviewed by its PIN).
-web/clack/* -text -diff
+# converted, and not shown as text in a diff. PIN is left as text: a re-pin is
+# reviewed by it.
+web/clack/clack.min.js -text -diff
+web/clack/clack.min.js.map -text -diff
+web/clack/PIN -text

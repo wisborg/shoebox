@@ -29,7 +29,8 @@ func TestClackIsEmbeddedWithItsNotices(t *testing.T) {
 
 // What is embedded is exactly what the pin names, with the hashes it
 // gives: the embed list here and the tools' list of pinned files cannot
-// drift apart unnoticed.
+// drift apart unnoticed. (The pin's own form is the tools' to check, in
+// the gates; this reads only its hash lines.)
 func TestTheEmbeddedFilesAreThePinnedOnes(t *testing.T) {
 	pin, err := os.ReadFile("clack/PIN")
 	if err != nil {
@@ -38,6 +39,9 @@ func TestTheEmbeddedFilesAreThePinnedOnes(t *testing.T) {
 	want := map[string]string{}
 	for _, line := range strings.Split(string(pin), "\n") {
 		if f := strings.Fields(line); len(f) == 3 && f[0] == "sha256" {
+			if want[f[2]] != "" {
+				t.Fatalf("PIN names %s twice", f[2])
+			}
 			want[f[2]] = f[1]
 		}
 	}
@@ -49,7 +53,10 @@ func TestTheEmbeddedFilesAreThePinnedOnes(t *testing.T) {
 		t.Errorf("%d files embedded, %d pinned", len(embedded), len(want))
 	}
 	for _, e := range embedded {
-		data, _ := fs.ReadFile(Clack, "clack/"+e.Name())
+		data, err := fs.ReadFile(Clack, "clack/"+e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
 		sum := sha256.Sum256(data)
 		if got := hex.EncodeToString(sum[:]); got != want[e.Name()] {
 			t.Errorf("%s embedded with SHA-256 %s; the pin says %q", e.Name(), got, want[e.Name()])

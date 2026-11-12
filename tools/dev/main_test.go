@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -86,11 +87,16 @@ func TestCheckPin(t *testing.T) {
 	if err := checkPin(); err != nil {
 		t.Fatalf("a good pin: %v", err)
 	}
-	// A hidden file, as Finder writes: no one's.
+	// Finder's file: no one's. Any other hidden file is someone's.
 	must(t, os.WriteFile(filepath.Join(pinDir, ".DS_Store"), []byte("x"), 0o644))
 	if err := checkPin(); err != nil {
-		t.Errorf("a hidden file: %v", err)
+		t.Errorf(".DS_Store: %v", err)
 	}
+	must(t, os.WriteFile(filepath.Join(pinDir, ".override.js"), []byte("x"), 0o644))
+	if err := checkPin(); err == nil {
+		t.Error("a hidden file of someone's was taken")
+	}
+	must(t, os.Remove(filepath.Join(pinDir, ".override.js")))
 	// A file changed.
 	must(t, os.WriteFile(filepath.Join(pinDir, "clack.min.js"), []byte("js!"), 0o644))
 	if err := checkPin(); err == nil || !strings.Contains(err.Error(), "not the pinned build") {
@@ -124,6 +130,12 @@ func TestWritePinWritesTheFilesThenThePin(t *testing.T) {
 	if err := checkPin(); err != nil {
 		t.Fatal(err)
 	}
+	// Again, over the first: replaced whole.
+	built["clack.min.js"] = []byte("js2")
+	must(t, writePin("0123456789abcdef0123456789abcdef01234567", built))
+	if err := checkPin(); err != nil {
+		t.Fatal(err)
+	}
 	entries, _ := os.ReadDir(pinDir)
 	if len(entries) != 3 {
 		t.Errorf("%d files, want the two and the pin: no temporary file left", len(entries))
@@ -132,4 +144,50 @@ func TestWritePinWritesTheFilesThenThePin(t *testing.T) {
 
 func sum(s string) string {
 	return sha256hex([]byte(s))
+}
+
+func TestSameToolchain(t *testing.T) {
+	t.Chdir(t.TempDir())
+	must(t, os.Mkdir("tools", 0o755))
+	write := func(mod, tools, work string) {
+		must(t, os.WriteFile("go.mod", []byte("module m\n\ntoolchain "+mod+"\n"), 0o644))
+		must(t, os.WriteFile("tools/go.mod", []byte("module m/tools\n\ntoolchain "+tools+"\n"), 0o644))
+		must(t, os.WriteFile("go.work", []byte("go 1.26.0\n\ntoolchain "+work+"\n"), 0o644))
+	}
+	write("go1.27.4", "go1.27.4", "go1.27.4")
+	if err := sameToolchain(); err != nil {
+		t.Errorf("alike: %v", err)
+	}
+	write("go1.27.4", "go1.27.3", "go1.27.4")
+	if err := sameToolchain(); err == nil {
+		t.Error("unalike, and taken")
+	}
+}
+
+func TestTheRootIsKnownByItsModule(t *testing.T) {
+	for line, want := range map[string]bool{
+		"module github.com/wisborg/shoebox\n":           true,
+		"module \"github.com/wisborg/shoebox\"\n":       true,
+		"module github.com/wisborg/shoebox // server\n": true,
+		"module github.com/wisborg/shoebox/tools\n":     false,
+		"module github.com/wisborg/shoeboxes\n":         false,
+	} {
+		if got := moduleLine.MatchString(line); got != want {
+			t.Errorf("%q: %v, want %v", line, got, want)
+		}
+	}
+}
+
+// Without Clack's repository the pin's build cannot be checked: the gate
+// says it was skipped, not that it passed.
+func TestVerifyPinWithoutClackIsSkipped(t *testing.T) {
+	inPin(t)
+	err := verifyPin(t.Context(), filepath.Join(t.TempDir(), "no-clack"), true)
+	if !errors.Is(err, errSkipped) {
+		t.Errorf("err = %v, want skipped", err)
+	}
+	// Asked for by name (dev clack -verify), it is a failure.
+	if err := verifyPin(t.Context(), filepath.Join(t.TempDir(), "no-clack"), false); err == nil || errors.Is(err, errSkipped) {
+		t.Errorf("err = %v, want a failure", err)
+	}
 }

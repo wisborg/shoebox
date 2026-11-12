@@ -27,6 +27,7 @@ Nothing else yet.
 | `golang.org/x/vuln` (govulncheck), as a `tool` | the vulnerability gate | — | the Go team | BSD-3-Clause | `go.sum` |
 | `golang.org/x/mod`, `x/sync`, `x/sys`, `x/telemetry`, `x/tools` | govulncheck's own | — | the Go team | BSD-3-Clause | `go.sum` |
 | `github.com/google/go-cmp`, `go-cmdtest`, `renameio` | sums only, for the tests of `x/tools` packages govulncheck uses: `go mod tidy` records them, and nothing here builds them | — | Google | BSD-3-Clause, Apache-2.0, Apache-2.0 | `go.sum` |
+| `golang.org/x/tools/go/expect`, `golang.org/x/tools/go/packages/packagestest` | sums only, likewise: modules split out of `x/tools`, now deprecated | — | the Go team | BSD-3-Clause | `go.sum` |
 
 `x/telemetry` records nothing unless Go telemetry is turned on (`go telemetry on`); it is off
 by default.
