@@ -16,8 +16,9 @@ go run ./tools/dev clack -verify         # build the pinned commit again, and co
 ```
 
 The gates build the pinned commit of Clack again and compare it with the pin, so they need
-Clack's repository: beside Shoebox (`../clack`), or named with `-clack <dir>`. Without it the
-gate is skipped, and a skipped gate fails the run.
+Clack's repository: beside Shoebox (`../clack`), or named with `-clack <dir>`. Without one
+beside Shoebox the gate is skipped, and a skipped gate fails the run; a `-clack` naming one
+that is not there is a failure.
 
 Every command ends with one `dev <command>: ok|FAILED (exit N)` line and exits with that
 status, so **never append your own `echo "$?"`**.

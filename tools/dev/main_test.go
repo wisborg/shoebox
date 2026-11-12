@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"compress/zlib"
+	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // git runs git in dir for a test: without the developer's global config
@@ -95,6 +98,7 @@ func TestWriteFileKeepsInsideItsRoot(t *testing.T) {
 	root, err := os.OpenRoot(dir)
 	must(t, err)
 	defer root.Close()
+	must(t, root.MkdirAll("a/b", 0o755))
 	must(t, writeFile(root, "a/b/c.txt", []byte("hello"), false))
 	if got, err := os.ReadFile(filepath.Join(dir, "a/b/c.txt")); err != nil || string(got) != "hello" {
 		t.Errorf("a/b/c.txt = %q, %v", got, err)
@@ -365,6 +369,8 @@ func TestTheRootIsKnownByItsModule(t *testing.T) {
 		"module github.com/wisborg/shoebox\n":           true,
 		"module \"github.com/wisborg/shoebox\"\n":       true,
 		"module github.com/wisborg/shoebox // server\n": true,
+		"module github.com/wisborg/shoebox\r\n":         true,
+		"module github.com/wisborg/shoebox // a\r\n":    true,
 		"module github.com/wisborg/shoebox/tools\n":     false,
 		"module github.com/wisborg/shoeboxes\n":         false,
 	} {
@@ -410,8 +416,16 @@ func main() {
 func TestVerifyPinBuildsThePinnedCommitAndCompares(t *testing.T) {
 	clack, commit := fakeClack(t, "github.com/wisborg/clack")
 	t.Chdir(t.TempDir())
-	// Pinned as the commit builds, then built again and compared.
-	must(t, writePin(commit, map[string][]byte{"clack.min.js": []byte("built js"), "clack.min.js.map": []byte("built map")}))
+	// Built: the full commit, and what its build wrote.
+	got, built, err := buildClack(t.Context(), clack, commit[:10])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != commit || string(built["clack.min.js"]) != "built js" || string(built["clack.min.js.map"]) != "built map" {
+		t.Fatalf("built %s: %q", got, built)
+	}
+	// Pinned, then built again and compared.
+	must(t, writePin(commit, built))
 	if err := verifyPin(t.Context(), clack, false); err != nil {
 		t.Errorf("the commit's own build: %v", err)
 	}
@@ -441,7 +455,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	// Go's own caches stay where they are: found from the home first.
-	for _, v := range []string{"GOCACHE", "GOMODCACHE", "GOPATH"} {
+	for _, v := range []string{"GOCACHE", "GOMODCACHE", "GOPATH", "GOENV"} {
 		out, err := exec.Command("go", "env", v).Output()
 		if err != nil {
 			panic(err)
@@ -453,4 +467,50 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)
+}
+
+// commitTree makes a commit, in dir, of a tree whose entries are given
+// as git writes them, and returns its id.
+func commitTree(t *testing.T, dir string, entries ...string) string {
+	t.Helper()
+	var tree bytes.Buffer
+	for _, e := range entries {
+		mode, rest, _ := strings.Cut(e, " ")
+		name, id, _ := strings.Cut(rest, " ")
+		raw, err := hex.DecodeString(id)
+		must(t, err)
+		tree.WriteString(mode + " " + name + "\x00")
+		tree.Write(raw)
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "tree"), tree.Bytes(), 0o644))
+	treeID := git(t, dir, "hash-object", "-w", "-t", "tree", "--literally", "tree")
+	return git(t, dir, "commit-tree", "-m", "made", treeID)
+}
+
+func TestExtractRefusesWhatGitWouldNotCheckOut(t *testing.T) {
+	dir, _ := repo(t, map[string]string{"config": "[core]\n"})
+	blob := git(t, dir, "rev-parse", "HEAD:config")
+	sub := commitTree(t, dir, "100644 config "+blob)
+	subTree := git(t, dir, "rev-parse", sub+"^{tree}")
+	for _, name := range []string{".git", ".GIT", ".git.", "git~1", ".g\u200cit"} {
+		commit := commitTree(t, dir, "40000 "+name+" "+subTree)
+		if err := extract(t.Context(), dir, commit, t.TempDir()); err == nil {
+			t.Errorf("%q was written", name)
+		}
+	}
+}
+
+// An entry that names an object of another type than it says -- a blob
+// as a directory -- is refused at once, the rest of what git was writing
+// unread, not waited for.
+func TestExtractRefusesAnObjectOfTheWrongTypePromptly(t *testing.T) {
+	dir, _ := repo(t, map[string]string{"big": strings.Repeat("x", 4<<20)})
+	blob := git(t, dir, "rev-parse", "HEAD:big")
+	commit := commitTree(t, dir, "40000 notadir "+blob)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err := extract(ctx, dir, commit, t.TempDir())
+	if err == nil || ctx.Err() != nil {
+		t.Errorf("err = %v, deadline %v: want a refusal before the deadline", err, ctx.Err())
+	}
 }

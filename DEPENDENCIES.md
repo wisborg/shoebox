@@ -17,7 +17,7 @@ Nothing else yet.
 
 | what | for | why not ours | maintained by | licence | checked by |
 |---|---|---|---|---|---|
-| Clack (`web/clack/`), built at the commit named in `web/clack/PIN` by `go run ./tools/dev clack <commit>` | slideshows, and later the album index | it is ours: `github.com/wisborg/clack` | us | Apache-2.0; it carries the MIT notice of the ThumbHash reference implementation it follows (`NOTICE`) | the gates: each file's SHA-256 against the pin, and the pinned commit built again and compared, from Clack's repository beside Shoebox or the one named with `-clack`; every object of the commit is hashed against its id as it is read |
+| Clack (`web/clack/`), built at the commit named in `web/clack/PIN` by `go run ./tools/dev clack <commit>` | slideshows, and later the album index | it is ours: `github.com/wisborg/clack` | us | Apache-2.0; it carries the MIT notice of the ThumbHash reference implementation it follows (`NOTICE`) | the gates: each file's SHA-256 against the pin, and the pinned commit built again and compared, from Clack's repository beside Shoebox or the one named with `-clack`; every object of the commit is hashed against its SHA-1 id as it is read (as strong as those ids: git's own SHA-1 collision detection is not repeated) |
 
 ## The tools (`tools/go.mod`)
 
