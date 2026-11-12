@@ -1,0 +1,127 @@
+package jpegseg
+
+import (
+	"bytes"
+	"image"
+	"image/jpeg"
+	"testing"
+)
+
+// encoded is a small JPEG as Go's encoder writes one: no APP segments.
+func encoded(t testing.TB) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, image.NewGray(image.Rect(0, 0, 8, 8)), nil); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// withSegment puts a segment of the given marker and payload after SOI.
+func withSegment(j []byte, marker byte, data []byte) []byte {
+	n := len(data) + 2
+	seg := append([]byte{0xff, marker, byte(n >> 8), byte(n)}, data...)
+	return append(append(append([]byte{}, j[:2]...), seg...), j[2:]...)
+}
+
+func TestICCRoundTrips(t *testing.T) {
+	j := encoded(t)
+	for _, size := range []int{1, 1000, chunk, chunk + 1, 3*chunk + 7} {
+		profile := bytes.Repeat([]byte{0xab}, size)
+		profile[0], profile[size-1] = 1, 2
+		with, err := WithICC(j, profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ICC(with)
+		if err != nil || !bytes.Equal(got, profile) {
+			t.Errorf("%d bytes: back %d bytes, %v", size, len(got), err)
+		}
+		// Still a JPEG Go decodes, the same image.
+		if _, err := jpeg.Decode(bytes.NewReader(with)); err != nil {
+			t.Errorf("%d bytes: %v", size, err)
+		}
+		if _, err := WithICC(with, profile); err == nil {
+			t.Errorf("%d bytes: a second profile written", size)
+		}
+	}
+}
+
+func TestICCInAnyOrder(t *testing.T) {
+	j := encoded(t)
+	j = withSegment(j, app2, append(append([]byte{}, iccHeader...), 2, 2, 'b'))
+	j = withSegment(j, app2, append(append([]byte{}, iccHeader...), 1, 2, 'a'))
+	if got, err := ICC(j); err != nil || string(got) != "ab" {
+		t.Errorf("%q, %v", got, err)
+	}
+}
+
+func TestICCRefusesBrokenChunks(t *testing.T) {
+	for name, chunks := range map[string][][2]byte{
+		"a chunk missing":    {{1, 2}},
+		"a chunk twice":      {{1, 2}, {1, 2}, {2, 2}},
+		"counts that differ": {{1, 2}, {2, 3}},
+		"chunk 0":            {{0, 1}},
+		"past the count":     {{2, 1}},
+		"of no chunks":       {{1, 0}},
+	} {
+		j := encoded(t)
+		for _, c := range chunks {
+			j = withSegment(j, app2, append(append([]byte{}, iccHeader...), c[0], c[1], 'x'))
+		}
+		if p, err := ICC(j); err == nil {
+			t.Errorf("%s: %q taken", name, p)
+		}
+	}
+}
+
+func TestExif(t *testing.T) {
+	j := encoded(t)
+	if got, err := Exif(j); err != nil || got != nil {
+		t.Errorf("none: %q, %v", got, err)
+	}
+	// An XMP APP1 first, then EXIF's.
+	j = withSegment(j, app1, []byte("Exif\x00\x00MM\x00\x2a"))
+	j = withSegment(j, app1, []byte("http://ns.adobe.com/xap/1.0/\x00<x/>"))
+	if got, err := Exif(j); err != nil || string(got) != "MM\x00\x2a" {
+		t.Errorf("%q, %v", got, err)
+	}
+}
+
+func TestSegmentsRefuses(t *testing.T) {
+	j := encoded(t)
+	for name, b := range map[string][]byte{
+		"nothing":               nil,
+		"no SOI":                j[2:],
+		"cut in a length":       j[:5],
+		"a length past the end": append([]byte{0xff, soi, 0xff, 0xe0, 0x10, 0x00}, 1, 2),
+		"a length of one":       []byte{0xff, soi, 0xff, 0xe0, 0x00, 0x01},
+		"a second SOI":          []byte{0xff, soi, 0xff, soi},
+		"no SOS":                []byte{0xff, soi, 0xff, 0xe0, 0x00, 0x02},
+		"not a marker":          []byte{0xff, soi, 0x00},
+	} {
+		if _, err := Segments(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+}
+
+func FuzzJPEG(f *testing.F) {
+	j := encoded(f)
+	with, _ := WithICC(j, []byte("profile"))
+	f.Add(j)
+	f.Add(with)
+	f.Add(withSegment(j, app1, []byte("Exif\x00\x00II\x2a\x00")))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		Segments(b)
+		Exif(b)
+		if p, err := ICC(b); err == nil && p == nil {
+			// No profile: one can be written, and read back.
+			if w, err := WithICC(b, []byte("p")); err == nil {
+				if got, err := ICC(w); err != nil || string(got) != "p" {
+					t.Errorf("written, read back %q, %v", got, err)
+				}
+			}
+		}
+	})
+}

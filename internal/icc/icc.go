@@ -1,0 +1,229 @@
+// Package icc reads what Shoebox needs of an ICC colour profile: whether
+// it is a simple one -- three primaries and a tone curve each, as sRGB,
+// Display P3 and Adobe RGB are -- which browsers and Shoebox's resampler
+// both take as it is, and if so, its tone curves, for resizing in linear
+// light. A profile of lookup tables (as on iPhone photos) is not simple,
+// and is converted at import instead (docs/plan.md, "The media
+// pipeline"). Only the bytes given are read, and a profile not as the
+// format says is refused.
+package icc
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+)
+
+// Profile is a parsed ICC profile.
+type Profile struct {
+	// Class, Space and PCS are the header's device class ("mntr"), data
+	// colour space ("RGB ") and connection space ("XYZ " or "Lab ").
+	Class, Space, PCS string
+	// Tags are the profile's tags, by signature.
+	Tags map[string][]byte
+}
+
+// Parse reads a profile's header and tag table.
+func Parse(b []byte) (*Profile, error) {
+	if len(b) < 132 {
+		return nil, errors.New("icc: shorter than a header and a tag count")
+	}
+	size := uint64(binary.BigEndian.Uint32(b))
+	if size < 132 || size > uint64(len(b)) {
+		return nil, fmt.Errorf("icc: a profile of %d bytes, in %d", size, len(b))
+	}
+	b = b[:size]
+	if string(b[36:40]) != "acsp" {
+		return nil, errors.New("icc: no profile signature (acsp)")
+	}
+	p := &Profile{Class: string(b[12:16]), Space: string(b[16:20]), PCS: string(b[20:24]), Tags: map[string][]byte{}}
+	n := uint64(binary.BigEndian.Uint32(b[128:]))
+	if 132+n*12 > size {
+		return nil, fmt.Errorf("icc: %d tags, more than %d bytes hold", n, size)
+	}
+	for i := range n {
+		e := b[132+i*12:][:12]
+		sig := string(e[:4])
+		off, sz := uint64(binary.BigEndian.Uint32(e[4:])), uint64(binary.BigEndian.Uint32(e[8:]))
+		if off+sz > size || off < 132 {
+			return nil, fmt.Errorf("icc: tag %q at %d, %d bytes, outside the profile", sig, off, sz)
+		}
+		if _, twice := p.Tags[sig]; twice {
+			return nil, fmt.Errorf("icc: tag %q twice", sig)
+		}
+		p.Tags[sig] = b[off : off+sz]
+	}
+	return p, nil
+}
+
+// lutTags are the tags by which a colour management system would take a
+// profile's lookup tables over its matrix and curves.
+var lutTags = []string{"A2B0", "A2B1", "A2B2", "B2A0", "B2A1", "B2A2", "D2B0", "D2B1", "D2B2", "D2B3", "B2D0", "B2D1", "B2D2", "B2D3"}
+
+// Simple reports whether p is an RGB profile of primaries and tone curves
+// alone, and returns its curves, red, green and blue, if so. A profile
+// that also has lookup tables is not simple: they would be what a browser
+// went by.
+func (p *Profile) Simple() ([3]Curve, bool) {
+	var none [3]Curve
+	if p.Space != "RGB " || p.PCS != "XYZ " {
+		return none, false
+	}
+	for _, t := range lutTags {
+		if _, ok := p.Tags[t]; ok {
+			return none, false
+		}
+	}
+	for _, t := range []string{"rXYZ", "gXYZ", "bXYZ"} {
+		if d, ok := p.Tags[t]; !ok || len(d) < 20 || string(d[:4]) != "XYZ " {
+			return none, false
+		}
+	}
+	var curves [3]Curve
+	for i, t := range []string{"rTRC", "gTRC", "bTRC"} {
+		c, err := ParseCurve(p.Tags[t])
+		if err != nil {
+			return none, false
+		}
+		curves[i] = c
+	}
+	return curves, true
+}
+
+// Curve is a tone curve: from a value as encoded, 0 to 1, to the light it
+// stands for, 0 to 1.
+type Curve interface {
+	Linear(v float64) float64
+}
+
+// ParseCurve reads a curv or para tag. It must rise, or at least never
+// fall, from 0 to 1: a curve that does not cannot be undone, as encoding
+// a resized image needs.
+func ParseCurve(d []byte) (Curve, error) {
+	if len(d) < 12 {
+		return nil, errors.New("icc: a curve shorter than its header")
+	}
+	var c Curve
+	switch string(d[:4]) {
+	case "curv":
+		n := uint64(binary.BigEndian.Uint32(d[8:]))
+		if 12+2*n > uint64(len(d)) {
+			return nil, fmt.Errorf("icc: a curve of %d points in %d bytes", n, len(d))
+		}
+		switch n {
+		case 0:
+			c = gamma(1)
+		case 1:
+			g := float64(binary.BigEndian.Uint16(d[12:])) / 256
+			if g <= 0 {
+				return nil, errors.New("icc: a gamma of 0")
+			}
+			c = gamma(g)
+		default:
+			t := make(table, n)
+			for i := range t {
+				t[i] = float64(binary.BigEndian.Uint16(d[12+2*i:])) / 65535
+			}
+			c = t
+		}
+	case "para":
+		fn := binary.BigEndian.Uint16(d[8:])
+		counts := []int{1, 3, 4, 5, 7}
+		if int(fn) >= len(counts) || 12+4*counts[fn] > len(d) {
+			return nil, fmt.Errorf("icc: parametric curve type %d in %d bytes", fn, len(d))
+		}
+		var ps parametric
+		ps.kind = int(fn)
+		for i := range counts[fn] {
+			ps.p[i] = float64(int32(binary.BigEndian.Uint32(d[12+4*i:]))) / 65536
+		}
+		if ps.p[0] <= 0 {
+			return nil, fmt.Errorf("icc: a parametric curve of gamma %g", ps.p[0])
+		}
+		c = ps
+	default:
+		return nil, fmt.Errorf("icc: a curve of type %q", d[:4])
+	}
+	// Never falling, at a fine step, and from 0 to near 1: as an encoded
+	// value is undone, a falling curve would have no one answer.
+	last := -1.0
+	for i := 0; i <= 1024; i++ {
+		v := c.Linear(float64(i) / 1024)
+		if math.IsNaN(v) || v < last-1e-9 {
+			return nil, errors.New("icc: a curve that falls, or is not a number")
+		}
+		last = v
+	}
+	if c.Linear(0) > 0.01 || c.Linear(1) < 0.99 {
+		return nil, errors.New("icc: a curve that does not run from 0 to 1")
+	}
+	return c, nil
+}
+
+type gamma float64
+
+func (g gamma) Linear(v float64) float64 { return math.Pow(clamp(v), float64(g)) }
+
+type table []float64
+
+// Linear interpolates between the table's points, which are evenly spaced
+// from 0 to 1.
+func (t table) Linear(v float64) float64 {
+	x := clamp(v) * float64(len(t)-1)
+	i := int(x)
+	if i >= len(t)-1 {
+		return t[len(t)-1]
+	}
+	f := x - float64(i)
+	return t[i] + f*(t[i+1]-t[i])
+}
+
+// parametric is a para curve: the ICC's five kinds, p holding g, a, b, c,
+// d, e, f as each uses them.
+type parametric struct {
+	kind int
+	p    [7]float64
+}
+
+func (c parametric) Linear(v float64) float64 {
+	x := clamp(v)
+	g, a, b, cc, d, e, f := c.p[0], c.p[1], c.p[2], c.p[3], c.p[4], c.p[5], c.p[6]
+	pow := func(base float64) float64 {
+		if base <= 0 {
+			return 0
+		}
+		return math.Pow(base, g)
+	}
+	var y float64
+	switch c.kind {
+	case 0:
+		y = pow(x)
+	case 1:
+		if x >= -b/a {
+			y = pow(a*x + b)
+		}
+	case 2:
+		y = cc
+		if x >= -b/a {
+			y = pow(a*x+b) + cc
+		}
+	case 3:
+		if x >= d {
+			y = pow(a*x + b)
+		} else {
+			y = cc * x
+		}
+	case 4:
+		if x >= d {
+			y = pow(a*x+b) + e
+		} else {
+			y = cc*x + f
+		}
+	}
+	return clamp(y)
+}
+
+func clamp(v float64) float64 {
+	return math.Min(1, math.Max(0, v))
+}

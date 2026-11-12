@@ -1,0 +1,160 @@
+// Package jpegseg reads the segments of a JPEG file's header -- where its
+// EXIF and its colour profile are -- and writes a colour profile into a
+// JPEG Shoebox encoded. Only the bytes given are read, and a file that is
+// not as the format says is refused.
+package jpegseg
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+)
+
+// Markers.
+const (
+	soi  = 0xd8
+	eoi  = 0xd9
+	sos  = 0xda
+	app1 = 0xe1
+	app2 = 0xe2
+)
+
+// Segment is one marker segment: its marker, and its payload (after the
+// two bytes of its length).
+type Segment struct {
+	Marker byte
+	Data   []byte
+}
+
+// Segments returns the marker segments of a JPEG, from just after its
+// start-of-image marker to its first start-of-scan, which it includes;
+// what follows is image data.
+func Segments(jpeg []byte) ([]Segment, error) {
+	if len(jpeg) < 2 || jpeg[0] != 0xff || jpeg[1] != soi {
+		return nil, errors.New("jpegseg: not a JPEG (no start-of-image marker)")
+	}
+	var segs []Segment
+	for at := 2; ; {
+		// Any number of 0xff fill bytes may come before a marker.
+		if at >= len(jpeg) || jpeg[at] != 0xff {
+			return nil, fmt.Errorf("jpegseg: no marker at byte %d", at)
+		}
+		for at < len(jpeg) && jpeg[at] == 0xff {
+			at++
+		}
+		if at >= len(jpeg) {
+			return nil, errors.New("jpegseg: ends in fill bytes")
+		}
+		marker := jpeg[at]
+		at++
+		switch {
+		case marker == soi || marker == eoi || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker == 0x00:
+			// No segment of their own; and none of them belongs here,
+			// before the image data.
+			return nil, fmt.Errorf("jpegseg: marker 0x%02x before the image data", marker)
+		}
+		if at+2 > len(jpeg) {
+			return nil, fmt.Errorf("jpegseg: marker 0x%02x has no length", marker)
+		}
+		n := int(jpeg[at])<<8 | int(jpeg[at+1])
+		if n < 2 || at+n > len(jpeg) {
+			return nil, fmt.Errorf("jpegseg: marker 0x%02x's %d bytes run past the end", marker, n)
+		}
+		segs = append(segs, Segment{marker, jpeg[at+2 : at+n]})
+		at += n
+		if marker == sos {
+			return segs, nil
+		}
+	}
+}
+
+var exifHeader = []byte("Exif\x00\x00")
+
+// Exif returns the TIFF structure of a JPEG's EXIF: the first APP1
+// segment that begins as EXIF's does. nil if it has none.
+func Exif(jpeg []byte) ([]byte, error) {
+	segs, err := Segments(jpeg)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range segs {
+		if s.Marker == app1 && bytes.HasPrefix(s.Data, exifHeader) {
+			return s.Data[len(exifHeader):], nil
+		}
+	}
+	return nil, nil
+}
+
+var iccHeader = []byte("ICC_PROFILE\x00")
+
+// chunk is the most of a profile one APP2 segment holds: 65535 less the
+// length's two bytes, the header's twelve and the chunk's number and count.
+const chunk = 65535 - 2 - 12 - 2
+
+// ICC returns a JPEG's colour profile, from its APP2 ICC_PROFILE segments
+// put together in their order. nil if it has none; an error if those it
+// has are not each of 1 to n, once, all saying n.
+func ICC(jpeg []byte) ([]byte, error) {
+	segs, err := Segments(jpeg)
+	if err != nil {
+		return nil, err
+	}
+	var parts [][]byte
+	count := 0
+	for _, s := range segs {
+		if s.Marker != app2 || !bytes.HasPrefix(s.Data, iccHeader) {
+			continue
+		}
+		d := s.Data[len(iccHeader):]
+		if len(d) < 2 {
+			return nil, errors.New("jpegseg: an ICC_PROFILE segment without its number")
+		}
+		seq, n := int(d[0]), int(d[1])
+		if parts == nil {
+			if n == 0 {
+				return nil, errors.New("jpegseg: an ICC profile of no chunks")
+			}
+			count, parts = n, make([][]byte, n)
+		}
+		if n != count || seq < 1 || seq > count || parts[seq-1] != nil {
+			return nil, fmt.Errorf("jpegseg: ICC_PROFILE chunk %d of %d, among chunks of %d", seq, n, count)
+		}
+		parts[seq-1] = d[2:]
+	}
+	for i, p := range parts {
+		if p == nil {
+			return nil, fmt.Errorf("jpegseg: ICC_PROFILE chunk %d of %d is missing", i+1, count)
+		}
+	}
+	if parts == nil {
+		return nil, nil
+	}
+	return bytes.Join(parts, nil), nil
+}
+
+// WithICC returns jpeg, which must have no ICC profile of its own, with
+// profile written into it in APP2 segments, just after its start-of-image
+// marker. The rest of it is as it was.
+func WithICC(jpeg, profile []byte) ([]byte, error) {
+	if old, err := ICC(jpeg); err != nil || old != nil {
+		return nil, errors.Join(errors.New("jpegseg: a JPEG with a profile of its own already"), err)
+	}
+	if len(profile) == 0 {
+		return nil, errors.New("jpegseg: an empty profile")
+	}
+	n := (len(profile) + chunk - 1) / chunk
+	if n > 255 {
+		return nil, fmt.Errorf("jpegseg: a profile of %d bytes, more than 255 segments hold", len(profile))
+	}
+	out := make([]byte, 0, len(jpeg)+len(profile)+n*18)
+	out = append(out, jpeg[:2]...)
+	for i := range n {
+		part := profile[i*chunk : min((i+1)*chunk, len(profile))]
+		size := 2 + len(iccHeader) + 2 + len(part)
+		out = append(out, 0xff, app2, byte(size>>8), byte(size))
+		out = append(out, iccHeader...)
+		out = append(out, byte(i+1), byte(n))
+		out = append(out, part...)
+	}
+	return append(out, jpeg[2:]...), nil
+}
