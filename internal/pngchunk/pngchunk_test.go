@@ -46,17 +46,26 @@ func iccp(name string, profile []byte) []byte {
 	return chunk("iCCP", append(append([]byte(name), 0, 0), z.Bytes()...))
 }
 
+func read(t testing.TB, b []byte) *PNG {
+	t.Helper()
+	p, err := Read(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestICCAndExif(t *testing.T) {
 	p := encoded(t)
-	if got, err := ICC(p); err != nil || got != nil {
+	if got, err := read(t, p).ICC(); err != nil || got != nil {
 		t.Errorf("none: %q, %v", got, err)
 	}
 	p = with(p, iccp("Display P3", []byte("the profile")), chunk("eXIf", []byte("MM\x00\x2a")))
-	if got, err := ICC(p); err != nil || string(got) != "the profile" {
+	if got, err := read(t, p).ICC(); err != nil || string(got) != "the profile" {
 		t.Errorf("ICC: %q, %v", got, err)
 	}
-	if got, err := Exif(p); err != nil || string(got) != "MM\x00\x2a" {
-		t.Errorf("Exif: %q, %v", got, err)
+	if got := read(t, p).Exif(); string(got) != "MM\x00\x2a" {
+		t.Errorf("Exif: %q", got)
 	}
 	if _, err := png.Decode(bytes.NewReader(p)); err != nil {
 		t.Errorf("no longer a PNG Go decodes: %v", err)
@@ -64,10 +73,9 @@ func TestICCAndExif(t *testing.T) {
 }
 
 func TestColour(t *testing.T) {
-	p := with(encoded(t), chunk("cICP", []byte{12, 13, 0, 1}), chunk("gAMA", []byte{0, 0, 0xb1, 0x8f}))
-	cicp, gama, chrm, srgb, err := Colour(p)
-	if err != nil || !cicp || !gama || chrm || srgb {
-		t.Errorf("%v %v %v %v %v", cicp, gama, chrm, srgb, err)
+	c := read(t, with(encoded(t), chunk("cICP", []byte{12, 13, 0, 1}), chunk("gAMA", []byte{0, 0, 0xb1, 0x8f}))).Colour()
+	if c.CICP == nil || *c.CICP != [4]byte{12, 13, 0, 1} || c.Gamma != 45455 || c.Chromaticities != nil || c.SRGB {
+		t.Errorf("%+v", c)
 	}
 }
 
@@ -77,15 +85,20 @@ func TestRefuses(t *testing.T) {
 	bad[8+12+13+8] ^= 1 // the eXIf data, after its CRC was made
 	big := bytes.Repeat([]byte{0}, MaxProfile+1)
 	for name, b := range map[string][]byte{
-		"no signature":      p[1:],
-		"cut short":         p[:len(p)-5],
-		"a bad CRC":         bad,
-		"no name":           with(p, iccp("", []byte("x"))),
-		"method 1":          with(p, chunk("iCCP", []byte("n\x00\x01"))),
-		"not zlib":          with(p, chunk("iCCP", []byte("n\x00\x00junk"))),
-		"a profile too big": with(p, iccp("n", big)),
+		"no signature":         p[1:],
+		"cut short":            p[:len(p)-5],
+		"a bad CRC":            bad,
+		"no name":              with(p, iccp("", []byte("x"))),
+		"method 1":             with(p, chunk("iCCP", []byte("n\x00\x01"))),
+		"not zlib":             with(p, chunk("iCCP", []byte("n\x00\x00junk"))),
+		"a profile too big":    with(p, iccp("n", big)),
+		"a profile of nothing": with(p, iccp("n", nil)),
 	} {
-		if _, err := ICC(b); err == nil {
+		f, err := Read(b)
+		if err == nil {
+			_, err = f.ICC()
+		}
+		if err == nil {
 			t.Errorf("%s: taken", name)
 		}
 	}
@@ -96,9 +109,14 @@ func FuzzPNG(f *testing.F) {
 	f.Add(p)
 	f.Add(with(p, iccp("P3", []byte("profile")), chunk("eXIf", []byte("II\x2a\x00"))))
 	f.Fuzz(func(t *testing.T, b []byte) {
-		if prof, err := ICC(b); err == nil && len(prof) > MaxProfile {
+		p, err := Read(b)
+		if err != nil {
+			return
+		}
+		if prof, err := p.ICC(); err == nil && len(prof) > MaxProfile {
 			t.Errorf("a profile of %d bytes taken", len(prof))
 		}
-		Exif(b)
+		p.Exif()
+		p.Colour()
 	})
 }

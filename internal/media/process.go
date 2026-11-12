@@ -7,7 +7,6 @@ import (
 	"image/jpeg"
 	"slices"
 
-	"github.com/wisborg/shoebox/internal/icc"
 	"github.com/wisborg/shoebox/internal/jpegseg"
 	"github.com/wisborg/shoebox/internal/thumbhash"
 )
@@ -39,9 +38,12 @@ func sizes(w, h int) [][2]int {
 			rw = max(1, int(int64(maxSide)*int64(w)/int64(h)))
 			rh = max(1, int((int64(h)*int64(rw)+int64(w)/2)/int64(w)))
 		}
-		if len(out) == 0 || out[len(out)-1][0] != rw {
-			out = append(out, [2]int{rw, rh})
+		// Only ever wider: a width made smaller to fit may come to one no
+		// wider than the last, and every width after it would too.
+		if len(out) > 0 && rw <= out[len(out)-1][0] {
+			break
 		}
+		out = append(out, [2]int{rw, rh})
 	}
 	return out
 }
@@ -83,15 +85,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	pw, ph := p.w, p.h
-	r := &Result{Width: pw, Height: ph, PixelHash: p.pixelHash, Profile: p.rebuilt, Space: "sRGB"}
-	var colorants [3][3]float64
-	if p.profile != nil {
-		curves, _ := p.profile.Simple()
-		if colorants, err = p.profile.Colorants(); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		r.Space = icc.Name(colorants, curves)
-	}
+	r := &Result{Width: pw, Height: ph, PixelHash: p.pixelHash, Profile: p.rebuilt, Space: p.space}
 
 	// Widest first, each made from the one before it, unsharpened: a
 	// resize of the whole photo costs much the same whatever its width,
@@ -125,7 +119,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	tw, th := max(1, int(float64(pw)*scale)), max(1, int(float64(ph)*scale))
 	small := from.resize(tw, th)
 	if p.rebuilt != nil {
-		small = small.toSRGB(colorants)
+		small = small.toSRGB(p.colorants)
 	}
 	if r.ThumbHash, err = thumbhash.Encode(tw, th, small.toRGBA(srgb).Pix); err != nil {
 		return nil, err

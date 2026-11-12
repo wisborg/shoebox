@@ -56,72 +56,92 @@ func Chunks(png []byte) ([]Chunk, error) {
 	}
 }
 
-// ICC returns a PNG's colour profile, from its iCCP chunk: nil if it has
+// PNG is a PNG's chunks, read and checked once.
+type PNG struct {
+	chunks []Chunk
+}
+
+// Read reads a PNG's chunks.
+func Read(png []byte) (*PNG, error) {
+	chunks, err := Chunks(png)
+	if err != nil {
+		return nil, err
+	}
+	return &PNG{chunks}, nil
+}
+
+func (p *PNG) chunk(typ string) []byte {
+	for _, c := range p.chunks {
+		if c.Type == typ {
+			return c.Data
+		}
+	}
+	return nil
+}
+
+// ICC returns the PNG's colour profile, from its iCCP chunk: nil if it has
 // none.
-func ICC(png []byte) ([]byte, error) {
-	chunks, err := Chunks(png)
+func (p *PNG) ICC() ([]byte, error) {
+	data := p.chunk("iCCP")
+	if data == nil {
+		return nil, nil
+	}
+	// A name of 1 to 79 bytes, a NUL, the method (0: zlib), the profile.
+	name, rest, ok := bytes.Cut(data, []byte{0})
+	if !ok || len(name) < 1 || len(name) > 79 || len(rest) < 1 || rest[0] != 0 {
+		return nil, errors.New("pngchunk: an iCCP chunk not as the format says")
+	}
+	z, err := zlib.NewReader(bytes.NewReader(rest[1:]))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("pngchunk: iCCP: %w", err)
 	}
-	for _, c := range chunks {
-		if c.Type != "iCCP" {
-			continue
-		}
-		// A name of 1 to 79 bytes, a NUL, the method (0: zlib), the profile.
-		name, rest, ok := bytes.Cut(c.Data, []byte{0})
-		if !ok || len(name) < 1 || len(name) > 79 || len(rest) < 1 || rest[0] != 0 {
-			return nil, errors.New("pngchunk: an iCCP chunk not as the format says")
-		}
-		z, err := zlib.NewReader(bytes.NewReader(rest[1:]))
-		if err != nil {
-			return nil, fmt.Errorf("pngchunk: iCCP: %w", err)
-		}
-		profile, err := io.ReadAll(io.LimitReader(z, MaxProfile+1))
-		if err != nil {
-			return nil, fmt.Errorf("pngchunk: iCCP: %w", err)
-		}
-		if len(profile) > MaxProfile {
-			return nil, fmt.Errorf("pngchunk: an iCCP profile of more than %d bytes", MaxProfile)
-		}
-		return profile, nil
+	profile, err := io.ReadAll(io.LimitReader(z, MaxProfile+1))
+	if err != nil {
+		return nil, fmt.Errorf("pngchunk: iCCP: %w", err)
 	}
-	return nil, nil
+	if len(profile) > MaxProfile {
+		return nil, fmt.Errorf("pngchunk: an iCCP profile of more than %d bytes", MaxProfile)
+	}
+	if len(profile) == 0 {
+		return nil, errors.New("pngchunk: an iCCP profile of no bytes")
+	}
+	return profile, nil
 }
 
-// Exif returns a PNG's EXIF, from its eXIf chunk -- a TIFF structure, as
-// in a JPEG's EXIF but without its header: nil if it has none.
-func Exif(png []byte) ([]byte, error) {
-	chunks, err := Chunks(png)
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range chunks {
-		if c.Type == "eXIf" {
-			return c.Data, nil
-		}
-	}
-	return nil, nil
+// Exif returns the PNG's EXIF, from its eXIf chunk -- a TIFF structure,
+// as in a JPEG's EXIF but without its header: nil if it has none.
+func (p *PNG) Exif() []byte {
+	return p.chunk("eXIf")
 }
 
-// Colour says which of the chunks that give a PNG's colour, other than
-// iCCP, it has: cICP (which takes precedence over iCCP), gAMA and cHRM
-// (which iCCP and sRGB take precedence over), and sRGB.
-func Colour(png []byte) (cicp, gama, chrm, srgb bool, err error) {
-	chunks, err := Chunks(png)
-	if err != nil {
-		return false, false, false, false, err
+// Colour is what a PNG says of its colour besides its profile.
+type Colour struct {
+	// CICP holds its cICP chunk's colour primaries, transfer function,
+	// matrix and range, if it has one; cICP comes before iCCP.
+	CICP *[4]byte
+	// Gamma is its gAMA chunk's gamma, times 100000 (0 for none), and
+	// Chromaticities its cHRM chunk's white point and primaries, times
+	// 100000 (nil for none): iCCP and sRGB come before both.
+	Gamma          uint32
+	Chromaticities []uint32
+	// SRGB: it has an sRGB chunk.
+	SRGB bool
+}
+
+// Colour returns what the PNG says of its colour besides its profile.
+func (p *PNG) Colour() Colour {
+	var c Colour
+	if d := p.chunk("cICP"); len(d) == 4 {
+		c.CICP = &[4]byte{d[0], d[1], d[2], d[3]}
 	}
-	for _, c := range chunks {
-		switch c.Type {
-		case "cICP":
-			cicp = true
-		case "gAMA":
-			gama = true
-		case "cHRM":
-			chrm = true
-		case "sRGB":
-			srgb = true
+	if d := p.chunk("gAMA"); len(d) == 4 {
+		c.Gamma = binary.BigEndian.Uint32(d)
+	}
+	if d := p.chunk("cHRM"); len(d) == 32 {
+		for i := range 8 {
+			c.Chromaticities = append(c.Chromaticities, binary.BigEndian.Uint32(d[4*i:]))
 		}
 	}
-	return cicp, gama, chrm, srgb, nil
+	c.SRGB = p.chunk("sRGB") != nil
+	return c
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/wisborg/shoebox/internal/icc"
 	"github.com/wisborg/shoebox/internal/jpegseg"
+	"github.com/wisborg/shoebox/internal/pngchunk"
 )
 
 // marked is a w by h image, a gradient, with its top left corner red: so
@@ -343,7 +345,7 @@ func TestProcessGrey(t *testing.T) {
 	copy(header[16:], "GRAY")
 	copy(header[20:], "XYZ ")
 	copy(header[36:], "acsp")
-	ktrc := append(append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1), 2, 51) // gamma 2.2
+	ktrc := append(append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1), 1, 0) // gamma 1: linear
 	table := binary.BigEndian.AppendUint32(nil, 1)
 	table = append(table, "kTRC"...)
 	table = binary.BigEndian.AppendUint32(table, 128+4+12)
@@ -352,7 +354,7 @@ func TestProcessGrey(t *testing.T) {
 	binary.BigEndian.PutUint32(profile, uint32(len(profile)))
 	grey := image.NewGray(image.Rect(0, 0, 300, 200))
 	for i := range grey.Pix {
-		grey.Pix[i] = uint8(i % 256)
+		grey.Pix[i] = 128
 	}
 	r, err := Process(t.Context(), writeJPEG(t, t.TempDir(), "grey.jpg", grey, 0, profile))
 	if err != nil {
@@ -360,6 +362,132 @@ func TestProcessGrey(t *testing.T) {
 	}
 	if r.Space != "sRGB" || r.Profile != nil {
 		t.Errorf("a grey photo came out in %q", r.Space)
+	}
+	// Half the light, by its linear curve: sRGB's 188, not the 128 it
+	// would be if its values were taken for sRGB's.
+	img, _ := jpeg.Decode(bytes.NewReader(r.Renditions[0].JPEG))
+	if c := color.RGBAModel.Convert(img.At(10, 10)).(color.RGBA); c.R < 184 || c.R > 192 {
+		t.Errorf("grey 128 of a linear curve came out as %d, want about 188", c.R)
+	}
+}
+
+// withChunk puts a chunk into a PNG file, after its header.
+func withChunk(t testing.TB, path, typ string, data []byte) {
+	t.Helper()
+	b, _ := os.ReadFile(path)
+	chunk := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
+	chunk = append(append(chunk, typ...), data...)
+	chunk = binary.BigEndian.AppendUint32(chunk, crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, data))
+	at := 8 + 12 + 13
+	os.WriteFile(path, append(append(append([]byte{}, b[:at]...), chunk...), b[at:]...), 0o644)
+}
+
+// A Display P3 PNG with a cICP that agrees, as macOS writes them, is read
+// by Go, as it would be without the cICP; one whose cICP disagrees with
+// its profile is not taken as either. A gAMA of 1/2.2 alone is sRGB.
+func TestPNGColourChunksThatAgree(t *testing.T) {
+	dir := t.TempDir()
+	img := marked(300, 200)
+	plain := writeJPEGOf(t, dir, "plain.png", img, simpleProfile(t))
+	agreeing := writeJPEGOf(t, dir, "agreeing.png", img, simpleProfile(t))
+	withChunk(t, agreeing, "cICP", []byte{12, 13, 0, 1})
+	a, err1 := Process(t.Context(), plain)
+	b, err2 := Process(t.Context(), agreeing)
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if a.PixelHash != b.PixelHash || b.Space != "Display P3" {
+		t.Error("a P3 PNG with an agreeing cICP not read as one without it")
+	}
+	if c := pngSpace(pngchunk.Colour{CICP: &[4]byte{1, 13, 0, 1}}, true); c != "sRGB" {
+		t.Errorf("an sRGB cICP: %q", c)
+	}
+	// BT.2100 PQ, or anything else not sRGB or Display P3: the system's.
+	if c := pngSpace(pngchunk.Colour{CICP: &[4]byte{9, 16, 0, 1}}, false); c != "?" {
+		t.Errorf("a BT.2100 cICP: %q, want the system's to read", c)
+	}
+	if _, ok := colourOf(simpleProfile(t), "sRGB"); ok {
+		t.Error("a cICP of sRGB over a P3 profile taken as either")
+	}
+	gamma := writePNG(t, dir, "gamma.png", img, 0)
+	withChunk(t, gamma, "gAMA", []byte{0, 0, 0xb1, 0x8f})
+	srgbPlain, _ := Process(t.Context(), writePNG(t, dir, "srgb.png", img, 0))
+	g, err := Process(t.Context(), gamma)
+	if err != nil || g.PixelHash != srgbPlain.PixelHash {
+		t.Errorf("a gAMA of 1/2.2 alone not read as sRGB: %v", err)
+	}
+}
+
+// HEIC by its brands, the major one or among those it is compatible with;
+// AVIF, which says HEIF too, not.
+func TestKind(t *testing.T) {
+	ftyp := func(major string, compatible ...string) []byte {
+		b := binary.BigEndian.AppendUint32(nil, uint32(16+4*len(compatible)))
+		b = append(append(b, "ftyp"...), major...)
+		b = append(b, 0, 0, 0, 0)
+		for _, c := range compatible {
+			b = append(b, c...)
+		}
+		return b
+	}
+	for name, c := range map[string]struct {
+		b    []byte
+		want string
+	}{
+		"heic":                {ftyp("heic", "mif1", "heic"), "heic"},
+		"mif1, heic among":    {ftyp("mif1", "mif1", "heic"), "heic"},
+		"avif":                {ftyp("avif", "mif1", "avif"), ""},
+		"mif1, avif among":    {ftyp("mif1", "mif1", "avif", "miaf"), ""},
+		"mif1 alone":          {ftyp("mif1", "mif1"), ""},
+		"a box of odd length": {append(ftyp("heic"), 0)[:17], ""},
+	} {
+		b := c.b
+		if name == "a box of odd length" {
+			binary.BigEndian.PutUint32(b, 17)
+		}
+		if got := kind(b); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// Two grey photos of the same values but different curves are not the
+// same photo, nor either the same as one untagged.
+func TestGreyCurvesHashApart(t *testing.T) {
+	greyProfile := func(gamma uint16) []byte {
+		header := make([]byte, 128)
+		copy(header[12:], "mntr")
+		copy(header[16:], "GRAY")
+		copy(header[20:], "XYZ ")
+		copy(header[36:], "acsp")
+		ktrc := append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1, byte(gamma>>8), byte(gamma))
+		table := binary.BigEndian.AppendUint32(nil, 1)
+		table = append(table, "kTRC"...)
+		table = binary.BigEndian.AppendUint32(table, 128+4+12)
+		table = binary.BigEndian.AppendUint32(table, uint32(len(ktrc)))
+		b := append(append(header, table...), ktrc...)
+		binary.BigEndian.PutUint32(b, uint32(len(b)))
+		return b
+	}
+	dir := t.TempDir()
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	for i := range grey.Pix {
+		grey.Pix[i] = uint8(i)
+	}
+	var hashes []string
+	for i, profile := range [][]byte{greyProfile(256), greyProfile(563), nil} {
+		path := writePNG(t, dir, fmt.Sprintf("g%d.png", i), grey, 0)
+		if profile != nil {
+			path = writeJPEGOf(t, dir, fmt.Sprintf("g%d.png", i), grey, profile)
+		}
+		r, err := Process(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, r.PixelHash)
+	}
+	if hashes[0] == hashes[1] || hashes[0] == hashes[2] || hashes[1] == hashes[2] {
+		t.Error("grey photos of two curves, or none, hashed alike")
 	}
 }
 
@@ -369,12 +497,8 @@ func TestProcessDoesNotTakeCICPForSRGB(t *testing.T) {
 	dir := t.TempDir()
 	path := writePNG(t, dir, "cicp.png", marked(300, 200), 0)
 	b, _ := os.ReadFile(path)
-	data := []byte{12, 13, 0, 1} // Display P3's primaries, sRGB's curve
-	chunk := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
-	chunk = append(append(chunk, "cICP"...), data...)
-	chunk = binary.BigEndian.AppendUint32(chunk, crc32.Update(crc32.ChecksumIEEE([]byte("cICP")), crc32.IEEETable, data))
-	at := 8 + 12 + 13
-	os.WriteFile(path, append(append(append([]byte{}, b[:at]...), chunk...), b[at:]...), 0o644)
+	_ = b
+	withChunk(t, path, "cICP", []byte{12, 13, 0, 1}) // Display P3's primaries, sRGB's curve
 	r, err := Process(t.Context(), path)
 	if runtime.GOOS != "darwin" {
 		if err == nil {
@@ -390,11 +514,18 @@ func TestProcessDoesNotTakeCICPForSRGB(t *testing.T) {
 	}
 }
 
-// A photo too tall for a JPEG at its own width is served narrower.
+// A photo too tall for a JPEG at its own width is served narrower, and
+// its sizes only ever grow.
 func TestSizesKeepToWhatAJPEGHolds(t *testing.T) {
-	for _, s := range sizes(1500, 70000) {
-		if s[1] > maxSide {
-			t.Errorf("%d by %d: taller than a JPEG may be", s[0], s[1])
+	for _, wh := range [][2]int{{1500, 70000}, {700, 143358}, {330, 67583}, {320, 70000}} {
+		got := sizes(wh[0], wh[1])
+		for i, s := range got {
+			if s[1] > maxSide {
+				t.Errorf("%v: %d by %d, taller than a JPEG may be", wh, s[0], s[1])
+			}
+			if i > 0 && s[0] <= got[i-1][0] {
+				t.Errorf("%v: %v, not ever wider", wh, got)
+			}
 		}
 	}
 	if got := sizes(1000, 700); len(got) != 3 || got[2] != [2]int{1000, 700} {

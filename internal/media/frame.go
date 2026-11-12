@@ -196,7 +196,7 @@ func (f *frame) toRGBA(t *transfer) *image.RGBA {
 // channel), in sRGB's primaries: for what is drawn as sRGB whatever the
 // photo's space, as a ThumbHash is. Colours sRGB cannot show are clipped.
 func (f *frame) toSRGB(colorants [3][3]float64) *frame {
-	m := mul(inverse(columns(srgbColorants)), columns(colorants))
+	m := mul(inverse(columns(icc.SRGBColorants)), columns(colorants))
 	out := newFrame(f.w, f.h)
 	for i := 0; i < len(f.px); i += 3 {
 		r, g, b := float64(f.px[i]), float64(f.px[i+1]), float64(f.px[i+2])
@@ -206,9 +206,6 @@ func (f *frame) toSRGB(colorants [3][3]float64) *frame {
 	}
 	return out
 }
-
-// srgbColorants are sRGB's primaries, D50, as its profile gives them.
-var srgbColorants = [3][3]float64{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}
 
 // columns makes the matrix whose columns are the colorants: RGB to XYZ.
 func columns(c [3][3]float64) [3][3]float64 {

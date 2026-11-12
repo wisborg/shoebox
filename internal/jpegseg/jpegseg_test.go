@@ -104,6 +104,28 @@ func TestSegmentsPassOverStrayBytes(t *testing.T) {
 	}
 }
 
+// A profile of no bytes is refused, not taken for none (which would let a
+// second be written beside it).
+func TestICCOfNoBytes(t *testing.T) {
+	j := withSegment(encoded(t), app2, append(append([]byte{}, iccHeader...), 1, 1))
+	if p, err := ICC(j); err == nil {
+		t.Errorf("%q, taken", p)
+	}
+}
+
+// An escaped 0xff and a restart marker before the image data are passed
+// over, as Go's decoder passes over them.
+func TestSegmentsPassOverEscapesAndRestarts(t *testing.T) {
+	j, _ := WithICC(encoded(t), []byte("p"))
+	at := 2 + 4 + len(iccHeader) + 2 + 1
+	for _, extra := range [][]byte{{0xff, 0x00}, {0xff, 0xd3}} {
+		b := append(append(append([]byte{}, j[:at]...), extra...), j[at:]...)
+		if got, err := ICC(b); err != nil || string(got) != "p" {
+			t.Errorf("% x: %q, %v", extra, got, err)
+		}
+	}
+}
+
 func TestSegmentsRefuses(t *testing.T) {
 	j := encoded(t)
 	for name, b := range map[string][]byte{

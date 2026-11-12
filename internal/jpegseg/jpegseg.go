@@ -52,9 +52,12 @@ func Segments(jpeg []byte) ([]Segment, error) {
 		marker := jpeg[at]
 		at++
 		switch {
-		case marker == soi || marker == eoi || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker == 0x00:
-			// No segment of their own; and none of them belongs here,
-			// before the image data.
+		case marker == 0x00 || (marker >= 0xd0 && marker <= 0xd7):
+			// An escaped 0xff, or a restart marker: no segment, and out of
+			// place before the image data, but passed over, as Go's
+			// decoder and libjpeg pass over them.
+			continue
+		case marker == soi || marker == eoi || marker == 0x01:
 			return nil, fmt.Errorf("jpegseg: marker 0x%02x before the image data", marker)
 		}
 		if at+2 > len(jpeg) {
@@ -133,7 +136,13 @@ func ICC(jpeg []byte) ([]byte, error) {
 	if parts == nil {
 		return nil, nil
 	}
-	return bytes.Join(parts, nil), nil
+	profile := bytes.Join(parts, nil)
+	if len(profile) == 0 {
+		// Segments of nothing: a profile that is there, and empty, which is
+		// not the same as none.
+		return nil, errors.New("jpegseg: an ICC profile of no bytes")
+	}
+	return profile, nil
 }
 
 // WithICC returns jpeg, which must have no ICC profile of its own, with

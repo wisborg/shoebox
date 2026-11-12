@@ -328,8 +328,9 @@ a portrait matte, and an HDR gain map.
   patent pools; writing a decoder, or bundling one (libde265, via libheif), would put licence
   questions into an Apache-2.0 project that we cannot answer cheaply. macOS ships a licensed
   decoder. `shoebox import`, run on a Mac, asks the system to decode each HEIC into a temporary
-  TIFF with Apple's own `sips`, converting a lookup-table profile to Display P3 on the way
-  (step 4). Phase 0 found `sips` enough: full size, full depth, the colour kept (see below).
+  PNG with Apple's own `sips`, converting a lookup-table profile to Display P3 on the way
+  (step 4). (PNG, not TIFF as first planned: `sips` writes the profile and the orientation
+  into it, and Go reads PNG itself, so the first version needs no TIFF decoder.) Phase 0 found `sips` enough: full size, full depth, the colour kept (see below).
   From the decoded pixels on, the photo goes through the same pipeline as any other.
 - **The full-size file is a high-quality JPEG** (4:4:4, high quality, in Display P3 or the
   source's own simple profile).

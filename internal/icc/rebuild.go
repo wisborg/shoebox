@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"unicode/utf16"
 )
 
@@ -35,6 +36,13 @@ func (SRGBCurve) Linear(v float64) float64 {
 	return math.Pow((v+0.055)/1.055, 2.4)
 }
 
+// SRGBColorants are sRGB's primaries, D50, as its own profile gives them.
+var SRGBColorants = [3][3]float64{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}
+
+// d50 is an XYZ tag of the connection space's white, D50: the white point
+// a rebuilt profile is given where the original's cannot be used.
+var d50 = []byte("XYZ \x00\x00\x00\x00\x00\x00\xf6\xd6\x00\x01\x00\x00\x00\x00\xd3\x2d")
+
 // named are the spaces a rebuilt profile is called by, when its primaries
 // and tone curve are theirs: D50 colorants as their own profiles give
 // them.
@@ -43,7 +51,7 @@ var named = []struct {
 	xyz   [3][3]float64
 	curve Curve
 }{
-	{"sRGB", [3][3]float64{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}, SRGBCurve{}},
+	{"sRGB", SRGBColorants, SRGBCurve{}},
 	{"Display P3", [3][3]float64{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}, SRGBCurve{}},
 	{"Adobe RGB (1998)", [3][3]float64{{0.6097, 0.3111, 0.0195}, {0.2053, 0.6257, 0.0609}, {0.1492, 0.0632, 0.7446}}, gamma(563.0 / 256)},
 }
@@ -100,14 +108,26 @@ func Rebuild(p *Profile, version byte) ([]byte, error) {
 		if !ok {
 			continue
 		}
+		if sig == "wtpt" {
+			if exact, ok := exactly(d); ok && string(exact[:4]) == "XYZ " {
+				tags = append(tags, tag{sig, exact})
+			}
+			continue
+		}
 		exact, ok := exactly(d)
 		if !ok {
-			if sig == "chad" || sig == "wtpt" {
+			if sig == "chad" {
 				continue // not needed to draw the colour; dropped if odd
 			}
 			return nil, errors.New("icc: tag " + sig + " is of no type a rebuilt profile holds")
 		}
 		tags = append(tags, tag{sig, exact})
+	}
+	// Every display profile has a white point; one the original lacks, or
+	// that is not an XYZ value, is the connection space's own.
+	if len(tags) == 0 || tags[0].sig != "wtpt" || string(tags[0].data[:4]) != "XYZ " {
+		tags = slices.DeleteFunc(tags, func(t tag) bool { return t.sig == "wtpt" })
+		tags = append([]tag{{"wtpt", d50}}, tags...)
 	}
 	if version >= 4 {
 		tags = append(tags, tag{"desc", mluc(name)}, tag{"cprt", mluc("No copyright, use freely")})
@@ -171,9 +191,8 @@ func exactly(d []byte) ([]byte, bool) {
 	case "curv":
 		n = 12 + 2*int(binary.BigEndian.Uint32(d[8:]))
 	case "para":
-		counts := []int{1, 3, 4, 5, 7}
-		if fn := int(binary.BigEndian.Uint16(d[8:])); fn < len(counts) {
-			n = 12 + 4*counts[fn]
+		if fn := int(binary.BigEndian.Uint16(d[8:])); fn < len(paraCounts) {
+			n = 12 + 4*paraCounts[fn]
 		}
 	case "sf32":
 		n = 8 + 4*9

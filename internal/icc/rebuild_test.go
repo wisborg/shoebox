@@ -159,3 +159,27 @@ func TestGrey(t *testing.T) {
 		t.Errorf("a grey profile of gamma 2.2: %v", ok)
 	}
 }
+
+// A profile with no white point, or an odd one, is rebuilt with D50's:
+// every display profile has one.
+func TestRebuildAlwaysHasAWhitePoint(t *testing.T) {
+	for name, wtpt := range map[string][]byte{"none": nil, "cut short": []byte("XYZ \x00\x00"), "of another type": srgb} {
+		tags := matrixProfile(srgb)
+		delete(tags, "wtpt")
+		if wtpt != nil {
+			tags["wtpt"] = wtpt
+		}
+		p, err := Parse(profile("RGB ", tags))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Rebuild(p, 4)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		q, _ := Parse(out)
+		if w := q.Tags["wtpt"]; !bytes.Equal(w, d50) {
+			t.Errorf("%s: white point %q, want D50", name, w)
+		}
+	}
+}

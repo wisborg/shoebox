@@ -136,7 +136,7 @@ func ParseCurve(d []byte) (Curve, error) {
 		}
 	case "para":
 		fn := binary.BigEndian.Uint16(d[8:])
-		counts := []int{1, 3, 4, 5, 7}
+		counts := paraCounts
 		if int(fn) >= len(counts) || 12+4*counts[fn] > len(d) {
 			return nil, fmt.Errorf("icc: parametric curve type %d in %d bytes", fn, len(d))
 		}
@@ -169,6 +169,27 @@ func ParseCurve(d []byte) (Curve, error) {
 		return nil, errors.New("icc: a curve that does not run from 0 to 1")
 	}
 	return c, nil
+}
+
+// paraCounts are how many parameters each of the five kinds of para curve
+// has.
+var paraCounts = []int{1, 3, 4, 5, 7}
+
+// Readable reports whether a profile is one Shoebox reads pixels by, as
+// it is: a simple RGB one, or a grey one of a tone curve.
+func (p *Profile) Readable() bool {
+	if _, ok := p.Grey(); ok {
+		return true
+	}
+	_, ok := p.Simple()
+	return ok
+}
+
+// GreyCurve is a grey profile's tone curve tag as a rebuilt profile would
+// hold it (exactly): what distinguishes one grey space from another.
+func (p *Profile) GreyCurve() []byte {
+	d, _ := exactly(p.Tags["kTRC"])
+	return d
 }
 
 // fallTolerance is the most of the light a curve may fall by, between two

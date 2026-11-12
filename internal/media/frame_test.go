@@ -116,7 +116,7 @@ func TestToSRGB(t *testing.T) {
 	p3 := [3][3]float64{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}
 	f := newFrame(2, 1)
 	copy(f.px, []float32{1, 1, 1, 0.4, 0.3, 0.3})
-	same := f.toSRGB(srgbColorants)
+	same := f.toSRGB(icc.SRGBColorants)
 	for i := range f.px {
 		if math.Abs(float64(same.px[i]-f.px[i])) > 1e-4 {
 			t.Fatalf("sRGB to sRGB changed %v to %v", f.px, same.px)
