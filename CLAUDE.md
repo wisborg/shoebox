@@ -12,7 +12,12 @@ There is no Node and no npm here, deliberately. Everything goes through one Go p
 ```
 go run ./tools/dev gates                 # everything a branch must pass
 go run ./tools/dev clack <commit>        # pin Clack, built at that commit of ../clack
+go run ./tools/dev clack -verify         # build the pinned commit again, and compare
 ```
+
+The gates build the pinned commit of Clack again and compare it with the pin, so they need
+Clack's repository: beside Shoebox (`../clack`), or named with `-clack <dir>`. Without it the
+gate is skipped, and a skipped gate fails the run.
 
 Every command ends with one `dev <command>: ok|FAILED (exit N)` line and exits with that
 status, so **never append your own `echo "$?"`**.

@@ -10,20 +10,25 @@ import (
 	"testing"
 )
 
+// git runs git in dir for a test: without the developer's global config
+// (hooks, signing, templates), as a fixed author.
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := gitIn(t.Context(), dir, args...)
+	cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // repo makes a git repository of files (name to contents) in a fresh
 // directory, with one commit, and returns the directory and the commit.
 func repo(t *testing.T, files map[string]string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
-	git := func(args ...string) string {
-		cmd := gitIn(t.Context(), dir, args...)
-		cmd.Env = append(cmd.Env, "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t", "GIT_CONFIG_GLOBAL=/dev/null")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
+	git := func(args ...string) string { return git(t, dir, args...) }
 	git("init", "-q")
 	for name, body := range files {
 		must(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o755))
@@ -36,8 +41,9 @@ func repo(t *testing.T, files map[string]string) (string, string) {
 
 func TestExtractWritesTheCommitsTreeAsStored(t *testing.T) {
 	dir, commit := repo(t, map[string]string{"a/b/c.css": "x {\n}\n", "top.txt": "top\n"})
-	// A user's setting that git archive would apply: not applied.
-	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.autocrlf'='true'")
+	// What git archive would apply, of the clone's own: not applied.
+	must(t, os.WriteFile(filepath.Join(dir, ".git/info/attributes"), []byte("* text eol=crlf\n"), 0o644))
+	git(t, dir, "config", "core.autocrlf", "true")
 	out := t.TempDir()
 	if err := extract(t.Context(), dir, commit, out); err != nil {
 		t.Fatal(err)
@@ -52,13 +58,27 @@ func TestExtractWritesTheCommitsTreeAsStored(t *testing.T) {
 func TestExtractRefusesLinks(t *testing.T) {
 	dir, _ := repo(t, map[string]string{"a.txt": "a"})
 	must(t, os.Symlink("/etc/passwd", filepath.Join(dir, "link")))
-	cmd := gitIn(t.Context(), dir, "add", "link")
-	must(t, cmd.Run())
-	cmd = gitIn(t.Context(), dir, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "link")
-	must(t, cmd.Run())
-	commit, _ := gitOutput(t.Context(), dir, "rev-parse", "HEAD")
-	if err := extract(t.Context(), dir, strings.TrimSpace(string(commit)), t.TempDir()); err == nil {
+	git(t, dir, "add", "link")
+	git(t, dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "link")
+	if err := extract(t.Context(), dir, git(t, dir, "rev-parse", "HEAD"), t.TempDir()); err == nil {
 		t.Error("a link was taken")
+	}
+}
+
+// A clone's replace objects would give other bytes for the same blob id:
+// not followed.
+func TestExtractIgnoresReplaceObjects(t *testing.T) {
+	dir, commit := repo(t, map[string]string{"a.txt": "the commit's\n"})
+	blob := git(t, dir, "rev-parse", "HEAD:a.txt")
+	must(t, os.WriteFile(filepath.Join(dir, "other.txt"), []byte("another's\n"), 0o644))
+	replacement := git(t, dir, "hash-object", "-w", "other.txt")
+	git(t, dir, "replace", blob, replacement)
+	out := t.TempDir()
+	if err := extract(t.Context(), dir, commit, out); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(out, "a.txt")); string(got) != "the commit's\n" {
+		t.Errorf("a.txt = %q: the replacement was followed", got)
 	}
 }
 
@@ -120,6 +140,8 @@ func TestGitIsAimedAtTheRepositoryNamed(t *testing.T) {
 }
 
 func TestClackArgs(t *testing.T) {
+	was := callerDir
+	t.Cleanup(func() { callerDir = was })
 	callerDir = "/somewhere/shoebox/web"
 	for _, c := range []struct {
 		args       []string
@@ -297,5 +319,55 @@ func TestVerifyPinWithoutClackIsSkipped(t *testing.T) {
 	// Asked for by name (dev clack -verify), it is a failure.
 	if err := verifyPin(t.Context(), filepath.Join(t.TempDir(), "no-clack"), false); err == nil || errors.Is(err, errSkipped) {
 		t.Errorf("err = %v, want a failure", err)
+	}
+}
+
+// fakeClack is a repository standing in for Clack: its go.mod names
+// Clack's module, and its tools/dev build writes the pinned files.
+func fakeClack(t *testing.T, module string) (string, string) {
+	t.Helper()
+	return repo(t, map[string]string{
+		"go.mod": "module " + module + "\n\ngo 1.26.0\n",
+		"tools/dev/main.go": `package main
+
+import "os"
+
+func main() {
+	os.MkdirAll("dist", 0o755)
+	os.WriteFile("dist/clack.min.js", []byte("built js"), 0o644)
+	os.WriteFile("dist/clack.min.js.map", []byte("built map"), 0o644)
+}
+`,
+	})
+}
+
+func TestVerifyPinBuildsThePinnedCommitAndCompares(t *testing.T) {
+	clack, commit := fakeClack(t, "github.com/wisborg/clack")
+	t.Chdir(t.TempDir())
+	got, built, err := buildClack(t.Context(), clack, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != commit || string(built["clack.min.js"]) != "built js" || string(built["clack.min.js.map"]) != "built map" {
+		t.Fatalf("built %s: %q", got, built)
+	}
+	must(t, writePin(commit, built))
+	if err := verifyPin(t.Context(), clack, false); err != nil {
+		t.Errorf("the commit's own build: %v", err)
+	}
+	// A pin whose hash is not the commit's build: found out.
+	pin, _ := os.ReadFile(filepath.Join(pinDir, pinFile))
+	forged := strings.Replace(string(pin), sha256hex([]byte("built js")), sha256hex([]byte("patched js")), 1)
+	must(t, os.WriteFile(filepath.Join(pinDir, pinFile), []byte(forged), 0o644))
+	if err := verifyPin(t.Context(), clack, false); err == nil || !strings.Contains(err.Error(), "not that commit's build") {
+		t.Errorf("a forged pin: %v", err)
+	}
+}
+
+func TestBuildClackRefusesAnotherModule(t *testing.T) {
+	other, commit := fakeClack(t, "example.com/notclack")
+	t.Chdir(t.TempDir())
+	if _, _, err := buildClack(t.Context(), other, commit); err == nil || !strings.Contains(err.Error(), "not github.com/wisborg/clack") {
+		t.Errorf("another module: %v", err)
 	}
 }

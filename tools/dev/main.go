@@ -1,7 +1,7 @@
 // Command dev builds, checks and tests Shoebox. It is the one place each of
 // those jobs is spelled out.
 //
-//	go run ./tools/dev gates                 # everything a branch must pass
+//	go run ./tools/dev gates [-clack dir]    # everything a branch must pass
 //	go run ./tools/dev clack <commit>        # pin Clack, built at that commit of ../clack
 //	go run ./tools/dev clack -verify         # build the pinned commit again, and compare
 //	go run ./tools/dev help                  # this list
@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -40,7 +41,7 @@ var commands []command
 
 func init() {
 	commands = []command{
-		{"gates", "", "everything a branch must pass, one status line each", cmdGates},
+		{"gates", "[-clack ../clack]", "everything a branch must pass, one status line each", cmdGates},
 		{"clack", "<commit> | -verify [-from ../clack]", "build Clack at that commit and pin it in web/clack/; or check the pin builds again", cmdClack},
 		{"help", "", "this list", nil},
 	}
@@ -179,9 +180,17 @@ func chdirRoot() error {
 }
 
 func cmdGates(ctx context.Context, args []string) error {
-	if err := parse(flag.NewFlagSet("gates", flag.ContinueOnError), args, 0); err != nil {
+	fs := flag.NewFlagSet("gates", flag.ContinueOnError)
+	clack := fs.String("clack", defaultClack, "the Clack repository to build the pin from again (by default, beside Shoebox)")
+	if err := parse(fs, args, 0); err != nil {
 		return err
 	}
+	repo := *clack
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "clack" {
+			repo = fromCaller(*clack)
+		}
+	})
 	gates := []struct {
 		name string
 		run  func() error
@@ -195,15 +204,16 @@ func cmdGates(ctx context.Context, args []string) error {
 		// govulncheck is a tool of the tools module, run there and pointed
 		// at each module in turn (-C), each in its own graph.
 		{"govulncheck", func() error {
-			if err := inModule(ctx, "tools", "go", "tool", "govulncheck", "-C", "..", "./..."); err != nil {
-				return err
-			}
+			// Both, whatever the first finds: one run shows every finding.
 			// "tool": the modules of the tools the gates run, govulncheck's
 			// own among them, not only the tools module's packages.
-			return inModule(ctx, "tools", "go", "tool", "govulncheck", "./...", "tool")
+			return errors.Join(
+				inModule(ctx, "tools", "go", "tool", "govulncheck", "-C", "..", "./..."),
+				inModule(ctx, "tools", "go", "tool", "govulncheck", "./...", "tool"),
+			)
 		}},
 		{"clack pin", checkPin},
-		{"clack build", func() error { return verifyPin(ctx, defaultClack, true) }},
+		{"clack build", func() error { return verifyPin(ctx, repo, true) }},
 	}
 	status := make([]string, len(gates))
 	failed := false
@@ -216,7 +226,14 @@ func cmdGates(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("--- %s\n", g.name)
 		status[i] = "ok"
-		if err := g.run(); errors.Is(err, errSkipped) {
+		err := g.run()
+		if ctx.Err() != nil {
+			// Cut off by the interrupt, not failed of itself.
+			status[i] = "interrupted"
+			failed = true
+			continue
+		}
+		if errors.Is(err, errSkipped) {
 			// Not checked is not passed: the run fails, saying why.
 			fmt.Println(err)
 			status[i] = "SKIPPED"
@@ -243,16 +260,20 @@ func cmdGates(ctx context.Context, args []string) error {
 // not whichever gofmt is first on PATH: formatting can change between
 // releases, and the gate must agree with the toolchain that builds.
 func gofmt(ctx context.Context) error {
-	goroot, err := exec.CommandContext(ctx, "go", "env", "GOROOT").Output()
+	cmd := exec.CommandContext(ctx, "go", "env", "GOROOT")
+	var goErr bytes.Buffer
+	cmd.Stderr = &goErr
+	goroot, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("go env GOROOT: %w", err)
+		return fmt.Errorf("go env GOROOT: %w\n%s", err, goErr.String())
 	}
 	bin := filepath.Join(strings.TrimSpace(string(goroot)), "bin", "gofmt")
 	// The Go files git keeps, not every one under the root: what is in
 	// .scratch/ or a data directory is no one's to format.
-	files, err := exec.CommandContext(ctx, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.go").Output()
+	// This repository's, whatever GIT_* the caller's environment holds.
+	files, err := gitOutput(ctx, ".", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.go")
 	if err != nil {
-		return fmt.Errorf("git ls-files: %w", err)
+		return err
 	}
 	var list []string
 	for _, f := range strings.Split(string(files), "\x00") {
@@ -264,7 +285,7 @@ func gofmt(ctx context.Context) error {
 	if len(list) == 0 {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, bin, append([]string{"-l", "--"}, list...)...)
+	cmd = exec.CommandContext(ctx, bin, append([]string{"-l", "--"}, list...)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -341,6 +362,8 @@ const (
 	pinDir  = "web/clack"
 	pinFile = "PIN"
 )
+
+var clackModule = regexp.MustCompile(`(?m)^module\s+"?github\.com/wisborg/clack"?\s*(//.*)?$`)
 
 // defaultClack is where Clack's repository is, from the root: beside Shoebox.
 const defaultClack = "../clack"
@@ -428,6 +451,12 @@ func buildClack(ctx context.Context, repo, rev string) (string, map[string][]byt
 	defer os.RemoveAll(tmp)
 	if err := extract(ctx, repo, commit, tmp); err != nil {
 		return "", nil, err
+	}
+	// Clack's, as the pin will say it is: not whatever repository -from
+	// named with a build of its own.
+	mod, err := os.ReadFile(filepath.Join(tmp, "go.mod"))
+	if err != nil || !clackModule.Match(mod) {
+		return "", nil, fmt.Errorf("dev clack: %s at %s is not github.com/wisborg/clack (its go.mod says otherwise)", repo, commit[:12])
 	}
 	fmt.Printf("building Clack %s\n", commit[:12])
 	build := exec.CommandContext(ctx, "go", "run", "./tools/dev", "build")
@@ -538,8 +567,11 @@ func gitOutput(ctx context.Context, repo string, args ...string) ([]byte, error)
 // gitIn makes a git command for the repository at repo, without any of
 // the GIT_* variables the caller's environment may hold: a hook's or a
 // worktree's GIT_DIR would aim it at Shoebox's own repository.
+// Replace objects (refs/replace) are not followed either: through them a
+// clone gives other bytes for the same object id, and cat-file still
+// names the id asked for.
 func gitIn(ctx context.Context, repo string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-C", repo}, args...)...)
 	cmd.Env = withoutGit(os.Environ())
 	return cmd
 }
@@ -551,23 +583,17 @@ func withoutGit(env []string) []string {
 }
 
 // isRepository checks repo is the top of a git repository of its own,
-// not a directory inside some other, whose commits git would find instead.
+// not a directory inside some other, whose commits git would find instead:
+// asked of git as the path from the top to here, which is nothing at the
+// top, however the path was written (in another letter case on a
+// case-insensitive disk, say).
 func isRepository(ctx context.Context, repo string) error {
-	out, err := gitOutput(ctx, repo, "rev-parse", "--show-toplevel")
+	out, err := gitOutput(ctx, repo, "rev-parse", "--show-prefix")
 	if err != nil {
 		return fmt.Errorf("dev clack: %s is no git repository: %w", repo, err)
 	}
-	abs, err := filepath.Abs(repo)
-	if err != nil {
-		return err
-	}
-	top, err1 := filepath.EvalSymlinks(strings.TrimSpace(string(out)))
-	here, err2 := filepath.EvalSymlinks(abs)
-	if err := errors.Join(err1, err2); err != nil {
-		return err
-	}
-	if top != here {
-		return fmt.Errorf("dev clack: %s is inside the repository at %s, not one of its own", repo, top)
+	if prefix := strings.TrimSpace(string(out)); prefix != "" {
+		return fmt.Errorf("dev clack: %s is %s inside a repository, not one of its own", repo, prefix)
 	}
 	return nil
 }
@@ -606,6 +632,11 @@ func extract(ctx context.Context, repo, commit, dir string) error {
 			return fmt.Errorf("dev clack: %s is a %s (mode %s), which a Clack commit should not hold", name, f[1], f[0])
 		}
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	cat := gitIn(ctx, repo, "cat-file", "--batch")
 	var ids strings.Builder
 	for _, f := range files {
@@ -621,13 +652,6 @@ func extract(ctx context.Context, repo, commit, dir string) error {
 	if err := cat.Start(); err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		cat.Process.Kill()
-		cat.Wait()
-		return err
-	}
-	defer root.Close()
 	r := bufio.NewReader(out)
 	for _, f := range files {
 		data, err := readBlob(r, f.blob)
@@ -657,8 +681,8 @@ func readBlob(r *bufio.Reader, id string) ([]byte, error) {
 	if len(f) != 3 || f[0] != id || f[1] != "blob" {
 		return nil, fmt.Errorf("git cat-file gave %q for blob %s", strings.TrimSpace(head), id)
 	}
-	var size int
-	if _, err := fmt.Sscanf(f[2], "%d", &size); err != nil || size < 0 {
+	size, err := strconv.Atoi(f[2])
+	if err != nil || size < 0 {
 		return nil, fmt.Errorf("git cat-file gave a size of %q", f[2])
 	}
 	data := make([]byte, size+1)

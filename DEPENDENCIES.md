@@ -29,8 +29,11 @@ Nothing else yet.
 | `github.com/google/go-cmp`, `go-cmdtest`, `renameio` | sums only, for the tests of `x/tools` packages govulncheck uses: `go mod tidy` records them, and nothing here builds them | — | Google | BSD-3-Clause, Apache-2.0, Apache-2.0 | `go.sum` |
 | `golang.org/x/tools/go/expect`, `golang.org/x/tools/go/packages/packagestest` | sums only, likewise: modules split out of `x/tools`, now deprecated | — | the Go team | BSD-3-Clause | `go.sum` |
 
-`x/telemetry` records nothing unless Go telemetry is turned on (`go telemetry on`); it is off
-by default.
+`x/telemetry`, through govulncheck, counts its own use in files on this machine: Go's telemetry
+mode is "local" by default, so each gates run adds to a counter under the user's configuration
+directory (`go telemetry` shows the mode). Nothing leaves the machine unless it is turned on
+(`go telemetry on`); `go telemetry off` stops the counting too. The counters hold program
+names and versions, nothing of Shoebox or of any photo.
 
 ## Run by the tools, from Clack
 
