@@ -12,7 +12,6 @@ import (
 	"testing"
 )
 
-
 // image is a test image, made from integers alone so that it is the same
 // bytes wherever it is made.
 type image struct {
