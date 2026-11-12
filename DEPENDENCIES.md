@@ -21,12 +21,19 @@ Nothing else yet.
 
 ## The tools (`tools/go.mod`)
 
-| module | for | why not ours | maintained by | licence |
-|---|---|---|---|---|
-| Go toolchain, pinned by `toolchain` in `tools/go.mod` | building and running the tools | — | the Go team | BSD-3-Clause |
-| `golang.org/x/vuln` (govulncheck), as a `tool` | the vulnerability gate | — | the Go team | BSD-3-Clause |
+| module | for | why not ours | maintained by | licence | checked by |
+|---|---|---|---|---|---|
+| Go toolchain, pinned by `toolchain` in `tools/go.mod` | building and running the tools | — | the Go team | BSD-3-Clause | the Go checksum database |
+| `golang.org/x/vuln` (govulncheck), as a `tool` | the vulnerability gate | — | the Go team | BSD-3-Clause | `go.sum` |
+| `golang.org/x/mod`, `x/sync`, `x/sys`, `x/telemetry`, `x/tools` | govulncheck's own | — | the Go team | BSD-3-Clause | `go.sum` |
+| `github.com/google/go-cmp`, `go-cmdtest`, `renameio` | sums only, for the tests of `x/tools` packages govulncheck uses: `go mod tidy` records them, and nothing here builds them | — | Google | BSD-3-Clause, Apache-2.0, Apache-2.0 | `go.sum` |
 
-govulncheck brings `golang.org/x/mod`, `x/sync`, `x/sys`, `x/telemetry` and `x/tools`, all
-from the Go team. `x/telemetry` records nothing unless Go telemetry is turned on (`go
-telemetry on`); it is off by default. All are checked by the Go checksum database through
-`go.sum`.
+`x/telemetry` records nothing unless Go telemetry is turned on (`go telemetry on`); it is off
+by default.
+
+## Run by the tools, from Clack
+
+`go run ./tools/dev clack` builds Clack at a commit, in Clack's own module, and so fetches and
+runs what Clack's build uses: `github.com/evanw/esbuild` (MIT, Evan Wallace), checked by Clack's
+`go.sum`. Its record is Clack's `DEPENDENCIES.md`. Nothing of it reaches Shoebox but the
+built files, pinned by hash.

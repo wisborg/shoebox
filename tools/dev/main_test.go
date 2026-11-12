@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,63 +58,76 @@ func TestUntarRefusesLinks(t *testing.T) {
 	}
 }
 
-// inPin runs fn in a fresh directory holding a pin of two files.
-func inPin(t *testing.T, fn func()) {
+// goodPin is a pin of the files inPin writes.
+func goodPin() string {
+	return fmt.Sprintf("# a comment\ncommit 0123456789abcdef0123456789abcdef01234567\nsha256 %s clack.min.js\nsha256 %s clack.min.js.map\n", sum("js"), sum("map"))
+}
+
+// inPin runs the test in a fresh directory holding a good pin of two files.
+func inPin(t *testing.T) {
 	t.Helper()
-	was, _ := os.Getwd()
-	dir := t.TempDir()
-	os.Chdir(dir)
-	defer os.Chdir(was)
-	os.MkdirAll(pinDir, 0o755)
-	os.WriteFile(filepath.Join(pinDir, "clack.min.js"), []byte("js"), 0o644)
-	os.WriteFile(filepath.Join(pinDir, "clack.min.js.map"), []byte("map"), 0o644)
-	os.WriteFile(filepath.Join(pinDir, pinFile), []byte(`# a comment
-commit 0123456789abcdef0123456789abcdef01234567
-sha256 cba1a83dc5d8d2c6dd56a0d1a8d02dfc4bbd1b4e75a86cd1b9a2a7be35ed4c13 clack.min.js
-sha256 ff3ce1eff04f5d6eda0c3e5e1d9d1a0bd08fa4c8b7ba1d9fe8bb0dbda3d4ff6b clack.min.js.map
-`), 0o644)
-	fn()
+	t.Chdir(t.TempDir())
+	must(t, os.MkdirAll(pinDir, 0o755))
+	must(t, os.WriteFile(filepath.Join(pinDir, "clack.min.js"), []byte("js"), 0o644))
+	must(t, os.WriteFile(filepath.Join(pinDir, "clack.min.js.map"), []byte("map"), 0o644))
+	must(t, os.WriteFile(filepath.Join(pinDir, pinFile), []byte(goodPin()), 0o644))
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCheckPin(t *testing.T) {
-	// The hashes above are of "js" and "map"; worked out here so that a
-	// typo in them fails as such rather than as a pin.
-	inPin(t, func() {
-		pin := filepath.Join(pinDir, pinFile)
-		data, _ := os.ReadFile(pin)
-		fixed := strings.NewReplacer(
-			"cba1a83dc5d8d2c6dd56a0d1a8d02dfc4bbd1b4e75a86cd1b9a2a7be35ed4c13", sum("js"),
-			"ff3ce1eff04f5d6eda0c3e5e1d9d1a0bd08fa4c8b7ba1d9fe8bb0dbda3d4ff6b", sum("map"),
-		).Replace(string(data))
-		os.WriteFile(pin, []byte(fixed), 0o644)
-		if err := checkPin(); err != nil {
-			t.Fatalf("a good pin: %v", err)
+	inPin(t)
+	pin := filepath.Join(pinDir, pinFile)
+	if err := checkPin(); err != nil {
+		t.Fatalf("a good pin: %v", err)
+	}
+	// A hidden file, as Finder writes: no one's.
+	must(t, os.WriteFile(filepath.Join(pinDir, ".DS_Store"), []byte("x"), 0o644))
+	if err := checkPin(); err != nil {
+		t.Errorf("a hidden file: %v", err)
+	}
+	// A file changed.
+	must(t, os.WriteFile(filepath.Join(pinDir, "clack.min.js"), []byte("js!"), 0o644))
+	if err := checkPin(); err == nil || !strings.Contains(err.Error(), "not the pinned build") {
+		t.Errorf("a changed file: %v", err)
+	}
+	must(t, os.WriteFile(filepath.Join(pinDir, "clack.min.js"), []byte("js"), 0o644))
+	// A file added.
+	must(t, os.WriteFile(filepath.Join(pinDir, "extra.js"), []byte("x"), 0o644))
+	if err := checkPin(); err == nil || !strings.Contains(err.Error(), "extra.js") {
+		t.Errorf("a file added: %v", err)
+	}
+	must(t, os.Remove(filepath.Join(pinDir, "extra.js")))
+	// A hash line missing, or one doubled, or a line of nothing a pin holds.
+	for _, edit := range []func(string) string{
+		func(s string) string { return strings.Replace(s, "sha256 "+sum("map")+" clack.min.js.map\n", "", 1) },
+		func(s string) string { return s + "sha256 " + sum("js") + " clack.min.js\n" },
+		func(s string) string { return s + "source ../clack\n" },
+		func(s string) string { return strings.Replace(s, "commit ", "commit x", 1) },
+	} {
+		must(t, os.WriteFile(pin, []byte(edit(goodPin())), 0o644))
+		if err := checkPin(); err == nil {
+			t.Errorf("a pin edited to:\n%s\nwas taken", edit(goodPin()))
 		}
-		// A file changed.
-		os.WriteFile(filepath.Join(pinDir, "clack.min.js"), []byte("js!"), 0o644)
-		if err := checkPin(); err == nil || !strings.Contains(err.Error(), "not the pinned build") {
-			t.Errorf("a changed file: %v", err)
-		}
-		os.WriteFile(filepath.Join(pinDir, "clack.min.js"), []byte("js"), 0o644)
-		// A file added.
-		os.WriteFile(filepath.Join(pinDir, "extra.js"), []byte("x"), 0o644)
-		if err := checkPin(); err == nil || !strings.Contains(err.Error(), "extra.js") {
-			t.Errorf("a file added: %v", err)
-		}
-		os.Remove(filepath.Join(pinDir, "extra.js"))
-		// A hash line missing, or one doubled, or a line of nothing a pin holds.
-		for _, edit := range []func(string) string{
-			func(s string) string { return strings.Replace(s, "sha256 "+sum("map")+" clack.min.js.map\n", "", 1) },
-			func(s string) string { return s + "sha256 " + sum("js") + " clack.min.js\n" },
-			func(s string) string { return s + "source ../clack\n" },
-			func(s string) string { return strings.Replace(s, "commit ", "commit x", 1) },
-		} {
-			os.WriteFile(pin, []byte(edit(fixed)), 0o644)
-			if err := checkPin(); err == nil {
-				t.Errorf("a pin edited to:\n%s\nwas taken", edit(fixed))
-			}
-		}
-	})
+	}
+}
+
+func TestWritePinWritesTheFilesThenThePin(t *testing.T) {
+	t.Chdir(t.TempDir())
+	built := map[string][]byte{"clack.min.js": []byte("js"), "clack.min.js.map": []byte("map")}
+	must(t, writePin("0123456789abcdef0123456789abcdef01234567", built))
+	if err := checkPin(); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(pinDir)
+	if len(entries) != 3 {
+		t.Errorf("%d files, want the two and the pin: no temporary file left", len(entries))
+	}
 }
 
 func sum(s string) string {

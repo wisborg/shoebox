@@ -3,6 +3,7 @@
 //
 //	go run ./tools/dev gates                 # everything a branch must pass
 //	go run ./tools/dev clack <commit>        # pin Clack, built at that commit of ../clack
+//	go run ./tools/dev clack -verify         # build the pinned commit again, and compare
 //	go run ./tools/dev help                  # this list
 //
 // Every command, help and mistakes included, ends with one "dev <command>:
@@ -41,7 +42,7 @@ var commands []command
 func init() {
 	commands = []command{
 		{"gates", "", "everything a branch must pass, one status line each", cmdGates},
-		{"clack", "<commit> [-from ../clack]", "build Clack at that commit and pin the result in web/clack/", cmdClack},
+		{"clack", "<commit> | -verify [-from ../clack]", "build Clack at that commit and pin it in web/clack/; or check the pin builds again", cmdClack},
 		{"help", "", "this list", nil},
 	}
 }
@@ -58,6 +59,9 @@ func main() {
 	code := 0
 	switch {
 	case err == nil:
+	case errors.Is(err, flag.ErrHelp):
+		// Asked for: the flags were printed, and nothing failed.
+		err = nil
 	case errors.As(err, new(usageError)):
 		code = 2
 	default:
@@ -98,6 +102,12 @@ func dispatch() (string, error) {
 		usage(os.Stdout)
 		return name, nil
 	}
+	// Where the command was run from, for a path given on the command
+	// line, before moving to the root.
+	var err error
+	if callerDir, err = os.Getwd(); err != nil {
+		return name, err
+	}
 	if err := chdirRoot(); err != nil {
 		return name, err
 	}
@@ -113,6 +123,18 @@ func usage(w io.Writer) {
 	}
 }
 
+// callerDir is the directory the command was run from (dispatch).
+var callerDir string
+
+// fromCaller makes a path given on the command line absolute, as from the
+// directory the command was run in, not the root it then moved to.
+func fromCaller(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(callerDir, path)
+}
+
 // parse parses fs's flags from args, leaving at most want arguments.
 func parse(fs *flag.FlagSet, args []string, want int) error {
 	err := fs.Parse(args)
@@ -125,15 +147,21 @@ func parse(fs *flag.FlagSet, args []string, want int) error {
 	return err
 }
 
+// module is the server's module path, by which chdirRoot knows the root.
+const module = "github.com/wisborg/shoebox"
+
 // chdirRoot moves to the repository root -- the directory holding go.work
-// -- so every command works the same from any directory inside it.
+// and the server's go.mod -- so every command works the same from any
+// directory inside it.
 func chdirRoot() error {
 	dir, err := os.Getwd()
 	if err != nil {
 		return err
 	}
 	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.work")); err == nil {
+		_, work := os.Stat(filepath.Join(dir, "go.work"))
+		mod, _ := os.ReadFile(filepath.Join(dir, "go.mod"))
+		if work == nil && regexp.MustCompile(`(?m)^module\s+`+regexp.QuoteMeta(module)+`\s*$`).Match(mod) {
 			return os.Chdir(dir)
 		}
 		parent := filepath.Dir(dir)
@@ -153,10 +181,19 @@ func cmdGates(ctx context.Context, args []string) error {
 		run  func() error
 	}{
 		{"gofmt", func() error { return gofmt(ctx) }},
-		{"go vet", func() error { return run(ctx, "go", "vet", "./...", "./tools/...") }},
-		{"go test", func() error { return run(ctx, "go", "test", "./...", "./tools/...") }},
-		{"govulncheck", func() error { return run(ctx, "go", "tool", "govulncheck", "./...", "./tools/...") }},
+		{"go mod tidy", func() error { return eachModule(ctx, "go", "mod", "tidy", "-diff") }},
+		{"go vet", func() error { return eachModule(ctx, "go", "vet", "./...") }},
+		{"go test", func() error { return eachModule(ctx, "go", "test", "./...") }},
+		// govulncheck is a tool of the tools module, run there and pointed
+		// at each module in turn (-C), each in its own graph.
+		{"govulncheck", func() error {
+			if err := inModule(ctx, "tools", "go", "tool", "govulncheck", "-C", "..", "./..."); err != nil {
+				return err
+			}
+			return inModule(ctx, "tools", "go", "tool", "govulncheck", "./...")
+		}},
 		{"clack pin", checkPin},
+		{"clack build", func() error { return verifyPin(ctx, "../clack", true) }},
 	}
 	status := make([]string, len(gates))
 	failed := false
@@ -190,7 +227,17 @@ func gofmt(ctx context.Context) error {
 		return fmt.Errorf("go env GOROOT: %w", err)
 	}
 	bin := filepath.Join(strings.TrimSpace(string(goroot)), "bin", "gofmt")
-	cmd := exec.CommandContext(ctx, bin, "-l", ".")
+	// The Go files git keeps, not every one under the root: what is in
+	// .scratch/ or a data directory is no one's to format.
+	files, err := exec.CommandContext(ctx, "git", "ls-files", "--cached", "--others", "--exclude-standard", "*.go").Output()
+	if err != nil {
+		return fmt.Errorf("git ls-files: %w", err)
+	}
+	list := strings.Fields(string(files))
+	if len(list) == 0 {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, bin, append([]string{"-l"}, list...)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -204,11 +251,29 @@ func gofmt(ctx context.Context) error {
 	return nil
 }
 
-func run(ctx context.Context, name string, args ...string) error {
+// modules are the repository's two modules, by directory.
+var modules = []string{".", "tools"}
+
+// eachModule runs the command in each module (inModule).
+func eachModule(ctx context.Context, name string, args ...string) error {
+	for _, dir := range modules {
+		if err := inModule(ctx, dir, name, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// inModule runs the command in the module in dir, in that module's own
+// graph (GOWORK=off): the versions the server is checked with are those
+// a release of it links, not ones chosen together with the tools'.
+func inModule(ctx context.Context, dir, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s: %w", name, err)
+		return fmt.Errorf("%s (in %s): %w", strings.Join(append([]string{name}, args...), " "), dir, err)
 	}
 	return nil
 }
@@ -232,38 +297,63 @@ var commitHash = regexp.MustCompile(`^[0-9a-f]{40}$`)
 func cmdClack(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("clack", flag.ContinueOnError)
 	from := fs.String("from", "../clack", "the Clack repository to build from")
+	verify := fs.Bool("verify", false, "build the pinned commit again and compare it with the pin, changing nothing")
 	// The commit may come before the flags or after them.
 	var rev string
+	want := 1
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		rev, args = args[0], args[1:]
+		rev, args, want = args[0], args[1:], 0
 	}
-	if err := parse(fs, args, 1); err != nil {
+	if err := parse(fs, args, want); err != nil {
 		return err
 	}
 	if rev == "" {
 		rev = fs.Arg(0)
 	}
+	repo := fromCaller(*from)
+	if *verify {
+		if rev != "" {
+			return usageError{"dev clack: -verify builds the pinned commit; name none"}
+		}
+		return verifyPin(ctx, repo, false)
+	}
 	if rev == "" {
 		return usageError{"dev clack: which commit? (go run ./tools/dev clack <commit>)"}
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", *from, "rev-parse", "--verify", "--end-of-options", rev+"^{commit}").Output()
+	commit, built, err := buildClack(ctx, repo, rev)
 	if err != nil {
-		return fmt.Errorf("dev clack: %q is no commit in %s: %w", rev, *from, err)
+		return err
+	}
+	if err := writePin(commit, built); err != nil {
+		return err
+	}
+	fmt.Printf("pinned Clack %s in %s/\n", commit[:12], pinDir)
+	return checkPin()
+}
+
+// buildClack builds Clack at rev in the repository at repo, and returns
+// the full commit and the pinned files of its build.
+func buildClack(ctx context.Context, repo, rev string) (string, map[string][]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "--verify", "--end-of-options", rev+"^{commit}")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("dev clack: %q in %s: %w\n%s", rev, repo, err, strings.TrimSpace(stderr.String()))
 	}
 	commit := strings.TrimSpace(string(out))
 	if !commitHash.MatchString(commit) {
-		return fmt.Errorf("dev clack: git gave %q for %s", commit, rev)
+		return "", nil, fmt.Errorf("dev clack: git gave %q for %s", commit, rev)
 	}
-
 	// The commit as it is, not the working tree: whatever is uncommitted
 	// there is not what the pin says.
 	tmp, err := os.MkdirTemp("", "shoebox-clack-")
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	defer os.RemoveAll(tmp)
-	if err := extract(ctx, *from, commit, tmp); err != nil {
-		return err
+	if err := extract(ctx, repo, commit, tmp); err != nil {
+		return "", nil, err
 	}
 	fmt.Printf("building Clack %s\n", commit[:12])
 	build := exec.CommandContext(ctx, "go", "run", "./tools/dev", "build")
@@ -271,32 +361,75 @@ func cmdClack(ctx context.Context, args []string) error {
 	build.Env = append(os.Environ(), "GOWORK=off")
 	build.Stdout, build.Stderr = os.Stdout, os.Stderr
 	if err := build.Run(); err != nil {
-		return fmt.Errorf("dev clack: building Clack: %w", err)
+		return "", nil, fmt.Errorf("dev clack: building Clack %s: %w", commit[:12], err)
 	}
+	built := map[string][]byte{}
+	for _, name := range pinned {
+		data, err := os.ReadFile(filepath.Join(tmp, "dist", name))
+		if err != nil {
+			return "", nil, fmt.Errorf("dev clack: Clack's build made no %s: %w", name, err)
+		}
+		built[name] = data
+	}
+	return commit, built, nil
+}
 
+// writePin writes the built files and then the pin, each through a file
+// of its own renamed into place: all of a build is read before any of it
+// is written, so a failure leaves the old pin whole, or the new one.
+func writePin(commit string, built map[string][]byte) error {
 	if err := os.MkdirAll(pinDir, 0o755); err != nil {
 		return err
 	}
 	var pin strings.Builder
 	pin.WriteString("# Clack, as Shoebox serves it: built from this commit of\n")
 	pin.WriteString("# github.com/wisborg/clack by `go run ./tools/dev clack <commit>`.\n")
-	pin.WriteString("# Not edited by hand: pinned again instead. The gates check each file's hash.\n")
+	pin.WriteString("# Not edited by hand: pinned again instead. The gates check each file's hash,\n")
+	pin.WriteString("# and that the commit builds to them.\n")
 	fmt.Fprintf(&pin, "commit %s\n", commit)
 	for _, name := range pinned {
-		data, err := os.ReadFile(filepath.Join(tmp, "dist", name))
-		if err != nil {
-			return fmt.Errorf("dev clack: Clack's build made no %s: %w", name, err)
-		}
-		if err := os.WriteFile(filepath.Join(pinDir, name), data, 0o644); err != nil {
+		fmt.Fprintf(&pin, "sha256 %s %s\n", sha256hex(built[name]), name)
+	}
+	for _, name := range pinned {
+		if err := replace(filepath.Join(pinDir, name), built[name]); err != nil {
 			return err
 		}
-		fmt.Fprintf(&pin, "sha256 %s %s\n", sha256hex(data), name)
 	}
-	if err := os.WriteFile(filepath.Join(pinDir, pinFile), []byte(pin.String()), 0o644); err != nil {
+	return replace(filepath.Join(pinDir, pinFile), []byte(pin.String()))
+}
+
+// replace writes data to path through a temporary file renamed over it.
+func replace(path string, data []byte) error {
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	fmt.Printf("pinned Clack %s in %s/\n", commit[:12], pinDir)
-	return checkPin()
+	return os.Rename(tmp, path)
+}
+
+// verifyPin builds the pinned commit again from the Clack repository at
+// repo and checks it is byte for byte what is pinned: that the pin is a
+// build of the commit it names, not files with matching hashes beside
+// them. With optional, a missing repository is said and passed over.
+func verifyPin(ctx context.Context, repo string, optional bool) error {
+	commit, want, err := readPin()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil && optional {
+		fmt.Printf("no Clack repository at %s: the pin's build not checked\n", repo)
+		return nil
+	}
+	_, built, err := buildClack(ctx, repo, commit)
+	if err != nil {
+		return err
+	}
+	for _, name := range pinned {
+		if got := sha256hex(built[name]); got != want[name] {
+			return fmt.Errorf("Clack %s builds %s to %s, not the %s pinned: the pin is not that commit's build", commit[:12], name, got, want[name])
+		}
+	}
+	return nil
 }
 
 // extract writes the tree of commit in the repository at repo into dir.
@@ -369,12 +502,11 @@ func untar(r io.Reader, dir string) error {
 	}
 }
 
-// checkPin checks that web/clack holds exactly the files the pin names,
-// each with the hash it gives.
-func checkPin() error {
+// readPin reads the pin: the commit, and each pinned file's SHA-256.
+func readPin() (string, map[string]string, error) {
 	f, err := os.Open(filepath.Join(pinDir, pinFile))
 	if err != nil {
-		return fmt.Errorf("no Clack pinned (go run ./tools/dev clack <commit>): %w", err)
+		return "", nil, fmt.Errorf("no Clack pinned (go run ./tools/dev clack <commit>): %w", err)
 	}
 	defer f.Close()
 	want := map[string]string{}
@@ -390,22 +522,33 @@ func checkPin() error {
 		case len(fields) == 3 && fields[0] == "sha256" && len(fields[1]) == 64 && slices.Contains(pinned, fields[2]) && want[fields[2]] == "":
 			want[fields[2]] = fields[1]
 		default:
-			return fmt.Errorf("%s/%s:%d: not a line a pin holds: %q", pinDir, pinFile, line, text)
+			return "", nil, fmt.Errorf("%s/%s:%d: not a line a pin holds: %q", pinDir, pinFile, line, text)
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return err
+		return "", nil, err
 	}
 	if commit == "" || len(want) != len(pinned) {
-		return fmt.Errorf("%s/%s: a pin names one commit and the hash of each of %s", pinDir, pinFile, strings.Join(pinned, ", "))
+		return "", nil, fmt.Errorf("%s/%s: a pin names one commit and the hash of each of %s", pinDir, pinFile, strings.Join(pinned, ", "))
+	}
+	return commit, want, nil
+}
+
+// checkPin checks that web/clack holds exactly the files the pin names,
+// each with the hash it gives. Hidden files -- the .DS_Store Finder
+// writes into any folder it opens -- are no one's, and never embedded.
+func checkPin() error {
+	commit, want, err := readPin()
+	if err != nil {
+		return err
 	}
 	entries, err := os.ReadDir(pinDir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if e.Name() != pinFile && want[e.Name()] == "" {
-			return fmt.Errorf("%s/%s: not of the pinned build; pin again rather than add to it", pinDir, e.Name())
+		if e.Name() != pinFile && want[e.Name()] == "" && !strings.HasPrefix(e.Name(), ".") {
+			return fmt.Errorf("%s/%s: not of the pinned build; take it out, or pin again", pinDir, e.Name())
 		}
 	}
 	for _, name := range pinned {
