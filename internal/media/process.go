@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"slices"
 
@@ -70,9 +71,9 @@ type Result struct {
 	// the right way up, with its colour space: the same photo imported
 	// twice, from two files, has the same (pixelHash).
 	PixelHash string
-	// Profile is the colour profile its renditions carry, rebuilt from its
-	// colour alone (icc.Rebuild); nil for sRGB -- a photo tagged sRGB as
-	// well as one not tagged, or a grey one -- which they carry none of.
+	// Profile is the colour profile its renditions carry, written anew of
+	// its colour alone (icc.Served); nil for sRGB -- a photo tagged sRGB
+	// as well as one not tagged, or a grey one -- which they carry none of.
 	Profile []byte
 	// Space is what that profile is called: "sRGB" for none.
 	Space string
@@ -80,8 +81,8 @@ type Result struct {
 
 // Process makes the renditions, ThumbHash and pixel hash of the photo at
 // path. Every rendition is encoded anew, carrying its colour profile --
-// rebuilt, naming no device or date -- and nothing else: no EXIF, no GPS,
-// no maker notes, by construction.
+// written anew, naming no device or date -- and nothing else: no EXIF, no
+// GPS, no maker notes, by construction.
 func Process(ctx context.Context, path string) (*Result, error) {
 	p, err := load(ctx, path)
 	if err != nil {
@@ -90,26 +91,65 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	b := p.img.Bounds()
 	pw, ph := shownSize(p.o, b.Dx(), b.Dy())
 	ladder := sizes(pw, ph)
-	widest := ladder[len(ladder)-1]
-	// The widest is made as the photo is decoded, a row at a time: the
-	// whole photo is held in linear light only where it is no wider than
-	// the widest rendition, which is then the whole photo.
-	from, hash, err := decode(ctx, p.img, p.in, p.o, p.key, widest[0], widest[1])
+	r := &Result{Width: pw, Height: ph, Profile: p.rebuilt, Space: p.space}
+	add := func(img *image.RGBA) error {
+		var b bytes.Buffer
+		if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: quality}); err != nil {
+			return err
+		}
+		data := b.Bytes()
+		if r.Profile != nil {
+			var err error
+			if data, err = jpegseg.WithICC(data, r.Profile); err != nil {
+				return err
+			}
+		}
+		r.Renditions = append(r.Renditions, Rendition{img.Rect.Dx(), img.Rect.Dy(), data})
+		return nil
+	}
+
+	// The photo is never held whole in linear light. The widest rendition
+	// is made as it is decoded, a row at a time; or, if that is the photo
+	// at its own size, encoded straight from its values (asShown), and the
+	// next made so, from the photo, after it.
+	i := len(ladder) - 1
+	if ladder[i] == [2]int{pw, ph} {
+		img, hash, err := asShown(ctx, p.img, p.in, p.out, p.o, p.key)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		r.PixelHash = hash
+		if err := add(img); err != nil {
+			return nil, err
+		}
+		i--
+	}
+	// Made of the photo: the widest yet to make, or, if none is, the photo
+	// itself, which the ThumbHash is made of.
+	next := [2]int{pw, ph}
+	if i >= 0 {
+		next = ladder[i]
+	}
+	// Hashed as it is read, once.
+	hashed := r.PixelHash != ""
+	from, hash, err := decode(ctx, p.img, p.in, p.o, p.key, !hashed, next[0], next[1])
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if !hashed {
+		r.PixelHash = hash
+	}
 	p.img = nil
-	r := &Result{Width: pw, Height: ph, PixelHash: hash, Profile: p.rebuilt, Space: p.space}
 
 	// Widest first, each made from the one before it, unsharpened: a
 	// resize of the whole photo costs much the same whatever its width,
 	// and at these ratios a cascade is indistinguishable from it.
-	for _, size := range slices.Backward(ladder) {
+	for ; i >= 0; i-- {
 		// Each takes a while: a cancelled import stops between them.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		w, h := size[0], size[1]
+		w, h := ladder[i][0], ladder[i][1]
 		// Not clamped between sizes: a resize's ringing past black or
 		// white is cancelled by the next one's, and clamping it in between
 		// leaves the smallest further from a resize of the whole photo
@@ -120,17 +160,9 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		if w != pw {
 			f = f.sharpen(sharpness)
 		}
-		var b bytes.Buffer
-		if err := jpeg.Encode(&b, f.toRGBA(p.out), &jpeg.Options{Quality: quality}); err != nil {
+		if err := add(f.toRGBA(p.out)); err != nil {
 			return nil, err
 		}
-		data := b.Bytes()
-		if r.Profile != nil {
-			if data, err = jpegseg.WithICC(data, r.Profile); err != nil {
-				return nil, err
-			}
-		}
-		r.Renditions = append(r.Renditions, Rendition{w, h, data})
 	}
 	slices.Reverse(r.Renditions)
 

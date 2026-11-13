@@ -264,9 +264,12 @@ For each photo:
 4. **Keep the colour.** The ICC profile is the one piece of metadata that must survive:
    without it, a Display P3 or Adobe RGB photo shows washed out or oversaturated. A simple
    profile (a matrix and tone curves, as sRGB, Display P3 and Adobe RGB are) is kept: its
-   colour, that is -- what renditions carry is a profile rebuilt from its white point,
-   primaries and curves alone, named only by its space, since a profile's header and tags
-   can name the device, its maker and a date.
+   colour, that is -- what renditions carry is a profile written anew from its primaries and
+   curves alone, named only by its space, since a profile's header can name the device, its
+   maker and a date, and its tags' bytes can tell their writer apart or carry data in a
+   curve's low bits. A known space is written as its own standard profile, so that one space
+   is served alike whoever wrote it; another has its primaries rounded and any curve of no
+   known form drawn anew.
    A lookup-table profile (ICC v4, as on every iPhone photo checked in phase 0) is converted
    to Display P3 at import, keeping the colours and replacing the profile: browsers and our
    resampler both need the simple kind. Renditions carry the resulting profile; resizing is
@@ -277,8 +280,9 @@ For each photo:
    carries no metadata by construction.
 6. **Make the full-size file by stripping, not re-encoding**, where the photo's profile is
    kept (step 4). The JPEG is rewritten segment by
-   segment, keeping only an allow-list (image data, tables, the ICC profile, the Adobe colour
-   transform marker) and dropping everything else — EXIF, GPS, XMP, IPTC, maker notes (which
+   segment, keeping only an allow-list (image data, tables, the Adobe colour transform marker)
+   and dropping everything else -- the photo's own ICC profile too, which is replaced by the
+   one its renditions carry (step 4) — EXIF, GPS, XMP, IPTC, maker notes (which
    hold serial numbers), embedded thumbnails (which can show the photo *before* it was cropped),
    C2PA manifests, Photoshop blocks. An allow-list rather than a block-list, so a metadata
    format nobody has heard of yet is dropped too. The pixels are untouched. PNG and WebP get
@@ -336,7 +340,7 @@ a portrait matte, and an HDR gain map.
   into it, and Go reads PNG itself, so the first version needs no TIFF decoder.) Phase 0 found `sips` enough: full size, full depth, the colour kept (see below).
   From the decoded pixels on, the photo goes through the same pipeline as any other.
 - **The full-size file is a high-quality JPEG** (4:4:4, high quality, in Display P3 or the
-  source's own simple profile).
+  profile written anew of the source's own simple one, step 4).
   Only Safari displays HEIC, so serving the stripped HEIC would leave everyone else without a
   full-size view. This is the one case where the full-size file is not the original bytes
   stripped, and each photo records which kind it has. With originals not kept, the HEIC itself
@@ -354,7 +358,7 @@ structure only; nothing from the files is committed.
   profile and a gain map; 33 JPEGs carry Apple's "Wide Color Sharing Profile", also a v4
   lookup-table profile; 11 JPEGs have no profile and are, as browsers assume, sRGB. So on a
   Mac, ColorSync (through `sips -m`) converts anything that is not sRGB, Display P3 or another
-  matrix-and-curve profile into Display P3 at import; simple profiles are kept as they are (their colour: renditions carry each rebuilt, step 4),
+  matrix-and-curve profile into Display P3 at import; simple profiles are kept as they are (their colour: renditions carry each written anew, step 4),
   since converting sRGB into the wider space at 8 bits invites banding. An ICC v4 lookup-table
   evaluator of our own is the later route for a server that is not a Mac.
 - **`sips` is enough; the Swift helper is not needed.** It decodes HEIC to a TIFF at full size

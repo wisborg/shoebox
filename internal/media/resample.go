@@ -24,7 +24,9 @@ type weights struct {
 
 // newWeights makes the weights for resizing n positions to m, m <= n.
 // Shrinking, the kernel is widened by the ratio, so that every input
-// position is taken into account (no aliasing).
+// position is taken into account (no aliasing). What the kernel reaches
+// past an edge is the edge's pixel, and its weight is added to the edge's
+// own: every position a weight is for is within 0 to n-1.
 func newWeights(n, m int) weights {
 	scale := float64(n) / float64(m)
 	support := 3 * max(scale, 1)
@@ -43,7 +45,12 @@ func newWeights(n, m int) weights {
 		for k := range row {
 			row[k] /= float32(sum)
 		}
-		ws.first[i], ws.w[i] = lo, row
+		a, b := max(lo, 0), min(hi, n-1)
+		within := make([]float32, b-a+1)
+		for k, wt := range row {
+			within[clampIndex(lo+k, n)-a] += wt
+		}
+		ws.first[i], ws.w[i] = a, within
 	}
 	return ws
 }
@@ -75,11 +82,10 @@ func (f *frame) across(w int) *frame {
 
 // acrossRow resizes one row of pixels, row, into out, by ws.
 func acrossRow(row, out []float32, ws weights) {
-	n := len(row) / 3
 	for x := range len(out) / 3 {
 		var r, g, b float32
 		for k, wt := range ws.w[x] {
-			j := clampIndex(ws.first[x]+k, n) * 3
+			j := (ws.first[x] + k) * 3
 			r += wt * row[j]
 			g += wt * row[j+1]
 			b += wt * row[j+2]
@@ -98,7 +104,7 @@ func (f *frame) down(h int) *frame {
 	ws := newWeights(f.h, h)
 	for y := range h {
 		for k, wt := range ws.w[y] {
-			src := f.px[clampIndex(ws.first[y]+k, f.h)*w*3:][:w*3]
+			src := f.px[(ws.first[y]+k)*w*3:][:w*3]
 			dst := out.px[y*w*3:][:w*3]
 			for i, v := range src {
 				dst[i] += wt * v

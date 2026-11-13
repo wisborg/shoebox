@@ -168,17 +168,21 @@ func FuzzProfile(f *testing.F) {
 		if err != nil {
 			return
 		}
-		// Rebuilt, whatever it holds: read back, simple, never a panic.
-		if out, err := Rebuild(p, p.Version); err == nil {
-			q, err := Parse(out)
-			if err != nil {
-				t.Fatalf("rebuilt, not read back: %v", err)
-			}
-			if _, ok := q.Simple(); !ok {
-				t.Fatal("rebuilt, not simple")
-			}
-		}
 		if curves, ok := p.Simple(); ok {
+			// Served, whatever it holds: read back, simple, never a panic.
+			if c, err := p.Colorants(); err == nil {
+				s, err := Served(c, curves)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q, err := Parse(s.Profile)
+				if err != nil {
+					t.Fatalf("served, not read back: %v", err)
+				}
+				if _, ok := q.Simple(); !ok {
+					t.Fatal("served, not simple")
+				}
+			}
 			for _, c := range curves {
 				for _, v := range []float64{-1, 0, 0.5, 1, 2} {
 					if y := c.Linear(v); math.IsNaN(y) || y < 0 || y > 1 {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -399,7 +398,7 @@ func TestPNGColourChunksThatAgree(t *testing.T) {
 		}
 	}
 	p3, _ := icc.Parse(simpleProfile(t))
-	if _, ok := colourOf(p3, srgbSaid); ok {
+	if _, ok := colourOf(p3, false, srgbSaid); ok {
 		t.Error("a cICP of sRGB over a P3 profile taken as either")
 	}
 	gamma := writePNG(t, dir, "gamma.png", img, 0)
@@ -689,53 +688,50 @@ func TestGAMAAndCHRMMakeASpace(t *testing.T) {
 	}
 }
 
-// JPEGs Go's decoder does not take -- arithmetic coding, twelve bits a
-// channel -- are decoded by sips on a Mac, their size asked of it first,
-// and turned by their EXIF orientation; untagged, they stay sRGB.
+// A JPEG Go's decoder does not take -- twelve bits a sample, here; one
+// of arithmetic coding goes the same way -- is decoded by sips on a Mac,
+// its size asked of it first, and turned by its EXIF orientation;
+// untagged, it stays sRGB. Elsewhere it is refused, saying why.
 func TestJPEGsGoCannotDecode(t *testing.T) {
-	for name, encoded := range map[string]string{"arithmetic": arithmeticJPEG, "twelve-bit": twelveBitJPEG} {
-		b, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			t.Fatal(err)
+	level := func(bx, by int) int { return 20 + 30*bx + 25*by } // 8 bits
+	b := twelveBitJPEG(48, 32, func(bx, by int) int { return (level(bx, by)*4095 + 127) / 255 })
+	if _, err := jpeg.DecodeConfig(bytes.NewReader(b)); err == nil {
+		t.Fatal("Go's decoder takes it")
+	}
+	dir := t.TempDir()
+	plainPath := filepath.Join(dir, "plain.jpg")
+	if err := os.WriteFile(plainPath, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app1 := append([]byte("Exif\x00\x00"), exifWith(6)...)
+	turned := append(append([]byte{}, b[:2]...), 0xff, 0xe1, byte((len(app1)+2)>>8), byte(len(app1)+2))
+	turned = append(append(turned, app1...), b[2:]...)
+	path := filepath.Join(dir, "turned.jpg")
+	if err := os.WriteFile(path, turned, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plain, err1 := Process(t.Context(), plainPath)
+	r, err2 := Process(t.Context(), path)
+	if runtime.GOOS != "darwin" {
+		if err1 == nil || err2 == nil || !strings.Contains(err1.Error(), "12 bits") {
+			t.Errorf("taken off macOS, where only sips could read it, or refused saying otherwise: %v", err1)
 		}
-		dir := t.TempDir()
-		plainPath := filepath.Join(dir, "plain.jpg")
-		if err := os.WriteFile(plainPath, b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		app1 := append([]byte("Exif\x00\x00"), exifWith(6)...)
-		turned := append(append([]byte{}, b[:2]...), 0xff, 0xe1, byte((len(app1)+2)>>8), byte(len(app1)+2))
-		turned = append(append(turned, app1...), b[2:]...)
-		path := filepath.Join(dir, "turned.jpg")
-		if err := os.WriteFile(path, turned, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		plain, err1 := Process(t.Context(), plainPath)
-		r, err2 := Process(t.Context(), path)
-		if runtime.GOOS != "darwin" {
-			if err1 == nil || err2 == nil {
-				t.Errorf("%s: taken off macOS, where only sips could read it", name)
-			}
-			continue
-		}
-		if err1 != nil || err2 != nil {
-			t.Fatalf("%s: %v, %v", name, err1, err2)
-		}
-		if plain.Width != 48 || plain.Height != 32 || plain.Space != "sRGB" || r.Width != 32 || r.Height != 48 {
-			t.Errorf("%s: %dx%d in %q, turned %dx%d", name, plain.Width, plain.Height, plain.Space, r.Width, r.Height)
-		}
-		img, err := jpeg.Decode(bytes.NewReader(plain.Renditions[0].JPEG))
-		if err != nil {
-			t.Fatal(err)
-		}
-		x, y := 20, 10
-		c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
-		want := [3]int{5 * x, 8 * y, 3 * (x + y)}
-		for i, v := range []uint8{c.R, c.G, c.B} {
-			if d := int(v) - want[i]; d < -8 || d > 8 {
-				t.Errorf("%s: %v at %d,%d, want about %v", name, c, x, y, want)
-				break
-			}
+		return
+	}
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if plain.Width != 48 || plain.Height != 32 || plain.Space != "sRGB" || r.Width != 32 || r.Height != 48 {
+		t.Errorf("%dx%d in %q, turned %dx%d", plain.Width, plain.Height, plain.Space, r.Width, r.Height)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(plain.Renditions[0].JPEG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range [][2]int{{0, 0}, {3, 1}, {5, 3}} {
+		c := color.GrayModel.Convert(img.At(at[0]*8+4, at[1]*8+4)).(color.Gray)
+		if d := int(c.Y) - level(at[0], at[1]); d < -3 || d > 3 {
+			t.Errorf("block %v: %d, want %d", at, c.Y, level(at[0], at[1]))
 		}
 	}
 }
@@ -796,7 +792,7 @@ func TestProcessStopsWhenCancelled(t *testing.T) {
 	img := marked(300, 200)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, _, err := decode(ctx, img, srgb, 1, nil, 300, 200); !errors.Is(err, context.Canceled) {
+	if _, _, err := decode(ctx, img, srgb, 1, nil, true, 300, 200); !errors.Is(err, context.Canceled) {
 		t.Errorf("decode, cancelled: %v", err)
 	}
 	path := writeJPEG(t, t.TempDir(), "p.jpg", img, 0, nil)
@@ -811,14 +807,14 @@ func TestProcessStopsWhenCancelled(t *testing.T) {
 func TestDecodeResizesAsItGoes(t *testing.T) {
 	img := marked(300, 200)
 	whole := fromImage(img, srgb, 6).resize(70, 101)
-	f, hash, err := decode(t.Context(), img, srgb, 6, nil, 70, 101)
+	f, hash, err := decode(t.Context(), img, srgb, 6, nil, true, 70, 101)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if f.w != whole.w || f.h != whole.h || !slices.Equal(f.px, whole.px) {
 		t.Error("resized as it was decoded, it differs from the whole resized")
 	}
-	_, full, _ := decode(t.Context(), img, srgb, 6, nil, 200, 300)
+	_, full, _ := decode(t.Context(), img, srgb, 6, nil, true, 200, 300)
 	if hash != full {
 		t.Error("the hash depends on the size made")
 	}
@@ -880,10 +876,11 @@ func TestGreyWithAlphaIsGrey(t *testing.T) {
 // An RGB profile on a grey JPEG is applied, as Chrome and Firefox apply it.
 func TestAnRGBProfileOnGreyIsApplied(t *testing.T) {
 	colorants, curve, _ := icc.CICP(1, 8) // sRGB's primaries, a linear curve
-	linear, err := icc.MakeOf(colorants, curve)
+	served, err := icc.Served(colorants, [3]icc.Curve{curve, curve, curve})
 	if err != nil {
 		t.Fatal(err)
 	}
+	linear := served.Profile
 	grey := image.NewGray(image.Rect(0, 0, 40, 30))
 	for i := range grey.Pix {
 		grey.Pix[i] = 128
@@ -991,7 +988,7 @@ func TestProcessHEICInBT709(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Kept in its own space, not widened to Display P3.
-	if r.Space != "RGB" {
+	if r.Space != "BT.709" {
 		t.Errorf("a BT.709 HEIC came out in %q", r.Space)
 	}
 }
@@ -1114,7 +1111,7 @@ func withTag(profile []byte, sig string, data []byte) []byte {
 }
 
 // ROMM RGB is a profile of primaries and curves, kept as such: its
-// renditions carry it, rebuilt.
+// renditions carry it, written anew.
 func TestProcessKeepsROMM(t *testing.T) {
 	romm, err := os.ReadFile("/System/Library/ColorSync/Profiles/ROMM RGB.icc")
 	if err != nil {
@@ -1124,7 +1121,7 @@ func TestProcessKeepsROMM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Space != "RGB" || r.Profile == nil {
+	if r.Space != "ROMM RGB" || r.Profile == nil {
 		t.Errorf("ROMM RGB came out as %q", r.Space)
 	}
 }
@@ -1154,5 +1151,163 @@ func TestProcessConvertsAProfileThatIsNotSimple(t *testing.T) {
 	}
 	if !redAt(t, r.Renditions[len(r.Renditions)-1], 0.03, 0.03) {
 		t.Error("the marked corner is lost")
+	}
+}
+
+// A grey photo has a curve and no primaries, whichever way its curve is
+// given: a gAMA alone is the same photo as a grey profile of that curve;
+// a cICP that agrees with its grey profile, or names any primaries with
+// sRGB's curve and no profile, leaves it as it was -- read by Go, served
+// as sRGB.
+func TestAGreyIsItsCurve(t *testing.T) {
+	runs := watchSips(t)
+	dir := t.TempDir()
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	for i := range grey.Pix {
+		grey.Pix[i] = uint8(i)
+	}
+	process := func(name string, profile []byte, chunks ...[]byte) *Result {
+		t.Helper()
+		path := writePNG(t, dir, name, grey, 0)
+		if profile != nil {
+			path = writePNGWithProfile(t, dir, name, grey, profile)
+		}
+		for _, c := range chunks {
+			withChunk(t, path, string(c[:4]), c[4:])
+		}
+		r, err := Process(t.Context(), path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if r.Space != "sRGB" || r.Profile != nil {
+			t.Errorf("%s: served in %q", name, r.Space)
+		}
+		return r
+	}
+	gamma := append([]byte("gAMA"), binary.BigEndian.AppendUint32(nil, 100000)...)
+	if a, b := process("profile.png", greyProfile(256)), process("gama.png", nil, gamma); a.PixelHash != b.PixelHash {
+		t.Error("a linear grey, by a profile and by gAMA, hashed apart")
+	}
+	plain := process("plain.png", nil)
+	if r := process("agreeing.png", greySRGB(), []byte("cICP\x01\x0d\x00\x01")); r.PixelHash != plain.PixelHash {
+		t.Error("a grey of sRGB's curve with a cICP that agrees, hashed apart from it untagged")
+	}
+	if r := process("p3.png", nil, []byte("cICP\x0c\x0d\x00\x01")); r.PixelHash != plain.PixelHash {
+		t.Error("a grey said to be in Display P3 hashed apart from it untagged")
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+	p, _ := icc.Parse(greySRGB())
+	if _, ok := colourOf(p, true, stated{set: true, colorants: icc.SRGBColorants, curve: icc.Gamma(1)}); ok {
+		t.Error("a grey profile taken with a cICP of another curve")
+	}
+}
+
+// A photo at its own size, encoded straight from its values, is what it
+// would be taken whole into linear light and encoded, to the bit, and
+// hashes alike.
+func TestAsShownIsDecodedAndEncoded(t *testing.T) {
+	img := marked(300, 200)
+	p, _ := icc.Parse(simpleProfile(t))
+	c, ok := colourOf(p, false, stated{})
+	if !ok {
+		t.Fatal("not read")
+	}
+	got, hash, err := asShown(t.Context(), img, c.in, c.out, 6, c.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, want, err := decode(t.Context(), img, c.in, 6, c.key, true, 200, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Pix, f.toRGBA(c.out).Pix) || hash != want {
+		t.Error("encoded straight from its values, it differs")
+	}
+}
+
+// A file is read into one buffer of its own size, not grown into.
+func TestReadUpToHoldsTheFileOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, make([]byte, 8<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	b, err := readUpTo(path, MaxBytes)
+	runtime.ReadMemStats(&after)
+	if err != nil || len(b) != 8<<20 {
+		t.Fatal(err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 9<<20 {
+		t.Errorf("reading 8 MiB allocated %d bytes", got)
+	}
+}
+
+// Curves read once share their tables, and sRGB's are srgb's own.
+func TestTransfersShareTheirTables(t *testing.T) {
+	p, _ := icc.Parse(simpleProfile(t))
+	curves, _ := p.Simple()
+	tr := newTransfer(curves)
+	if &tr.toLinear[1][0] != &tr.toLinear[0][0] || &tr.toCode[2][0] != &tr.toCode[0][0] {
+		t.Error("one curve, read once, made three tables")
+	}
+	s := newTransfer([3]icc.Curve{icc.SRGBCurve{}, icc.SRGBCurve{}, icc.SRGBCurve{}})
+	if &s.toLinear[0][0] != &srgb.toLinear[0][0] || &s.toCode[0][0] != &srgb.toCode[0][0] {
+		t.Error("sRGB's curve made tables of its own")
+	}
+}
+
+// A photo no wider than the widest rendition is never held whole in
+// linear light: 1000 by 4000 pixels would be 48 MB of it, and making all
+// of it costs about 140 MB in all, written, against 185 MB with it.
+func TestAPhotoAtItsOwnSizeIsNotHeldInLinearLight(t *testing.T) {
+	path := writeJPEG(t, t.TempDir(), "tall.jpg", marked(1000, 4000), 0, nil)
+	if _, err := Process(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, err := Process(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 160 {
+		t.Errorf("%d MiB allocated, as if it were held whole in linear light", got)
+	}
+}
+
+// Each channel is encoded by its own curve, straight from its values.
+func TestAsShownTakesEachChannelByItsOwn(t *testing.T) {
+	img := marked(64, 48)
+	tr := newTransfer([3]icc.Curve{icc.Gamma(1), icc.SRGBCurve{}, icc.Gamma(2.2)})
+	got, _, err := asShown(t.Context(), img, tr, srgb, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, _ := decode(t.Context(), img, tr, 1, nil, true, 64, 48)
+	if !slices.Equal(got.Pix, f.toRGBA(srgb).Pix) {
+		t.Error("a channel encoded by another's curve")
+	}
+}
+
+// A photo is encoded by the curve of the profile it is served in: a P3
+// profile whose curve is near enough sRGB's to be it is served with
+// sRGB's, and encoded by it.
+func TestEncodedByTheServedCurve(t *testing.T) {
+	p, _ := icc.Parse(simpleProfile(t))
+	near := p.Tags["rTRC"]
+	near = append(append([]byte{}, near[:12]...), near[12:]...)
+	binary.BigEndian.PutUint32(near[12:], uint32(math.Round(2.398*65536)))
+	for _, sig := range []string{"rTRC", "gTRC", "bTRC"} {
+		p.Tags[sig] = near
+	}
+	c, ok := colourOf(p, false, stated{})
+	if !ok || c.space != "Display P3" {
+		t.Fatalf("read as %q", c.space)
+	}
+	if &c.out.toCode[0][0] != &srgb.toCode[0][0] || &c.in.toCode[0][0] == &srgb.toCode[0][0] {
+		t.Error("not read by its own curve and encoded by the served one")
 	}
 }

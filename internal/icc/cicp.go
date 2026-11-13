@@ -60,7 +60,7 @@ func Same(a [3][3]float64, ac [3]Curve, b [3][3]float64, bc Curve) bool {
 		return false
 	}
 	for _, c := range ac {
-		if !sameCurve(c, bc) {
+		if !SameCurve(c, bc) {
 			return false
 		}
 	}
@@ -80,13 +80,16 @@ func SamePrimaries(a, b [3][3]float64) bool {
 	return true
 }
 
-// samples are the points two curves are compared at.
-var samples = []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9}
-
-// sameCurve reports whether two tone curves are the same, as near as
-// profiles write them.
-func sameCurve(a, b Curve) bool {
-	for _, v := range samples {
+// SameCurve reports whether two tone curves are the same, as near as
+// profiles write them: within 1/1000 of the light, at 257 even steps over
+// the whole of their range -- a curve that is sRGB's only in part, as far
+// as some few points, is not sRGB's.
+func SameCurve(a, b Curve) bool {
+	if a == b {
+		return true
+	}
+	for i := 0; i <= 256; i++ {
+		v := float64(i) / 256
 		if math.Abs(a.Linear(v)-b.Linear(v)) > 1e-3 {
 			return false
 		}

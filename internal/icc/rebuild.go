@@ -39,27 +39,77 @@ func (SRGBCurve) Linear(v float64) float64 {
 var SRGBColorants = [3][3]float64{{0.4361, 0.2225, 0.0139}, {0.3851, 0.7169, 0.0971}, {0.1431, 0.0606, 0.7141}}
 
 // d50 is an XYZ tag of the connection space's white, D50: the white point
-// a rebuilt profile is given where the original's cannot be used.
+// of every profile Shoebox writes, as of every display profile of ICC
+// version 4.
 var d50 = []byte("XYZ \x00\x00\x00\x00\x00\x00\xf6\xd6\x00\x01\x00\x00\x00\x00\xd3\x2d")
 
-// named are the spaces a rebuilt profile is called by, when its primaries
-// and tone curve are theirs: D50 colorants as their own profiles give
-// them.
+// adobeRGB and romm are the chromaticities of Adobe RGB (1998), under D65,
+// and of ROMM RGB (ProPhoto), under D50: red, green, blue, then white.
+var (
+	adobeRGB = [4][2]float64{{0.64, 0.33}, {0.21, 0.71}, {0.15, 0.06}, {0.3127, 0.3290}}
+	romm     = [4][2]float64{{0.7347, 0.2653}, {0.1596, 0.8404}, {0.0366, 0.0001}, {0.3457, 0.3585}}
+)
+
+// named are the spaces a photo is served in by name, with a profile of
+// their own (Served), when its primaries and tone curve are theirs: D50
+// colorants, worked out from their chromaticities as their own profiles
+// are.
 var named = []struct {
 	name  string
 	xyz   [3][3]float64
 	curve Curve
 }{
 	{"sRGB", SRGBColorants, SRGBCurve{}},
-	{"Display P3", [3][3]float64{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}, SRGBCurve{}},
-	{"Adobe RGB (1998)", [3][3]float64{{0.6097, 0.3111, 0.0195}, {0.2053, 0.6257, 0.0609}, {0.1492, 0.0632, 0.7446}}, gamma(563.0 / 256)},
+	{"Display P3", colorantsOf(chromaticities[12]), SRGBCurve{}},
+	{"Adobe RGB (1998)", colorantsOf(adobeRGB), gamma(563.0 / 256)},
+	{"BT.709", colorantsOf(chromaticities[1]), bt709{}},
+	{"BT.2020", colorantsOf(chromaticities[9]), bt709{}},
+	{"ROMM RGB", colorantsOf(romm), gamma(1.8)},
 }
 
-// MakeOf makes the profile of a space of these colorants (D50, as Name
-// takes them) and this curve, as Rebuild would make it of the space's own:
-// for a photo that says its space (a PNG's cICP, or gAMA and cHRM) and
-// gives no profile of it.
-func MakeOf(colorants [3][3]float64, curve Curve) ([]byte, error) {
+// Space is a colour space as Shoebox serves it: its name, its primaries
+// (D50 colorants) and tone curves, and the profile that holds them.
+type Space struct {
+	Name      string
+	Colorants [3][3]float64
+	Curves    [3]Curve
+	Profile   []byte
+}
+
+// tablePoints is how many points a curve Shoebox knows no form of is
+// drawn at, in the profile it is served in.
+const tablePoints = 1000
+
+// Served is the space a photo of these primaries and curves is served in:
+// its profile written anew from its colour alone, so that nothing of the
+// photo's own profile reaches what Shoebox serves -- not its header, which
+// can name the device, its maker and a date, nor its tags' bytes, which
+// can tell their writer apart, or carry data in a curve's low bits -- and
+// two profiles of one space are served alike, whoever wrote them. A named
+// space is served as its own; any other with its primaries rounded to
+// 1/10000, each curve that is a known one (sRGB's, BT.709's, a gamma of
+// 2.2 or 1.8, linear) as that, and any other drawn anew at a thousand
+// points. The profile is of ICC version 4, its white point D50.
+func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
+	s := Space{Name: Name(colorants, curves)}
+	if n := namedSpace(colorants, curves); n >= 0 {
+		s.Colorants = named[n].xyz
+		s.Curves = [3]Curve{named[n].curve, named[n].curve, named[n].curve}
+	} else {
+		for i := range 3 {
+			for j := range 3 {
+				s.Colorants[i][j] = math.Round(colorants[i][j]*10000) / 10000
+			}
+			s.Curves[i] = servedCurve(curves[i])
+		}
+	}
+	var trc [3][]byte
+	for i, c := range s.Curves {
+		var err error
+		if trc[i], err = curveTag(c); err != nil {
+			return Space{}, err
+		}
+	}
 	xyz := func(v [3]float64) []byte {
 		b := append([]byte("XYZ "), 0, 0, 0, 0)
 		for _, c := range v {
@@ -67,26 +117,62 @@ func MakeOf(colorants [3][3]float64, curve Curve) ([]byte, error) {
 		}
 		return b
 	}
-	var trc []byte
-	switch c := curve.(type) {
+	s.Profile = write([]tag{
+		{"wtpt", d50}, {"rXYZ", xyz(s.Colorants[0])}, {"gXYZ", xyz(s.Colorants[1])}, {"bXYZ", xyz(s.Colorants[2])},
+		{"rTRC", trc[0]}, {"gTRC", trc[1]}, {"bTRC", trc[2]},
+		{"desc", mluc(s.Name)}, {"cprt", mluc("No copyright, use freely")},
+	})
+	return s, nil
+}
+
+// namedSpace is the index in named of the space these primaries and
+// curves are (Same), or -1.
+func namedSpace(colorants [3][3]float64, curves [3]Curve) int {
+	for i, n := range named {
+		if Same(colorants, curves, n.xyz, n.curve) {
+			return i
+		}
+	}
+	return -1
+}
+
+// servedCurve is the curve a profile of c is served with: a known curve,
+// if c is one (SameCurve), or c drawn anew at tablePoints points.
+func servedCurve(c Curve) Curve {
+	for _, k := range knownCurves {
+		if SameCurve(c, k.curve) {
+			return k.curve
+		}
+	}
+	t := &table{v: make([]float64, tablePoints)}
+	for i := range t.v {
+		// As a curv tag holds it, to 1/65535.
+		t.v[i] = math.Round(c.Linear(float64(i)/(tablePoints-1))*65535) / 65535
+	}
+	return t
+}
+
+// curveTag is the tag of a curve Served writes.
+func curveTag(c Curve) ([]byte, error) {
+	switch c := c.(type) {
 	case SRGBCurve:
-		trc = paraTag(3, 2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045)
+		return paraTag(3, 2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045), nil
 	case bt709:
-		trc = paraTag(3, 1/0.45, 1/1.099, 0.099/1.099, 1/4.5, 0.081)
+		return paraTag(3, 1/0.45, 1/1.099, 0.099/1.099, 1/4.5, 0.081), nil
 	case linear:
-		trc = append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 0)
+		return append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 0), nil
 	case gamma:
 		// As a para curve, whose gamma is held to 1/65536, not a curv's
 		// 1/256: a PNG's gAMA is given to 1/100000.
-		trc = paraTag(0, float64(c))
-	default:
-		return nil, errors.New("icc: a curve no profile is made of")
+		return paraTag(0, float64(c)), nil
+	case *table:
+		b := binary.BigEndian.AppendUint32(append([]byte("curv"), 0, 0, 0, 0), uint32(len(c.v)))
+		for _, v := range c.v {
+			b = binary.BigEndian.AppendUint16(b, uint16(math.Round(v*65535)))
+		}
+		return b, nil
 	}
-	p := &Profile{Version: 4, Space: "RGB ", PCS: "XYZ ", Tags: map[string][]byte{
-		"wtpt": d50, "rXYZ": xyz(colorants[0]), "gXYZ": xyz(colorants[1]), "bXYZ": xyz(colorants[2]),
-		"rTRC": trc, "gTRC": trc, "bTRC": trc,
-	}}
-	return Rebuild(p, 4)
+	return nil, errors.New("icc: a curve no profile is written of")
 }
 
 // paraTag is a para curve tag of the given kind and parameters.
@@ -104,10 +190,8 @@ func paraTag(kind uint16, params ...float64) []byte {
 // Primaries alone would call BT.709, of sRGB's primaries but another
 // curve, sRGB.
 func Name(colorants [3][3]float64, curves [3]Curve) string {
-	for _, n := range named {
-		if Same(colorants, curves, n.xyz, n.curve) {
-			return n.name
-		}
+	if n := namedSpace(colorants, curves); n >= 0 {
+		return named[n].name
 	}
 	return "RGB"
 }
@@ -142,7 +226,7 @@ func Key(colorants [3][3]float64, curves [3]Curve) []byte {
 // GreyKey is what a grey space of this tone curve is known by, as Key
 // knows a curve: nil for sRGB's, whose grey is the same photo untagged.
 func GreyKey(c Curve) []byte {
-	if sameCurve(c, SRGBCurve{}) {
+	if SameCurve(c, SRGBCurve{}) {
 		return nil
 	}
 	return curveKey([]byte("GRAY"), c)
@@ -152,13 +236,13 @@ func GreyKey(c Curve) []byte {
 // light at a few points, rounded.
 func curveKey(key []byte, c Curve) []byte {
 	for _, k := range knownCurves {
-		if sameCurve(c, k.curve) {
+		if SameCurve(c, k.curve) {
 			key = append(append(key, 'n'), k.name...)
 			return append(key, 0)
 		}
 	}
 	key = append(key, 'r')
-	for _, v := range samples {
+	for _, v := range []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.97} {
 		key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(c.Linear(v)*1000))))
 	}
 	return key
@@ -182,10 +266,10 @@ var knownSpaces = []struct {
 	xyz  [3][3]float64
 }{
 	{"BT.709", SRGBColorants}, // sRGB's
-	{"Display P3", named[1].xyz},
-	{"Adobe RGB (1998)", named[2].xyz},
+	{"Display P3", colorantsOf(chromaticities[12])},
+	{"Adobe RGB (1998)", colorantsOf(adobeRGB)},
 	{"BT.2020", colorantsOf(chromaticities[9])},
-	{"ROMM", [3][3]float64{{0.7977, 0.2880, 0}, {0.1352, 0.7119, 0}, {0.0313, 0.0001, 0.8249}}},
+	{"ROMM", colorantsOf(romm)},
 }
 
 // knownCurves are the tone curves a photo is commonly in: what a cICP
@@ -219,69 +303,16 @@ func columns(c [3][3]float64) [3][3]float64 {
 	return m
 }
 
-// Rebuild makes, of a simple profile, one that holds its colour and
-// nothing else: its white point, primaries, tone curves and chromatic
-// adaptation, if it has one, copied as they are; a description that is
-// only the space's name (Name); and a header that names no device, maker,
-// creator or date. A photo's profile can name the camera or the app that
-// made it, and its date, and what Shoebox serves carries none of that.
-// The profile is of the version the original was (2 or 4), so that its
-// tags are of types that version has.
-func Rebuild(p *Profile, version byte) ([]byte, error) {
-	curves, ok := p.Simple()
-	if !ok {
-		return nil, errors.New("icc: only a simple profile is rebuilt")
-	}
-	colorants, err := p.Colorants()
-	if err != nil {
-		return nil, err
-	}
-	name := Name(colorants, curves)
-	type tag struct {
-		sig  string
-		data []byte
-	}
-	var tags []tag
-	// Each written anew, of its type's own length and nothing past it,
-	// its reserved bytes zero: a tag declared longer than its value, or
-	// overlapping another, carries nothing more across.
-	for _, sig := range []string{"wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "chad"} {
-		d, ok := p.Tags[sig]
-		if !ok {
-			continue
-		}
-		if sig == "wtpt" {
-			if exact, ok := exactly(d); ok && string(exact[:4]) == "XYZ " {
-				tags = append(tags, tag{sig, exact})
-			}
-			continue
-		}
-		exact, ok := exactly(d)
-		if !ok {
-			if sig == "chad" {
-				continue // not needed to draw the colour; dropped if odd
-			}
-			return nil, errors.New("icc: tag " + sig + " is of no type a rebuilt profile holds")
-		}
-		tags = append(tags, tag{sig, exact})
-	}
-	// Every display profile has a white point; one the original lacks, or
-	// that is not an XYZ value, is the connection space's own.
-	if len(tags) == 0 || tags[0].sig != "wtpt" {
-		tags = append([]tag{{"wtpt", d50}}, tags...)
-	}
-	if version >= 4 {
-		tags = append(tags, tag{"desc", mluc(name)}, tag{"cprt", mluc("No copyright, use freely")})
-	} else {
-		tags = append(tags, tag{"desc", textDescription(name)}, tag{"cprt", text("No copyright, use freely")})
-	}
+type tag struct {
+	sig  string
+	data []byte
+}
 
+// write is a version 4 display profile of these tags, its header naming
+// no device, maker, creator or date.
+func write(tags []tag) []byte {
 	header := make([]byte, 128)
-	if version >= 4 {
-		binary.BigEndian.PutUint32(header[8:], 0x04300000)
-	} else {
-		binary.BigEndian.PutUint32(header[8:], 0x02400000)
-	}
+	binary.BigEndian.PutUint32(header[8:], 0x04300000)
 	copy(header[12:], "mntr")
 	copy(header[16:], "RGB ")
 	copy(header[20:], "XYZ ")
@@ -315,40 +346,7 @@ func Rebuild(p *Profile, version byte) ([]byte, error) {
 	}
 	out := append(append(header, table...), data...)
 	binary.BigEndian.PutUint32(out, uint32(len(out)))
-	return out, nil
-}
-
-// exactly is a tag's value of one of the types a rebuilt profile holds
-// (XYZ, curv, para, sf32 of a 3x3 matrix), of its type's length and
-// nothing past it, its reserved bytes zero; false if it is none of those.
-func exactly(d []byte) ([]byte, bool) {
-	if len(d) < 12 {
-		return nil, false
-	}
-	// In 64 bits: a count read from the file must not wrap on a 32-bit
-	// machine into a length that passes.
-	var n uint64
-	switch string(d[:4]) {
-	case "XYZ ":
-		n = 20
-	case "curv":
-		n = 12 + 2*uint64(binary.BigEndian.Uint32(d[8:]))
-	case "para":
-		if fn := int(binary.BigEndian.Uint16(d[8:])); fn < len(paraCounts) {
-			n = 12 + 4*uint64(paraCounts[fn])
-		}
-	case "sf32":
-		n = 8 + 4*9
-	}
-	if n == 0 || n > uint64(len(d)) {
-		return nil, false
-	}
-	out := append([]byte{}, d[:n]...)
-	clear(out[4:8])
-	if string(out[:4]) == "para" {
-		clear(out[10:12])
-	}
-	return out, true
+	return out
 }
 
 // mluc is a multiLocalizedUnicodeType of one record, in English.
@@ -364,20 +362,4 @@ func mluc(s string) []byte {
 		b = binary.BigEndian.AppendUint16(b, u)
 	}
 	return b
-}
-
-// textDescription is version 2's textDescriptionType: ASCII, with empty
-// Unicode and ScriptCode parts.
-func textDescription(s string) []byte {
-	b := append([]byte("desc"), 0, 0, 0, 0)
-	b = binary.BigEndian.AppendUint32(b, uint32(len(s)+1))
-	b = append(append(b, s...), 0)
-	b = append(b, make([]byte, 4+4)...)    // Unicode language and count
-	b = append(b, make([]byte, 2+1+67)...) // ScriptCode code, count and its 67 bytes
-	return b
-}
-
-// text is version 2's textType.
-func text(s string) []byte {
-	return append(append(append([]byte("text"), 0, 0, 0, 0), s...), 0)
 }

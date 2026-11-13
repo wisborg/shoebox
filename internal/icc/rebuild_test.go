@@ -2,26 +2,47 @@ package icc
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"os"
 	"testing"
 )
 
-// A rebuilt profile is simple, of the same primaries and curves, called by
-// its space's name, and names no device, maker, creator or date.
-func TestRebuild(t *testing.T) {
+// servedOf is the space p is served in.
+func servedOf(t *testing.T, p *Profile) Space {
+	t.Helper()
+	curves, ok := p.Simple()
+	if !ok {
+		t.Fatal("not simple")
+	}
+	c, err := p.Colorants()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Served(c, curves)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// A served profile is simple, of the same primaries and curves as near as
+// profiles write them, called by its space's name, of a D50 white, and
+// names no device, maker, creator or date.
+func TestServed(t *testing.T) {
 	for _, c := range []struct{ file, name string }{
 		{"Display P3.icc", "Display P3"},
 		{"sRGB Profile.icc", "sRGB"},
 		{"AdobeRGB1998.icc", "Adobe RGB (1998)"},
+		{"ITU-709.icc", "BT.709"},
+		{"ITU-2020.icc", "BT.2020"},
+		{"ROMM RGB.icc", "ROMM RGB"},
+		{"Generic RGB Profile.icc", "RGB"},
+		{"DCI(P3) RGB.icc", "RGB"},
 	} {
 		b, err := os.ReadFile("/System/Library/ColorSync/Profiles/" + c.file)
 		if err != nil {
 			t.Skip("no macOS profiles here")
-		}
-		orig, err := Parse(b)
-		if err != nil {
-			t.Fatal(err)
 		}
 		// Device and maker fields filled in, as a camera's might be.
 		dirty := append([]byte{}, b...)
@@ -29,35 +50,31 @@ func TestRebuild(t *testing.T) {
 		copy(dirty[52:], "MDL1")
 		copy(dirty[80:], "crtr")
 		dirty[24] = 0x07
-		orig, _ = Parse(dirty)
-		out, err := Rebuild(orig, orig.Version)
+		orig, err := Parse(dirty)
 		if err != nil {
 			t.Fatal(err)
 		}
+		s := servedOf(t, orig)
+		out := s.Profile
 		p, err := Parse(out)
 		if err != nil {
-			t.Fatalf("%s: rebuilt, not read back: %v", c.file, err)
+			t.Fatalf("%s: served, not read back: %v", c.file, err)
 		}
 		curves, ok := p.Simple()
 		if !ok {
-			t.Fatalf("%s: rebuilt, not simple", c.file)
-		}
-		was, _ := orig.Simple()
-		for i := range 3 {
-			for _, v := range []float64{0.1, 0.5, 0.9} {
-				if curves[i].Linear(v) != was[i].Linear(v) {
-					t.Errorf("%s: curve %d differs at %v", c.file, i, v)
-				}
-			}
+			t.Fatalf("%s: served, not simple", c.file)
 		}
 		a, _ := p.Colorants()
+		was, _ := orig.Simple()
 		o, _ := orig.Colorants()
-		if a != o {
-			t.Errorf("%s: primaries differ", c.file)
+		if !Same(a, curves, o, was[0]) || !Same(a, curves, s.Colorants, s.Curves[0]) {
+			t.Errorf("%s: served otherwise than it is", c.file)
 		}
-		cs, _ := p.Simple()
-		if got := Name(a, cs); got != c.name {
-			t.Errorf("%s: called %q, want %q", c.file, got, c.name)
+		if got := Name(a, curves); got != c.name || s.Name != c.name {
+			t.Errorf("%s: called %q and %q, want %q", c.file, got, s.Name, c.name)
+		}
+		if p.Version != 4 || !bytes.Equal(p.Tags["wtpt"], d50) {
+			t.Errorf("%s: version %d, white %q", c.file, p.Version, p.Tags["wtpt"])
 		}
 		for _, field := range [][2]int{{4, 8}, {40, 68}, {80, 100}} {
 			if !bytes.Equal(out[field[0]:field[1]], make([]byte, field[1]-field[0])) {
@@ -69,20 +86,11 @@ func TestRebuild(t *testing.T) {
 		}
 		for sig := range p.Tags {
 			switch sig {
-			case "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "chad", "desc", "cprt":
+			case "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "desc", "cprt":
 			default:
 				t.Errorf("%s: tag %q kept", c.file, sig)
 			}
 		}
-	}
-}
-
-func TestRebuildRefusesWhatIsNotSimple(t *testing.T) {
-	tags := matrixProfile(srgb)
-	tags["A2B0"] = []byte("mAB \x00\x00\x00\x00")
-	p, _ := Parse(profile("RGB ", tags))
-	if _, err := Rebuild(p, 4); err == nil {
-		t.Error("a profile of lookup tables rebuilt")
 	}
 }
 
@@ -111,31 +119,62 @@ func TestNameNeedsTheCurveToo(t *testing.T) {
 	}
 }
 
-// A tag declared longer than its value carries nothing past it into the
-// rebuilt profile: a maker's name hidden there stays behind.
-func TestRebuildTakesEachValueAndNoMore(t *testing.T) {
+// Nothing of a profile's tags' bytes is served: not what is past a tag's
+// value, nor a curve's own points, which can carry data in their low bits
+// -- a curve of no known form is drawn anew -- and two profiles of one
+// known space, written apart, are served alike.
+func TestServedCarriesNothingOfTheOriginal(t *testing.T) {
 	tags := matrixProfile(srgb)
 	tags["rXYZ"] = append(xyz(), "ACME Camera Co."...)
-	trc := append(append([]byte{}, srgb...), " MODEL-7 "...)
-	trc[5] = 'X' // a reserved byte, not zero
-	tags["rTRC"] = trc
+	// A gamma of 1.6, of no known form, its low four bits a serial number.
+	serial := []byte("SN-0042-7731-ACME-CAMERA-SERIAL")
+	points := make([]uint16, 4096)
+	for i := range points {
+		v := math.Pow(float64(i)/4095, 1.6)
+		points[i] = uint16(math.Round(v*65535))&^15 | uint16(serial[i%len(serial)]&15)
+	}
+	tags["rTRC"] = curv(points...)
 	p, err := Parse(profile("RGB ", tags))
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := Rebuild(p, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(out, []byte("ACME")) || bytes.Contains(out, []byte("MODEL")) {
+	s := servedOf(t, p)
+	if bytes.Contains(s.Profile, []byte("ACME")) {
 		t.Error("something past a tag's value was carried across")
 	}
-	q, err := Parse(out)
-	if err != nil {
-		t.Fatal(err)
+	q, _ := Parse(s.Profile)
+	r := q.Tags["rTRC"]
+	if len(r) != 12+2*tablePoints {
+		t.Fatalf("a curve of no known form served as %q", r[:12])
 	}
-	if r := q.Tags["rTRC"]; !bytes.Equal(r[4:8], []byte{0, 0, 0, 0}) {
-		t.Errorf("rTRC's reserved bytes carried across: %q", r[4:8])
+	low := make([]byte, 0, len(r))
+	for i := 12; i+1 < len(r); i += 2 {
+		low = append(low, r[i+1]&15)
+	}
+	nibbles := make([]byte, len(serial))
+	for i, c := range serial {
+		nibbles[i] = c & 15
+	}
+	if bytes.Contains(low, nibbles) {
+		t.Error("a curve's low bits were carried across")
+	}
+
+	apple, err := os.ReadFile("/System/Library/ColorSync/Profiles/Display P3.icc")
+	if err != nil {
+		t.Skip("no macOS profiles here")
+	}
+	a, _ := Parse(apple)
+	other := matrixProfile(para(3, 2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045))
+	for sig, v := range map[string][3]float64{"rXYZ": {0.5151, 0.2412, -0.00099}, "gXYZ": {0.2920, 0.6922, 0.0419}, "bXYZ": {0.1571, 0.0666, 0.7841}} {
+		b := append([]byte("XYZ "), 0, 0, 0, 0)
+		for _, c := range v {
+			b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(c*65536))))
+		}
+		other[sig] = b
+	}
+	o, _ := Parse(profile("RGB ", other))
+	if !bytes.Equal(servedOf(t, a).Profile, servedOf(t, o).Profile) {
+		t.Error("two profiles of Display P3 served apart")
 	}
 }
 
@@ -160,39 +199,15 @@ func TestGrey(t *testing.T) {
 	}
 }
 
-// A profile with no white point, or an odd one, is rebuilt with D50's:
-// every display profile has one.
-func TestRebuildAlwaysHasAWhitePoint(t *testing.T) {
-	for name, wtpt := range map[string][]byte{"none": nil, "cut short": []byte("XYZ \x00\x00"), "of another type": srgb} {
-		tags := matrixProfile(srgb)
-		delete(tags, "wtpt")
-		if wtpt != nil {
-			tags["wtpt"] = wtpt
-		}
-		p, err := Parse(profile("RGB ", tags))
-		if err != nil {
-			t.Fatal(err)
-		}
-		out, err := Rebuild(p, 4)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		q, _ := Parse(out)
-		if w := q.Tags["wtpt"]; !bytes.Equal(w, d50) {
-			t.Errorf("%s: white point %q, want D50", name, w)
-		}
-	}
-}
-
-// A named space's profile, made of its colorants and curve, is called by
+// A named space's profile, served of its colorants and curve, is called by
 // its name and read as simple.
-func TestMakeOfNamed(t *testing.T) {
+func TestServedNamed(t *testing.T) {
 	for _, n := range named {
-		b, err := MakeOf(n.xyz, n.curve)
+		s, err := Served(n.xyz, [3]Curve{n.curve, n.curve, n.curve})
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := Parse(b)
+		p, err := Parse(s.Profile)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,14 +268,15 @@ func TestCICPIsAsTheProfilesAre(t *testing.T) {
 	}
 }
 
-// A space made of a cICP's colorants and curve is read back as that space.
-func TestMakeOf(t *testing.T) {
+// A space served of a cICP's colorants and curve is read back as that
+// space.
+func TestServedOfACICP(t *testing.T) {
 	colorants, curve, _ := CICP(9, 14)
-	b, err := MakeOf(colorants, curve)
+	s, err := Served(colorants, [3]Curve{curve, curve, curve})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _ := Parse(b)
+	p, _ := Parse(s.Profile)
 	c, _ := p.Colorants()
 	cs, ok := p.Simple()
 	if !ok || !Same(c, cs, colorants, curve) {
@@ -343,20 +359,86 @@ func TestFromChromaticities(t *testing.T) {
 	}
 }
 
-// A gamma made into a profile keeps the gamma it was given, to far finer
-// than a curv's 1/256: a PNG's gAMA is given to 1/100000.
-func TestMakeOfAGamma(t *testing.T) {
+// A gamma served keeps the gamma it was given, to far finer than a curv's
+// 1/256: a PNG's gAMA is given to 1/100000.
+func TestServedGamma(t *testing.T) {
 	g := 100000 / 45455.0
-	b, err := MakeOf(SRGBColorants, Gamma(g))
+	s, err := Served(SRGBColorants, [3]Curve{Gamma(g), Gamma(g), Gamma(g)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _ := Parse(b)
+	p, _ := Parse(s.Profile)
 	curves, ok := p.Simple()
 	if !ok {
 		t.Fatal("made, not simple")
 	}
 	if d := math.Abs(curves[0].Linear(0.5) - math.Pow(0.5, g)); d > 1e-5 {
 		t.Errorf("a gamma of %g, made, off by %g at 0.5", g, d)
+	}
+}
+
+// A curve that is sRGB's only as far as 0.92, and steeper above, is not
+// sRGB's: the whole of a curve is compared, not some few points of it.
+func TestACurveIsComparedWhole(t *testing.T) {
+	points := make([]uint16, 1024)
+	for i := range points {
+		v := float64(i) / 1023
+		l := SRGBCurve{}.Linear(v)
+		if v > 0.92 {
+			l = min(1, SRGBCurve{}.Linear(0.92)+(v-0.92)*2.2)
+		}
+		points[i] = uint16(math.Round(l * 65535))
+	}
+	c, err := ParseCurve(curv(points...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if SameCurve(c, SRGBCurve{}) || Name(SRGBColorants, [3]Curve{c, c, c}) == "sRGB" || GreyKey(c) == nil {
+		t.Error("a curve that is sRGB's only in part taken for sRGB's")
+	}
+}
+
+// Of primaries no space is known by, a known curve is served as that
+// curve; another, drawn anew, is served as what the profile holds; and
+// primaries that differ by their last bits are served alike.
+func TestServedOfAnUnknownSpace(t *testing.T) {
+	odd := [3][3]float64{{0.45, 0.24, 0.0151}, {0.35, 0.67, 0.0901}, {0.1601, 0.0801, 0.7201}}
+	c, err := ParseCurve(curv(461)) // a gamma of 1.8
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Served(odd, [3]Curve{c, c, c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := Parse(s.Profile)
+	if string(p.Tags["rTRC"][:4]) != "para" {
+		t.Errorf("a gamma of 1.8 served as %q", p.Tags["rTRC"][:4])
+	}
+	g := Gamma(1.6)
+	s, _ = Served(odd, [3]Curve{g, g, g})
+	p, _ = Parse(s.Profile)
+	held, _ := p.Simple()
+	for i := 0; i <= 64; i++ {
+		v := float64(i) / 64
+		if held[0].Linear(v) != s.Curves[0].Linear(v) {
+			t.Fatalf("served one curve, holding another, at %v", v)
+		}
+	}
+	nudged := odd
+	nudged[0][0] += 1.0 / 65536
+	a, _ := Served(odd, [3]Curve{g, g, g})
+	b, _ := Served(nudged, [3]Curve{g, g, g})
+	if !bytes.Equal(a.Profile, b.Profile) {
+		t.Error("primaries a last bit apart served apart")
+	}
+}
+
+// Curves of one table's bytes are read once: the same curve, ==.
+func TestOneTableIsReadOnce(t *testing.T) {
+	p, _ := Parse(profile("RGB ", matrixProfile(curv(0, 1000, 30000, 65535))))
+	curves, ok := p.Simple()
+	if !ok || curves[0] != curves[1] || curves[1] != curves[2] {
+		t.Error("one table's bytes read as three curves")
 	}
 }

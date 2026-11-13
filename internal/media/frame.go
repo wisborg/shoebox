@@ -38,19 +38,28 @@ type transfer struct {
 }
 
 // newTransfer makes the transfer for a photo's curves. Red, green and
-// blue are usually one curve, and share its tables.
+// blue are usually one curve, read once (icc.Curve values are == then),
+// and share its tables; sRGB's curve shares srgb's.
 func newTransfer(curves [3]icc.Curve) *transfer {
+	return makeTransfer(curves, srgb)
+}
+
+// makeTransfer is newTransfer, sRGB's curve sharing shared's tables (nil
+// for none: as srgb itself is made).
+func makeTransfer(curves [3]icc.Curve, shared *transfer) *transfer {
 	t := &transfer{}
 	for c, curve := range curves {
+		if same := slices.Index(curves[:c], curve); same >= 0 {
+			t.toLinear[c], t.toCode[c] = t.toLinear[same], t.toCode[same]
+			continue
+		}
+		if curve == (icc.SRGBCurve{}) && shared != nil {
+			t.toLinear[c], t.toCode[c] = shared.toLinear[0], shared.toCode[0]
+			continue
+		}
 		lin := make([]float32, 65536)
 		for i := range lin {
 			lin[i] = float32(curve.Linear(float64(i) / 65535))
-		}
-		// A curve the same as one before it, at every 16-bit value, shares
-		// that one's tables.
-		if same := slices.IndexFunc(t.toLinear[:c], func(l []float32) bool { return slices.Equal(l, lin) }); same >= 0 {
-			t.toLinear[c], t.toCode[c] = t.toLinear[same], t.toCode[same]
-			continue
 		}
 		t.toLinear[c] = lin
 		// The light of each 8-bit value, on the square-root scale, made
@@ -83,7 +92,7 @@ func (t *transfer) encode(c int, v float32) uint8 {
 }
 
 // srgb is the transfer of a photo with no profile, and of a ThumbHash.
-var srgb = newTransfer([3]icc.Curve{icc.SRGBCurve{}, icc.SRGBCurve{}, icc.SRGBCurve{}})
+var srgb = makeTransfer([3]icc.Curve{icc.SRGBCurve{}, icc.SRGBCurve{}, icc.SRGBCurve{}}, nil)
 
 // sampler reads a decoded image's pixel at x, y (from its bounds' corner)
 // as 16-bit red, green and blue, as stored: by the image's own type where

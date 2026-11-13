@@ -36,7 +36,7 @@ func shown(o, w, h, x, y int) (int, int) {
 // want it.
 func fromImage(img image.Image, t *transfer, o int) *frame {
 	w, h := shownSize(o, img.Bounds().Dx(), img.Bounds().Dy())
-	f, _, err := decode(context.Background(), img, t, o, nil, w, h)
+	f, _, err := decode(context.Background(), img, t, o, nil, true, w, h)
 	if err != nil {
 		panic(err)
 	}
@@ -176,6 +176,23 @@ func TestLanczosWeightsSumToOne(t *testing.T) {
 			}
 			if math.Abs(s-1) > 1e-5 {
 				t.Fatalf("%v, output %d: weights sum to %v", nm, i, s)
+			}
+		}
+	}
+}
+
+// Every weight is for a position within the row, what reaches past an
+// edge given to the edge, and they sum to 1.
+func TestWeightsKeepWithin(t *testing.T) {
+	for _, nm := range [][2]int{{100, 7}, {13, 13}, {640, 320}, {5, 1}} {
+		ws := newWeights(nm[0], nm[1])
+		for i := range nm[1] {
+			var sum float64
+			for _, w := range ws.w[i] {
+				sum += float64(w)
+			}
+			if ws.first[i] < 0 || ws.first[i]+len(ws.w[i]) > nm[0] || math.Abs(sum-1) > 1e-5 {
+				t.Errorf("%v, output %d: from %d, %d weights summing to %v", nm, i, ws.first[i], len(ws.w[i]), sum)
 			}
 		}
 	}

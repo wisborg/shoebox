@@ -99,19 +99,27 @@ func (p *Profile) findSimple() ([3]Curve, bool) {
 			return none, false
 		}
 	}
+	// A tag of the same bytes as one before it is the same curve, the same
+	// value: rTRC, gTRC and bTRC are usually one, and are read once.
 	var curves [3]Curve
+	read := map[string]Curve{}
 	for i, t := range []string{"rTRC", "gTRC", "bTRC"} {
+		if c, ok := read[string(p.Tags[t])]; ok {
+			curves[i] = c
+			continue
+		}
 		c, err := ParseCurve(p.Tags[t])
 		if err != nil {
 			return none, false
 		}
-		curves[i] = c
+		curves[i], read[string(p.Tags[t])] = c, c
 	}
 	return curves, true
 }
 
 // Curve is a tone curve: from a value as encoded, 0 to 1, to the light it
-// stands for, 0 to 1.
+// stands for, 0 to 1. Every Curve is comparable: two are == if they are
+// the same curve read once (media shares one's tables by it).
 type Curve interface {
 	Linear(v float64) float64
 }
@@ -140,12 +148,12 @@ func ParseCurve(d []byte) (Curve, error) {
 			}
 			c = gamma(g)
 		default:
-			t := make(table, n)
-			for i := range t {
-				t[i] = float64(binary.BigEndian.Uint16(d[12+2*i:])) / 65535
+			t := &table{v: make([]float64, n)}
+			for i := range t.v {
+				t.v[i] = float64(binary.BigEndian.Uint16(d[12+2*i:])) / 65535
 				// Checked at the table's own points, not only at the
 				// steps below: a dip between them would be missed.
-				if i > 0 && t[i] < t[i-1]-fallTolerance {
+				if i > 0 && t.v[i] < t.v[i-1]-fallTolerance {
 					return nil, errors.New("icc: a curve table that falls")
 				}
 			}
@@ -226,18 +234,21 @@ type gamma float64
 
 func (g gamma) Linear(v float64) float64 { return math.Pow(clamp(v), float64(g)) }
 
-type table []float64
+// table is a curve of points, evenly spaced from 0 to 1: a pointer, so
+// that it is comparable, as every Curve is.
+type table struct {
+	v []float64
+}
 
-// Linear interpolates between the table's points, which are evenly spaced
-// from 0 to 1.
-func (t table) Linear(v float64) float64 {
-	x := clamp(v) * float64(len(t)-1)
+// Linear interpolates between the table's points.
+func (t *table) Linear(v float64) float64 {
+	x := clamp(v) * float64(len(t.v)-1)
 	i := int(x)
-	if i >= len(t)-1 {
-		return t[len(t)-1]
+	if i >= len(t.v)-1 {
+		return t.v[len(t.v)-1]
 	}
 	f := x - float64(i)
-	return t[i] + f*(t[i+1]-t[i])
+	return t.v[i] + f*(t.v[i+1]-t.v[i])
 }
 
 // parametric is a para curve: the ICC's five kinds, p holding g, a, b, c,
