@@ -118,6 +118,21 @@ func TestRefuses(t *testing.T) {
 	}
 }
 
+// An IDAT's CRC is the image decoder's to check, as it reads it: not
+// checked twice.
+func TestIDATIsTheDecodersToCheck(t *testing.T) {
+	p := encoded(t)
+	at := 8 + 12 + 13
+	n := int(binary.BigEndian.Uint32(p[at:]))
+	if string(p[at+4:at+8]) != "IDAT" {
+		t.Fatal("no IDAT after the header")
+	}
+	p[at+8+n] ^= 1 // its CRC
+	if _, err := Read(p); err != nil {
+		t.Errorf("an IDAT's CRC checked: %v", err)
+	}
+}
+
 func FuzzPNG(f *testing.F) {
 	p := encoded(f)
 	f.Add(p)

@@ -1,0 +1,31 @@
+package media
+
+// JPEGs Go's decoder does not take, for TestJPEGsGoCannotDecode: each a
+// 48 by 32 gradient -- red 5x, green 8y, blue 3(x+y), which the test
+// checks them against -- made with libjpeg-turbo's cjpeg (-precision 12)
+// and jpegtran (-arithmetic). Held here, not as files: no image file
+// enters the tree (.gitignore), and these are made, not photos.
+
+const arithmeticJPEG = "" +
+	"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoH" +
+	"BwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQME" +
+	"BAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU" +
+	"FBQUFBQUFBQUFBQUFBT/yQARCAAgADADASIAAhEBAxEB/8wACgAQEAUBEBEF/9oA" +
+	"DAMBAAIRAxEAPwD/AOyj7iVedbLV4510I6lKsVv6vcKBDCV4hsXEPb34xm4v3Xmi" +
+	"Lm07Ylurf38LReqgf92qmvkJXGDMif7IaYC/nRPjx8ONjKQe3SIIuSPAt30M/sPl" +
+	"6E3K6SEPX9CkVXRnrCRY654KK3NnAgjCA1pLgAqCJobbw8V8z7+gkKbBt2lCJl7K" +
+	"XDFbYd+hzsvax+lcSfL/2Q=="
+
+const twelveBitJPEG = "" +
+	"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS" +
+	"Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJ" +
+	"CQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy" +
+	"MjIyMjIyMjIyMjIyMjL/wQARDAAgADADASIAAhEBAxEB/8QAFwABAQEBAAAAAAAA" +
+	"AAAAAAAACAkKC//EABoQAAAHAAAAAAAAAAAAAAAAAAAHCCUzQ1H/xAAXAQEBAQEA" +
+	"AAAAAAAAAAAAAAAICgYL/8QAHREAAQIHAAAAAAAAAAAAAAAAAAYIByIkMjNBUf/a" +
+	"AAwDAQACEQMRAD8A4wJSoJgacrDsKVBMDTlYs4UqCYGnKw7ClQTA05WMUlIl2zhw" +
+	"bY+rDU82RjKVBMDTlYdhSoJgacrFnClQTA05WHYUqCYGnKwlkpEu2coDbY+rDU82" +
+	"RjKVBMDTlYdhSoJgacrFnClQTA05WHYUqCYGnKwlkpEu2coDbY+rDU82Z6ilQTA0" +
+	"5WHYUqCYGnKxZspUEwNOVh2FKgmBpysTmJSJds5wxG2Pqw1PNkZClQTA05WHYUqC" +
+	"YGnKxZspUEwNOVh2FKgmBpysJZKRLtnKA22Pqw1PNkZClQTA05WHYUqCYGnKxZsp" +
+	"UEwNOVh2FKgmBpysJZKRLtnKBG2Pqw1PNn//2Q=="

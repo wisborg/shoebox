@@ -24,6 +24,15 @@ type Profile struct {
 	Class, Space, PCS string
 	// Tags are the profile's tags, by signature.
 	Tags map[string][]byte
+
+	// simple is what Simple found, once it has looked: reading a curve
+	// samples it a thousand times, and a profile is asked more than once.
+	simple *simple
+}
+
+type simple struct {
+	curves [3]Curve
+	ok     bool
 }
 
 // Parse reads a profile's header and tag table.
@@ -68,6 +77,14 @@ var lutTags = []string{"A2B0", "A2B1", "A2B2", "B2A0", "B2A1", "B2A2", "D2B0", "
 // that also has lookup tables is not simple: they would be what a browser
 // went by.
 func (p *Profile) Simple() ([3]Curve, bool) {
+	if p.simple == nil {
+		curves, ok := p.findSimple()
+		p.simple = &simple{curves, ok}
+	}
+	return p.simple.curves, p.simple.ok
+}
+
+func (p *Profile) findSimple() ([3]Curve, bool) {
 	var none [3]Curve
 	if p.Space != "RGB " || p.PCS != "XYZ " {
 		return none, false
@@ -183,13 +200,6 @@ func (p *Profile) Readable() bool {
 	}
 	_, ok := p.Simple()
 	return ok
-}
-
-// GreyCurve is a grey profile's tone curve tag as a rebuilt profile would
-// hold it (exactly): what distinguishes one grey space from another.
-func (p *Profile) GreyCurve() []byte {
-	d, _ := exactly(p.Tags["kTRC"])
-	return d
 }
 
 // fallTolerance is the most of the light a curve may fall by, between two

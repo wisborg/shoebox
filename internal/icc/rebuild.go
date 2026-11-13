@@ -57,8 +57,8 @@ var named = []struct {
 
 // MakeOf makes the profile of a space of these colorants (D50, as Name
 // takes them) and this curve, as Rebuild would make it of the space's own:
-// for a photo that says its space (a PNG's cICP) and gives no profile of
-// it.
+// for a photo that says its space (a PNG's cICP, or gAMA and cHRM) and
+// gives no profile of it.
 func MakeOf(colorants [3][3]float64, curve Curve) ([]byte, error) {
 	xyz := func(v [3]float64) []byte {
 		b := append([]byte("XYZ "), 0, 0, 0, 0)
@@ -76,8 +76,9 @@ func MakeOf(colorants [3][3]float64, curve Curve) ([]byte, error) {
 	case linear:
 		trc = append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 0)
 	case gamma:
-		trc = append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1)
-		trc = binary.BigEndian.AppendUint16(trc, uint16(math.Round(float64(c)*256)))
+		// As a para curve, whose gamma is held to 1/65536, not a curv's
+		// 1/256: a PNG's gAMA is given to 1/100000.
+		trc = paraTag(0, float64(c))
 	default:
 		return nil, errors.New("icc: a curve no profile is made of")
 	}
@@ -111,22 +112,93 @@ func Name(colorants [3][3]float64, curves [3]Curve) string {
 	return "RGB"
 }
 
-// Key is what a space of these primaries and curves is known by: its
-// primaries and its curves at a few points, rounded past what profiles
-// that write the same space differ by -- so the same space, whichever
-// profile or cICP gave it, has the same key, however the profile was
-// written.
+// Key is what a space of these primaries and curves is known by, so that
+// the same space, whichever profile or cICP gave it, however it was
+// written, has the same key. Primaries, and each curve, that are a known
+// space's (Same) are keyed by its name: profiles of one space differ by
+// their writers' rounding, which a rounding of their own would split
+// wherever a value fell near one of its edges (Apple's Display P3 and
+// another's do). Others are keyed by their values rounded past what such
+// writers differ by, which is the best an unknown space can be held to.
 func Key(colorants [3][3]float64, curves [3]Curve) []byte {
 	key := []byte("RGB ")
-	for i := range 3 {
-		for j := range 3 {
-			key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(colorants[i][j]*500))))
-		}
-		for _, v := range []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9} {
-			key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(curves[i].Linear(v)*1000))))
+	if name := knownPrimaries(colorants); name != "" {
+		key = append(append(key, 'n'), name...)
+		key = append(key, 0)
+	} else {
+		key = append(key, 'r')
+		for i := range 3 {
+			for j := range 3 {
+				key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(colorants[i][j]*500))))
+			}
 		}
 	}
+	for _, c := range curves {
+		key = curveKey(key, c)
+	}
 	return key
+}
+
+// GreyKey is what a grey space of this tone curve is known by, as Key
+// knows a curve: nil for sRGB's, whose grey is the same photo untagged.
+func GreyKey(c Curve) []byte {
+	if sameCurve(c, SRGBCurve{}) {
+		return nil
+	}
+	return curveKey([]byte("GRAY"), c)
+}
+
+// curveKey appends a curve's key to key: a known curve's name, or its
+// light at a few points, rounded.
+func curveKey(key []byte, c Curve) []byte {
+	for _, k := range knownCurves {
+		if sameCurve(c, k.curve) {
+			key = append(append(key, 'n'), k.name...)
+			return append(key, 0)
+		}
+	}
+	key = append(key, 'r')
+	for _, v := range samples {
+		key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(c.Linear(v)*1000))))
+	}
+	return key
+}
+
+// knownPrimaries is the name of the known primaries these are (Same), or
+// "".
+func knownPrimaries(colorants [3][3]float64) string {
+	for _, k := range knownSpaces {
+		if SamePrimaries(colorants, k.xyz) {
+			return k.name
+		}
+	}
+	return ""
+}
+
+// knownSpaces are the primaries a photo is commonly in, D50, as their
+// profiles give them: what a cICP names, and the common working spaces.
+var knownSpaces = []struct {
+	name string
+	xyz  [3][3]float64
+}{
+	{"BT.709", SRGBColorants}, // sRGB's
+	{"Display P3", named[1].xyz},
+	{"Adobe RGB (1998)", named[2].xyz},
+	{"BT.2020", colorantsOf(chromaticities[9])},
+	{"ROMM", [3][3]float64{{0.7977, 0.2880, 0}, {0.1352, 0.7119, 0}, {0.0313, 0.0001, 0.8249}}},
+}
+
+// knownCurves are the tone curves a photo is commonly in: what a cICP
+// names, and the common working spaces'.
+var knownCurves = []struct {
+	name  string
+	curve Curve
+}{
+	{"sRGB", SRGBCurve{}},
+	{"BT.709", bt709{}},
+	{"gamma 2.2", gamma(2.2)}, // Adobe RGB's, 563/256, among them
+	{"gamma 1.8", gamma(1.8)}, // ROMM's
+	{"linear", linear{}},
 }
 
 // ToSRGB is the matrix that takes linear light in a space of these

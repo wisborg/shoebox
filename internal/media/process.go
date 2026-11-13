@@ -31,7 +31,9 @@ const maxSide = 65535
 // at most MaxAspect times longer than it is wide, so there is always one.)
 func sizes(w, h int) [][2]int {
 	widths := slices.DeleteFunc(slices.Clone(Ladder), func(l int) bool { return l >= w })
-	widths = append(widths, min(w, Ladder[len(Ladder)-1]))
+	if w <= Ladder[len(Ladder)-1] {
+		widths = append(widths, w)
+	}
 	var out [][2]int
 	for _, rw := range widths {
 		rh := max(1, int((int64(h)*int64(rw)+int64(w)/2)/int64(w)))
@@ -85,17 +87,28 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	pw, ph := p.w, p.h
+	b := p.img.Bounds()
+	pw, ph := shownSize(p.o, b.Dx(), b.Dy())
 	ladder := sizes(pw, ph)
-	r := &Result{Width: pw, Height: ph, PixelHash: p.pixelHash, Profile: p.rebuilt, Space: p.space}
+	widest := ladder[len(ladder)-1]
+	// The widest is made as the photo is decoded, a row at a time: the
+	// whole photo is held in linear light only where it is no wider than
+	// the widest rendition, which is then the whole photo.
+	from, hash, err := decode(ctx, p.img, p.in, p.o, p.key, widest[0], widest[1])
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	p.img = nil
+	r := &Result{Width: pw, Height: ph, PixelHash: hash, Profile: p.rebuilt, Space: p.space}
 
 	// Widest first, each made from the one before it, unsharpened: a
 	// resize of the whole photo costs much the same whatever its width,
-	// and at these ratios a cascade is indistinguishable from it. The
-	// full-size frame is let go once the widest is made of it.
-	from := p.frame
-	p.frame = nil
+	// and at these ratios a cascade is indistinguishable from it.
 	for _, size := range slices.Backward(ladder) {
+		// Each takes a while: a cancelled import stops between them.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		w, h := size[0], size[1]
 		// Not clamped between sizes: a resize's ringing past black or
 		// white is cancelled by the next one's, and clamping it in between

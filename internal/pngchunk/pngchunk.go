@@ -1,7 +1,8 @@
 // Package pngchunk reads what Shoebox needs of a PNG besides its pixels:
 // its colour profile (iCCP) and its EXIF (eXIf), as macOS's sips writes
 // them when it decodes a photo for Shoebox. Only the bytes given are read;
-// each chunk's CRC is checked; a file that is not as the format says is
+// each chunk's CRC is checked but the image data's, which is the image
+// decoder's to read and check; a file that is not as the format says is
 // refused.
 package pngchunk
 
@@ -28,7 +29,9 @@ type Chunk struct {
 	Data []byte
 }
 
-// Chunks returns a PNG's chunks, up to and including IEND.
+// Chunks returns a PNG's chunks, up to and including IEND. The CRCs of
+// IDAT chunks are not checked: they are most of a PNG, and the image
+// decoder, which reads them, checks them as it reads.
 func Chunks(png []byte) ([]Chunk, error) {
 	if !bytes.HasPrefix(png, signature) {
 		return nil, errors.New("pngchunk: not a PNG (no signature)")
@@ -45,7 +48,7 @@ func Chunks(png []byte) ([]Chunk, error) {
 		typ := png[at+4 : at+8]
 		data := png[at+8 : at+8+int(n)]
 		crc := binary.BigEndian.Uint32(png[at+8+int(n):])
-		if crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != crc {
+		if string(typ) != "IDAT" && crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != crc {
 			return nil, fmt.Errorf("pngchunk: chunk %q fails its CRC", typ)
 		}
 		chunks = append(chunks, Chunk{string(typ), data})

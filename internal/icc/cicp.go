@@ -56,19 +56,68 @@ func CICP(primaries, transfer byte) ([3][3]float64, Curve, bool) {
 // Same reports whether two spaces' primaries and curves are the same, as
 // near as profiles write them.
 func Same(a [3][3]float64, ac [3]Curve, b [3][3]float64, bc Curve) bool {
+	if !SamePrimaries(a, b) {
+		return false
+	}
+	for _, c := range ac {
+		if !sameCurve(c, bc) {
+			return false
+		}
+	}
+	return true
+}
+
+// SamePrimaries reports whether two spaces' primaries, as D50 colorants,
+// are the same, as near as profiles write them.
+func SamePrimaries(a, b [3][3]float64) bool {
 	for i := range 3 {
 		for j := range 3 {
 			if math.Abs(a[i][j]-b[i][j]) > 0.003 {
 				return false
 			}
 		}
-		for _, v := range []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9} {
-			if math.Abs(ac[i].Linear(v)-bc.Linear(v)) > 1e-3 {
-				return false
-			}
+	}
+	return true
+}
+
+// samples are the points two curves are compared at.
+var samples = []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9}
+
+// sameCurve reports whether two tone curves are the same, as near as
+// profiles write them.
+func sameCurve(a, b Curve) bool {
+	for _, v := range samples {
+		if math.Abs(a.Linear(v)-b.Linear(v)) > 1e-3 {
+			return false
 		}
 	}
 	return true
+}
+
+// Gamma is the tone curve of a pure power, light = value^g, as a PNG's
+// gAMA gives one (of 1/g).
+func Gamma(g float64) Curve { return gamma(g) }
+
+// FromChromaticities is the D50 colorants of primaries -- red, green and
+// blue -- under a white point, given as CIE xy, as a PNG's cHRM gives
+// them; false if they make no space a photo can be in: a y of 0 or less,
+// an x below 0, an x and y past 1, or primaries in a line, or so nearly
+// that the light of each is past all reason.
+func FromChromaticities(white, red, green, blue [2]float64) ([3][3]float64, bool) {
+	for _, p := range [][2]float64{white, red, green, blue} {
+		if p[1] <= 0 || p[0] < 0 || p[0]+p[1] > 1 {
+			return [3][3]float64{}, false
+		}
+	}
+	m := colorantsOf([4][2]float64{red, green, blue, white})
+	for _, row := range m {
+		for _, v := range row {
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 10 {
+				return [3][3]float64{}, false
+			}
+		}
+	}
+	return m, true
 }
 
 // colorantsOf is the D50 colorants of primaries and a white point given
@@ -131,11 +180,18 @@ func mul(a, b [3][3]float64) [3][3]float64 {
 	return m
 }
 
+func det(m [3][3]float64) float64 {
+	a, b, c := m[0][0], m[0][1], m[0][2]
+	d, e, f := m[1][0], m[1][1], m[1][2]
+	g, h, i := m[2][0], m[2][1], m[2][2]
+	return a*(e*i-f*h) - b*(d*i-f*g) + c*(d*h-e*g)
+}
+
 func inv(m [3][3]float64) [3][3]float64 {
 	a, b, c := m[0][0], m[0][1], m[0][2]
 	d, e, f := m[1][0], m[1][1], m[1][2]
 	g, h, i := m[2][0], m[2][1], m[2][2]
-	det := a*(e*i-f*h) - b*(d*i-f*g) + c*(d*h-e*g)
+	det := det(m)
 	return [3][3]float64{
 		{(e*i - f*h) / det, (c*h - b*i) / det, (b*f - c*e) / det},
 		{(f*g - d*i) / det, (a*i - c*g) / det, (c*d - a*f) / det},

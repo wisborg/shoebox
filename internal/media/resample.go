@@ -57,37 +57,55 @@ func clampIndex(i, n int) int {
 // resize returns f at w by h pixels, by Lanczos-3 in linear light: across,
 // then down.
 func (f *frame) resize(w, h int) *frame {
-	if w == f.w && h == f.h {
+	return f.across(w).down(h)
+}
+
+// across returns f at w pixels wide.
+func (f *frame) across(w int) *frame {
+	if w == f.w {
 		return f
 	}
-	across := newFrame(w, f.h)
+	out := newFrame(w, f.h)
 	ws := newWeights(f.w, w)
 	for y := range f.h {
-		row := f.px[y*f.w*3:][:f.w*3]
-		out := across.px[y*w*3:][:w*3]
-		for x := range w {
-			var r, g, b float32
-			for k, wt := range ws.w[x] {
-				j := clampIndex(ws.first[x]+k, f.w) * 3
-				r += wt * row[j]
-				g += wt * row[j+1]
-				b += wt * row[j+2]
-			}
-			out[x*3], out[x*3+1], out[x*3+2] = r, g, b
-		}
+		acrossRow(f.px[y*f.w*3:][:f.w*3], out.px[y*w*3:][:w*3], ws)
 	}
-	down := newFrame(w, h)
-	ws = newWeights(f.h, h)
+	return out
+}
+
+// acrossRow resizes one row of pixels, row, into out, by ws.
+func acrossRow(row, out []float32, ws weights) {
+	n := len(row) / 3
+	for x := range len(out) / 3 {
+		var r, g, b float32
+		for k, wt := range ws.w[x] {
+			j := clampIndex(ws.first[x]+k, n) * 3
+			r += wt * row[j]
+			g += wt * row[j+1]
+			b += wt * row[j+2]
+		}
+		out[x*3], out[x*3+1], out[x*3+2] = r, g, b
+	}
+}
+
+// down returns f at h pixels high.
+func (f *frame) down(h int) *frame {
+	if h == f.h {
+		return f
+	}
+	w := f.w
+	out := newFrame(w, h)
+	ws := newWeights(f.h, h)
 	for y := range h {
 		for k, wt := range ws.w[y] {
-			src := across.px[clampIndex(ws.first[y]+k, f.h)*w*3:][:w*3]
-			dst := down.px[y*w*3:][:w*3]
+			src := f.px[clampIndex(ws.first[y]+k, f.h)*w*3:][:w*3]
+			dst := out.px[y*w*3:][:w*3]
 			for i, v := range src {
 				dst[i] += wt * v
 			}
 		}
 	}
-	return down
+	return out
 }
 
 // sharpen lightly undoes the softening a resize leaves: f, plus amount of

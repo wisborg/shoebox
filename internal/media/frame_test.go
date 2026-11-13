@@ -1,6 +1,7 @@
 package media
 
 import (
+	"context"
 	"image"
 	"image/color"
 	"math"
@@ -31,9 +32,14 @@ func shown(o, w, h, x, y int) (int, int) {
 	return x, y
 }
 
-// fromImage is decode's frame alone, as the tests here want it.
+// fromImage is decode's frame alone, at its full size, as the tests here
+// want it.
 func fromImage(img image.Image, t *transfer, o int) *frame {
-	f, _ := decode(img, t, o, nil)
+	w, h := shownSize(o, img.Bounds().Dx(), img.Bounds().Dy())
+	f, _, err := decode(context.Background(), img, t, o, nil, w, h)
+	if err != nil {
+		panic(err)
+	}
 	return f
 }
 

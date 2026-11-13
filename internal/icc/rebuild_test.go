@@ -267,3 +267,96 @@ func TestMakeOf(t *testing.T) {
 		t.Error("made, and read back otherwise")
 	}
 }
+
+// Two profiles of one known space, written to the edges of a rounding --
+// Display P3's red Z as Apple writes it, -0.001053, and as another might,
+// -65/65536, which a rounding to 1/500 puts either side of -0.001 -- have
+// one key; so do BT.709's curve and the same written as a para tag.
+// Unknown primaries keep a key of their own.
+func TestKeyHoldsAKnownSpaceWhateverItsRounding(t *testing.T) {
+	apple := [3][3]float64{{0.5151, 0.2412, -0.001053}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}
+	other := apple
+	other[0][2] = -65.0 / 65536
+	s := [3]Curve{SRGBCurve{}, SRGBCurve{}, SRGBCurve{}}
+	if !bytes.Equal(Key(apple, s), Key(other, s)) {
+		t.Error("Display P3, written two ways, keyed apart")
+	}
+	written, err := ParseCurve(para(3, 1/0.45, 1/1.099, 0.099/1.099, 1/4.5, 0.081))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := [3]Curve{bt709{}, bt709{}, bt709{}}
+	if !bytes.Equal(Key(SRGBColorants, b), Key(SRGBColorants, [3]Curve{written, written, written})) {
+		t.Error("BT.709's curve, written as a para tag, keyed apart")
+	}
+	if bytes.Equal(Key(SRGBColorants, b), Key(SRGBColorants, s)) {
+		t.Error("two curves keyed alike")
+	}
+	odd := [3][3]float64{{0.45, 0.24, 0.015}, {0.35, 0.67, 0.09}, {0.16, 0.08, 0.72}}
+	if bytes.Equal(Key(odd, s), Key(SRGBColorants, s)) || bytes.Equal(Key(odd, s), Key(apple, s)) {
+		t.Error("unknown primaries keyed as a known space's")
+	}
+}
+
+// A grey space is keyed by its curve, however it was written: a gamma of
+// 2.2 as a curv of 563/256 and as a para tag; none for sRGB's.
+func TestGreyKey(t *testing.T) {
+	c, err1 := ParseCurve(curv(563))
+	p, err2 := ParseCurve(para(0, 2.2))
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if !bytes.Equal(GreyKey(c), GreyKey(p)) {
+		t.Error("a gamma of 2.2, written two ways, keyed apart")
+	}
+	// 564/256: as near 2.2 as 563/256 is, on the other side of a rounding
+	// of the light at 0.5 to 1/1000.
+	near, err := ParseCurve(curv(564))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(GreyKey(near), GreyKey(p)) {
+		t.Error("a gamma near 2.2, keyed apart from 2.2")
+	}
+	if GreyKey(SRGBCurve{}) != nil || GreyKey(c) == nil || bytes.Equal(GreyKey(c), GreyKey(gamma(1.8))) {
+		t.Error("grey keys not of their curves")
+	}
+}
+
+// A cHRM's primaries make a space as a cICP's do; ones that make none are
+// refused.
+func TestFromChromaticities(t *testing.T) {
+	p3, _, _ := CICP(12, 13)
+	got, ok := FromChromaticities([2]float64{0.3127, 0.3290}, [2]float64{0.680, 0.320}, [2]float64{0.265, 0.690}, [2]float64{0.150, 0.060})
+	if !ok || !SamePrimaries(got, p3) {
+		t.Errorf("Display P3's chromaticities: %v, %v", got, ok)
+	}
+	for name, ch := range map[string][4][2]float64{
+		"a y of 0":            {{0.3127, 0}, {0.64, 0.33}, {0.3, 0.6}, {0.15, 0.06}},
+		"past 1":              {{0.3127, 0.329}, {0.8, 0.33}, {0.3, 0.6}, {0.15, 0.06}},
+		"an x below 0":        {{0.3127, 0.329}, {0.64, 0.33}, {-0.1, 0.6}, {0.15, 0.06}},
+		"primaries in a line": {{0.3127, 0.329}, {0.64, 0.33}, {0.64, 0.33}, {0.15, 0.06}},
+	} {
+		if _, ok := FromChromaticities(ch[0], ch[1], ch[2], ch[3]); ok {
+			t.Errorf("%s: taken", name)
+		}
+	}
+}
+
+// A gamma made into a profile keeps the gamma it was given, to far finer
+// than a curv's 1/256: a PNG's gAMA is given to 1/100000.
+func TestMakeOfAGamma(t *testing.T) {
+	g := 100000 / 45455.0
+	b, err := MakeOf(SRGBColorants, Gamma(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := Parse(b)
+	curves, ok := p.Simple()
+	if !ok {
+		t.Fatal("made, not simple")
+	}
+	if d := math.Abs(curves[0].Linear(0.5) - math.Pow(0.5, g)); d > 1e-5 {
+		t.Errorf("a gamma of %g, made, off by %g at 0.5", g, d)
+	}
+}

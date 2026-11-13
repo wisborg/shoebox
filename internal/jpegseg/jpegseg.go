@@ -77,19 +77,38 @@ func Segments(jpeg []byte) ([]Segment, error) {
 
 var exifHeader = []byte("Exif\x00\x00")
 
-// Exif returns the TIFF structure of a JPEG's EXIF: the first APP1
-// segment that begins as EXIF's does. nil if it has none.
-func Exif(jpeg []byte) ([]byte, error) {
+// JPEG is a JPEG's segments, read once, for its EXIF and its profile.
+type JPEG struct {
+	segs []Segment
+}
+
+// Read reads a JPEG's segments (Segments).
+func Read(jpeg []byte) (*JPEG, error) {
 	segs, err := Segments(jpeg)
 	if err != nil {
 		return nil, err
 	}
-	for _, s := range segs {
+	return &JPEG{segs}, nil
+}
+
+// Exif returns the TIFF structure of a JPEG's EXIF: the first APP1
+// segment that begins as EXIF's does. nil if it has none.
+func Exif(jpeg []byte) ([]byte, error) {
+	j, err := Read(jpeg)
+	if err != nil {
+		return nil, err
+	}
+	return j.Exif(), nil
+}
+
+// Exif is Exif's, of segments read.
+func (j *JPEG) Exif() []byte {
+	for _, s := range j.segs {
 		if s.Marker == app1 && bytes.HasPrefix(s.Data, exifHeader) {
-			return s.Data[len(exifHeader):], nil
+			return s.Data[len(exifHeader):]
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 var iccHeader = []byte("ICC_PROFILE\x00")
@@ -102,13 +121,18 @@ const chunk = 65535 - 2 - 12 - 2
 // put together in their order. nil if it has none; an error if those it
 // has are not each of 1 to n, once, all saying n.
 func ICC(jpeg []byte) ([]byte, error) {
-	segs, err := Segments(jpeg)
+	j, err := Read(jpeg)
 	if err != nil {
 		return nil, err
 	}
+	return j.ICC()
+}
+
+// ICC is ICC's, of segments read.
+func (j *JPEG) ICC() ([]byte, error) {
 	var parts [][]byte
 	count := 0
-	for _, s := range segs {
+	for _, s := range j.segs {
 		if s.Marker != app2 || !bytes.HasPrefix(s.Data, iccHeader) {
 			continue
 		}
