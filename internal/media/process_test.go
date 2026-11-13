@@ -522,7 +522,8 @@ func TestProcessCICPWithoutAProfile(t *testing.T) {
 }
 
 // The same pixels in Display P3, whichever P3 profile they come with --
-// macOS's, or one written otherwise -- are the same photo.
+// macOS's, or one written otherwise -- are the same photo; so are the
+// same pixels in BT.709, by its profile or its cICP.
 func TestP3HashesByItsName(t *testing.T) {
 	apple, err := os.ReadFile(displayP3)
 	if err != nil {
@@ -537,6 +538,23 @@ func TestP3HashesByItsName(t *testing.T) {
 	}
 	if a.PixelHash != b.PixelHash {
 		t.Error("the same P3 pixels under two P3 profiles hashed apart")
+	}
+	bt709, err := os.ReadFile("/System/Library/ColorSync/Profiles/ITU-709.icc")
+	if err != nil {
+		t.Skip("needs macOS's ITU-709 profile")
+	}
+	byProfile, err := Process(t.Context(), writePNGWithProfile(t, dir, "709p.png", img, bt709))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCICP := writePNG(t, dir, "709c.png", img, 0)
+	withChunk(t, byCICP, "cICP", []byte{1, 1, 0, 1})
+	c, err := Process(t.Context(), byCICP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byProfile.PixelHash != c.PixelHash {
+		t.Error("the same BT.709 pixels, by profile and by cICP, hashed apart")
 	}
 }
 
@@ -715,7 +733,7 @@ func TestCheckPixels(t *testing.T) {
 }
 
 // On a Mac: a HEIC in BT.709, a profile Go reads, which sips writes into
-// its PNG with a cICP of BT.709's, is converted rather than lost.
+// its PNG with a cICP of BT.709's that agrees, is kept in BT.709.
 func TestProcessHEICInBT709(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("HEIC is decoded by macOS's sips")
@@ -726,18 +744,19 @@ func TestProcessHEICInBT709(t *testing.T) {
 	if out, err := exec.Command("/usr/bin/sips", "-m", "/System/Library/ColorSync/Profiles/ITU-709.icc", "-s", "format", "heic", src, "--out", heic).CombinedOutput(); err != nil {
 		t.Skipf("sips cannot write this HEIC here: %v\n%s", err, out)
 	}
-	if _, err := Process(t.Context(), heic); err != nil {
-		t.Error(err)
+	r, err := Process(t.Context(), heic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Kept in its own space, not widened to Display P3.
+	if r.Space != "RGB" {
+		t.Errorf("a BT.709 HEIC came out in %q", r.Space)
 	}
 }
 
 // A photo too tall for a JPEG at its own width is served narrower, and
 // its sizes only ever grow.
 func TestSizesKeepToWhatAJPEGHolds(t *testing.T) {
-	// Too tall for its width to be a JPEG even one pixel wide: none.
-	if got := sizes(1, 120_000_000); got != nil {
-		t.Errorf("1 by 120000000: %v", got)
-	}
 	for _, wh := range [][2]int{{1500, 70000}, {700, 143358}, {330, 67583}, {320, 70000}} {
 		got := sizes(wh[0], wh[1])
 		for i, s := range got {

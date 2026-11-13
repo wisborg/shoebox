@@ -263,7 +263,10 @@ For each photo:
    stripped, an unrotated portrait shows sideways. The pixels are rotated before anything else.
 4. **Keep the colour.** The ICC profile is the one piece of metadata that must survive:
    without it, a Display P3 or Adobe RGB photo shows washed out or oversaturated. A simple
-   profile (a matrix and tone curves, as sRGB, Display P3 and Adobe RGB are) is kept as it is.
+   profile (a matrix and tone curves, as sRGB, Display P3 and Adobe RGB are) is kept: its
+   colour, that is -- what renditions carry is a profile rebuilt from its white point,
+   primaries and curves alone, named only by its space, since a profile's header and tags
+   can name the device, its maker and a date.
    A lookup-table profile (ICC v4, as on every iPhone photo checked in phase 0) is converted
    to Display P3 at import, keeping the colours and replacing the profile: browsers and our
    resampler both need the simple kind. Renditions carry the resulting profile; resizing is
@@ -351,7 +354,7 @@ structure only; nothing from the files is committed.
   profile and a gain map; 33 JPEGs carry Apple's "Wide Color Sharing Profile", also a v4
   lookup-table profile; 11 JPEGs have no profile and are, as browsers assume, sRGB. So on a
   Mac, ColorSync (through `sips -m`) converts anything that is not sRGB, Display P3 or another
-  matrix-and-curve profile into Display P3 at import; simple profiles are kept as they are,
+  matrix-and-curve profile into Display P3 at import; simple profiles are kept as they are (their colour: renditions carry each rebuilt, step 4),
   since converting sRGB into the wider space at 8 bits invites banding. An ICC v4 lookup-table
   evaluator of our own is the later route for a server that is not a Mac.
 - **`sips` is enough; the Swift helper is not needed.** It decodes HEIC to a TIFF at full size

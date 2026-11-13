@@ -184,11 +184,11 @@ func TestRebuildAlwaysHasAWhitePoint(t *testing.T) {
 	}
 }
 
-// A named space's profile, made from nothing, is called by its name and
-// read as simple.
-func TestMake(t *testing.T) {
-	for _, name := range []string{"sRGB", "Display P3", "Adobe RGB (1998)"} {
-		b, err := Make(name)
+// A named space's profile, made of its colorants and curve, is called by
+// its name and read as simple.
+func TestMakeOfNamed(t *testing.T) {
+	for _, n := range named {
+		b, err := MakeOf(n.xyz, n.curve)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,9 +198,29 @@ func TestMake(t *testing.T) {
 		}
 		curves, ok := p.Simple()
 		c, _ := p.Colorants()
-		if !ok || Name(c, curves) != name {
-			t.Errorf("%s: made, read back as %q", name, Name(c, curves))
+		if !ok || Name(c, curves) != n.name {
+			t.Errorf("%s: made, read back as %q", n.name, Name(c, curves))
 		}
+	}
+}
+
+// One space, given two ways -- macOS's ITU-709 profile, and BT.709's cICP
+// -- has one key.
+func TestKeyIsOfTheColour(t *testing.T) {
+	b, err := os.ReadFile("/System/Library/ColorSync/Profiles/ITU-709.icc")
+	if err != nil {
+		t.Skip("no macOS profiles here")
+	}
+	p, _ := Parse(b)
+	colorants, _ := p.Colorants()
+	curves, _ := p.Simple()
+	c, curve, _ := CICP(1, 1)
+	if !bytes.Equal(Key(colorants, curves), Key(c, [3]Curve{curve, curve, curve})) {
+		t.Error("BT.709 by profile and by cICP keyed apart")
+	}
+	p3, _, _ := CICP(12, 13)
+	if bytes.Equal(Key(colorants, curves), Key(p3, [3]Curve{curve, curve, curve})) {
+		t.Error("two spaces keyed alike")
 	}
 }
 

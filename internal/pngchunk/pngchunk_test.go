@@ -79,6 +79,20 @@ func TestColour(t *testing.T) {
 	}
 }
 
+// A colour chunk after the image data is out of place, and passed over.
+func TestColourAfterTheImageIsPassedOver(t *testing.T) {
+	p := encoded(t)
+	iend := len(p) - 12
+	late := append(append(append([]byte{}, p[:iend]...), append(iccp("P3", []byte("profile")), chunk("cICP", []byte{12, 13, 0, 1})...)...), p[iend:]...)
+	f := read(t, late)
+	if got, err := f.ICC(); err != nil || got != nil {
+		t.Errorf("a late iCCP taken: %q, %v", got, err)
+	}
+	if f.Colour().CICP != nil {
+		t.Error("a late cICP taken")
+	}
+}
+
 func TestRefuses(t *testing.T) {
 	p := encoded(t)
 	bad := with(p, chunk("eXIf", []byte("x")))

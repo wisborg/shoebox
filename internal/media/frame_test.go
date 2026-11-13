@@ -9,6 +9,28 @@ import (
 	"github.com/wisborg/shoebox/internal/icc"
 )
 
+// shown is where stored pixel x, y of a w by h image goes when it is
+// turned to orientation o: what stored undoes.
+func shown(o, w, h, x, y int) (int, int) {
+	switch o {
+	case 2:
+		return w - 1 - x, y
+	case 3:
+		return w - 1 - x, h - 1 - y
+	case 4:
+		return x, h - 1 - y
+	case 5:
+		return y, x
+	case 6:
+		return h - 1 - y, x
+	case 7:
+		return h - 1 - y, w - 1 - x
+	case 8:
+		return y, w - 1 - x
+	}
+	return x, y
+}
+
 // fromImage is decode's frame alone, as the tests here want it.
 func fromImage(img image.Image, t *transfer, o int) *frame {
 	f, _ := decode(img, t, o, nil)

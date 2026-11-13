@@ -149,8 +149,12 @@ func ICC(jpeg []byte) ([]byte, error) {
 // profile written into it in APP2 segments, just after its start-of-image
 // marker. The rest of it is as it was.
 func WithICC(jpeg, profile []byte) ([]byte, error) {
-	if old, err := ICC(jpeg); err != nil || old != nil {
-		return nil, errors.Join(errors.New("jpegseg: a JPEG with a profile of its own already"), err)
+	old, err := ICC(jpeg)
+	if err != nil {
+		return nil, err
+	}
+	if old != nil {
+		return nil, errors.New("jpegseg: a JPEG with a profile of its own already")
 	}
 	if len(profile) == 0 {
 		return nil, errors.New("jpegseg: an empty profile")

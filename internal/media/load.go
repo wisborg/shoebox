@@ -356,12 +356,10 @@ func colourOf(raw []byte, grey bool, said stated) (colour, bool) {
 	if err != nil {
 		return colour{}, false
 	}
-	// A named space is hashed by its name: the same photo in Display P3
-	// is the same, whichever P3 profile, in whatever form, it came with.
-	key := rebuilt
-	if name != "RGB" {
-		key = []byte(name)
-	}
+	// Hashed by its colour, not by how a profile wrote it: the same photo
+	// in Display P3, or BT.709, is the same whichever profile (or cICP),
+	// in whatever form, it came with.
+	key := icc.Key(colorants, curves)
 	return colour{t, t, rebuilt, name, colorants, key}, true
 }
 
@@ -399,7 +397,7 @@ var sipsSize = regexp.MustCompile(`(?m)^\s*pixel(Width|Height): (\d+)$`)
 // such a photo is refused, with the reason.
 func throughSips(ctx context.Context, b []byte, ext string) (*photo, error) {
 	if runtime.GOOS != "darwin" {
-		return nil, errors.New("its colour is read only through macOS's sips: a HEIC; a colour profile of lookup tables, of CMYK or that cannot be read; a PNG's colour given by cICP, gAMA or cHRM (shoebox import, on a Mac)")
+		return nil, errors.New("its colour is read only through macOS's sips: a HEIC; a CMYK JPEG; a colour profile of lookup tables, or that cannot be read; a PNG whose cICP names a space Shoebox does not know (PQ, HLG) or disagrees with its profile, or whose gAMA or cHRM is not sRGB's (shoebox import, on a Mac)")
 	}
 	dir, err := os.MkdirTemp("", "shoebox-sips-")
 	if err != nil {
@@ -430,11 +428,19 @@ func throughSips(ctx context.Context, b []byte, ext string) (*photo, error) {
 		if err := checkPixels(size["Width"], size["Height"]); err != nil {
 			return nil, err
 		}
-		if raw, err := os.ReadFile(extracted); err == nil {
+		if raw, err := readUpTo(extracted, pngchunk.MaxProfile); err == nil {
 			convert = !readable(raw)
 		}
 	}
-	return sipsDecode(ctx, in, filepath.Join(dir, "decoded.png"), convert)
+	p, err := sipsDecode(ctx, in, filepath.Join(dir, "decoded.png"), convert)
+	if err != nil && !convert {
+		// Kept as it was, it came out in colour Go cannot read after all --
+		// a HEIC with a readable profile and an HDR colour box (PQ, HLG),
+		// which sips writes as a cICP Shoebox does not know: converted, it
+		// can be read.
+		p, err = sipsDecode(ctx, in, filepath.Join(dir, "converted.png"), true)
+	}
+	return p, err
 }
 
 // sipsDecode decodes in with sips into a PNG at out, converted to Display
@@ -456,7 +462,7 @@ func sipsDecode(ctx context.Context, in, out string, convert bool) (*photo, erro
 	}
 	p, err := loadPNG(ctx, decoded, true)
 	if err != nil && convert {
-		return nil, fmt.Errorf("sips gave colour Shoebox cannot read, though asked for Display P3: %w", err)
+		return nil, fmt.Errorf("%w, though Display P3 was asked for", err)
 	}
 	return p, err
 }

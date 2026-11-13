@@ -79,10 +79,25 @@ func (p *PNG) chunk(typ string) []byte {
 	return nil
 }
 
+// colourChunk is a chunk that says what the PNG's colour is, which the
+// format places before its image data: one after it is out of place, and
+// passed over, as libpng and browsers pass over it.
+func (p *PNG) colourChunk(typ string) []byte {
+	for _, c := range p.chunks {
+		if c.Type == "IDAT" {
+			return nil
+		}
+		if c.Type == typ {
+			return c.Data
+		}
+	}
+	return nil
+}
+
 // ICC returns the PNG's colour profile, from its iCCP chunk: nil if it has
 // none.
 func (p *PNG) ICC() ([]byte, error) {
-	data := p.chunk("iCCP")
+	data := p.colourChunk("iCCP")
 	if data == nil {
 		return nil, nil
 	}
@@ -131,17 +146,17 @@ type Colour struct {
 // Colour returns what the PNG says of its colour besides its profile.
 func (p *PNG) Colour() Colour {
 	var c Colour
-	if d := p.chunk("cICP"); len(d) == 4 {
+	if d := p.colourChunk("cICP"); len(d) == 4 {
 		c.CICP = &[4]byte{d[0], d[1], d[2], d[3]}
 	}
-	if d := p.chunk("gAMA"); len(d) == 4 {
+	if d := p.colourChunk("gAMA"); len(d) == 4 {
 		c.Gamma = binary.BigEndian.Uint32(d)
 	}
-	if d := p.chunk("cHRM"); len(d) == 32 {
+	if d := p.colourChunk("cHRM"); len(d) == 32 {
 		for i := range 8 {
 			c.Chromaticities = append(c.Chromaticities, binary.BigEndian.Uint32(d[4*i:]))
 		}
 	}
-	c.SRGB = p.chunk("sRGB") != nil
+	c.SRGB = p.colourChunk("sRGB") != nil
 	return c
 }

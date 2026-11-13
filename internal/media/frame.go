@@ -153,29 +153,6 @@ func sampler(img image.Image) func(x, y int) (r, g, b uint16) {
 	}
 }
 
-// shown is where stored pixel x, y of a w by h image goes when it is
-// turned to EXIF orientation o (1 to 8, as TIFF numbers them), and the
-// size it is shown at.
-func shown(o, w, h, x, y int) (int, int) {
-	switch o {
-	case 2: // mirrored
-		return w - 1 - x, y
-	case 3: // turned half round
-		return w - 1 - x, h - 1 - y
-	case 4: // mirrored, upside down
-		return x, h - 1 - y
-	case 5: // mirrored about the top-left to bottom-right diagonal
-		return y, x
-	case 6: // to be turned a quarter clockwise
-		return h - 1 - y, x
-	case 7: // mirrored about the other diagonal
-		return h - 1 - y, w - 1 - x
-	case 8: // to be turned a quarter anticlockwise
-		return y, w - 1 - x
-	}
-	return x, y
-}
-
 // shownSize is a w by h image's size turned to orientation o.
 func shownSize(o, w, h int) (int, int) {
 	if o >= 5 && o <= 8 {
@@ -200,7 +177,7 @@ func (f *frame) toRGBA(t *transfer) *image.RGBA {
 // channel), in sRGB's primaries: for what is drawn as sRGB whatever the
 // photo's space, as a ThumbHash is. Colours sRGB cannot show are clipped.
 func (f *frame) toSRGB(colorants [3][3]float64) *frame {
-	m := mul(inverse(columns(icc.SRGBColorants)), columns(colorants))
+	m := icc.ToSRGB(colorants)
 	out := newFrame(f.w, f.h)
 	for i := 0; i < len(f.px); i += 3 {
 		r, g, b := float64(f.px[i]), float64(f.px[i+1]), float64(f.px[i+2])
@@ -209,45 +186,4 @@ func (f *frame) toSRGB(colorants [3][3]float64) *frame {
 		}
 	}
 	return out
-}
-
-// columns makes the matrix whose columns are the colorants: RGB to XYZ.
-func columns(c [3][3]float64) [3][3]float64 {
-	var m [3][3]float64
-	for i := range 3 {
-		for j := range 3 {
-			m[j][i] = c[i][j]
-		}
-	}
-	return m
-}
-
-func mul(a, b [3][3]float64) [3][3]float64 {
-	var m [3][3]float64
-	for i := range 3 {
-		for j := range 3 {
-			for k := range 3 {
-				m[i][j] += a[i][k] * b[k][j]
-			}
-		}
-	}
-	return m
-}
-
-func inverse(m [3][3]float64) [3][3]float64 {
-	det := m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1]) - m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0]) + m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0])
-	var inv [3][3]float64
-	for i := range 3 {
-		for j := range 3 {
-			// The cofactor of m[j][i], over the determinant.
-			r := slices.DeleteFunc([]int{0, 1, 2}, func(k int) bool { return k == j })
-			c := slices.DeleteFunc([]int{0, 1, 2}, func(k int) bool { return k == i })
-			minor := m[r[0]][c[0]]*m[r[1]][c[1]] - m[r[0]][c[1]]*m[r[1]][c[0]]
-			if (i+j)%2 == 1 {
-				minor = -minor
-			}
-			inv[i][j] = minor / det
-		}
-	}
-	return inv
 }

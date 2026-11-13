@@ -98,36 +98,53 @@ func paraTag(kind uint16, params ...float64) []byte {
 	return b
 }
 
-// Make makes the profile of a named space ("Display P3", "Adobe RGB
-// (1998)", "sRGB").
-func Make(name string) ([]byte, error) {
-	for _, n := range named {
-		if n.name == name {
-			return MakeOf(n.xyz, n.curve)
-		}
-	}
-	return nil, errors.New("icc: no space called " + name)
-}
-
 // Name is what a profile of these primaries and curves is called: a
-// common space's name, if both are that space's, or "RGB". Primaries
-// alone would call BT.709, of sRGB's primaries but another curve, sRGB.
+// common space's name, if both are that space's (Same), or "RGB".
+// Primaries alone would call BT.709, of sRGB's primaries but another
+// curve, sRGB.
 func Name(colorants [3][3]float64, curves [3]Curve) string {
 	for _, n := range named {
-		close := true
-		for i := range 3 {
-			for j := range 3 {
-				close = close && math.Abs(n.xyz[i][j]-colorants[i][j]) < 0.003
-			}
-			for _, v := range []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9} {
-				close = close && math.Abs(n.curve.Linear(v)-curves[i].Linear(v)) < 1e-3
-			}
-		}
-		if close {
+		if Same(colorants, curves, n.xyz, n.curve) {
 			return n.name
 		}
 	}
 	return "RGB"
+}
+
+// Key is what a space of these primaries and curves is known by: its
+// primaries and its curves at a few points, rounded past what profiles
+// that write the same space differ by -- so the same space, whichever
+// profile or cICP gave it, has the same key, however the profile was
+// written.
+func Key(colorants [3][3]float64, curves [3]Curve) []byte {
+	key := []byte("RGB ")
+	for i := range 3 {
+		for j := range 3 {
+			key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(colorants[i][j]*500))))
+		}
+		for _, v := range []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9} {
+			key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(curves[i].Linear(v)*1000))))
+		}
+	}
+	return key
+}
+
+// ToSRGB is the matrix that takes linear light in a space of these
+// colorants to linear light in sRGB's primaries, both D50, as profiles
+// give them.
+func ToSRGB(colorants [3][3]float64) [3][3]float64 {
+	return mul(inv(columns(SRGBColorants)), columns(colorants))
+}
+
+// columns is the matrix whose columns are the colorants: RGB to XYZ.
+func columns(c [3][3]float64) [3][3]float64 {
+	var m [3][3]float64
+	for i := range 3 {
+		for j := range 3 {
+			m[j][i] = c[i][j]
+		}
+	}
+	return m
 }
 
 // Rebuild makes, of a simple profile, one that holds its colour and
