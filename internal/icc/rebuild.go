@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"slices"
 	"unicode/utf16"
 )
 
@@ -56,37 +55,56 @@ var named = []struct {
 	{"Adobe RGB (1998)", [3][3]float64{{0.6097, 0.3111, 0.0195}, {0.2053, 0.6257, 0.0609}, {0.1492, 0.0632, 0.7446}}, gamma(563.0 / 256)},
 }
 
+// MakeOf makes the profile of a space of these colorants (D50, as Name
+// takes them) and this curve, as Rebuild would make it of the space's own:
+// for a photo that says its space (a PNG's cICP) and gives no profile of
+// it.
+func MakeOf(colorants [3][3]float64, curve Curve) ([]byte, error) {
+	xyz := func(v [3]float64) []byte {
+		b := append([]byte("XYZ "), 0, 0, 0, 0)
+		for _, c := range v {
+			b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(c*65536))))
+		}
+		return b
+	}
+	var trc []byte
+	switch c := curve.(type) {
+	case SRGBCurve:
+		trc = paraTag(3, 2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045)
+	case bt709:
+		trc = paraTag(3, 1/0.45, 1/1.099, 0.099/1.099, 1/4.5, 0.081)
+	case linear:
+		trc = append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 0)
+	case gamma:
+		trc = append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1)
+		trc = binary.BigEndian.AppendUint16(trc, uint16(math.Round(float64(c)*256)))
+	default:
+		return nil, errors.New("icc: a curve no profile is made of")
+	}
+	p := &Profile{Version: 4, Space: "RGB ", PCS: "XYZ ", Tags: map[string][]byte{
+		"wtpt": d50, "rXYZ": xyz(colorants[0]), "gXYZ": xyz(colorants[1]), "bXYZ": xyz(colorants[2]),
+		"rTRC": trc, "gTRC": trc, "bTRC": trc,
+	}}
+	return Rebuild(p, 4)
+}
+
+// paraTag is a para curve tag of the given kind and parameters.
+func paraTag(kind uint16, params ...float64) []byte {
+	b := binary.BigEndian.AppendUint16(append([]byte("para"), 0, 0, 0, 0), kind)
+	b = append(b, 0, 0)
+	for _, v := range params {
+		b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(v*65536))))
+	}
+	return b
+}
+
 // Make makes the profile of a named space ("Display P3", "Adobe RGB
-// (1998)", "sRGB"), as Rebuild would make it of the space's own: for a
-// photo that says its space (a PNG's cICP) and gives no profile of it.
+// (1998)", "sRGB").
 func Make(name string) ([]byte, error) {
 	for _, n := range named {
-		if n.name != name {
-			continue
+		if n.name == name {
+			return MakeOf(n.xyz, n.curve)
 		}
-		xyz := func(v [3]float64) []byte {
-			b := append([]byte("XYZ "), 0, 0, 0, 0)
-			for _, c := range v {
-				b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(c*65536))))
-			}
-			return b
-		}
-		var trc []byte
-		switch c := n.curve.(type) {
-		case SRGBCurve:
-			trc = append([]byte("para"), 0, 0, 0, 0, 0, 3, 0, 0)
-			for _, v := range []float64{2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045} {
-				trc = binary.BigEndian.AppendUint32(trc, uint32(int32(math.Round(v*65536))))
-			}
-		case gamma:
-			trc = append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1)
-			trc = binary.BigEndian.AppendUint16(trc, uint16(math.Round(float64(c)*256)))
-		}
-		p := &Profile{Version: 4, Space: "RGB ", PCS: "XYZ ", Tags: map[string][]byte{
-			"wtpt": d50, "rXYZ": xyz(n.xyz[0]), "gXYZ": xyz(n.xyz[1]), "bXYZ": xyz(n.xyz[2]),
-			"rTRC": trc, "gTRC": trc, "bTRC": trc,
-		}}
-		return Rebuild(p, 4)
 	}
 	return nil, errors.New("icc: no space called " + name)
 }
@@ -160,8 +178,7 @@ func Rebuild(p *Profile, version byte) ([]byte, error) {
 	}
 	// Every display profile has a white point; one the original lacks, or
 	// that is not an XYZ value, is the connection space's own.
-	if len(tags) == 0 || tags[0].sig != "wtpt" || string(tags[0].data[:4]) != "XYZ " {
-		tags = slices.DeleteFunc(tags, func(t tag) bool { return t.sig == "wtpt" })
+	if len(tags) == 0 || tags[0].sig != "wtpt" {
 		tags = append([]tag{{"wtpt", d50}}, tags...)
 	}
 	if version >= 4 {

@@ -1,0 +1,144 @@
+package icc
+
+import "math"
+
+// The colour spaces a PNG's cICP chunk (ITU-T H.273) names, in the terms
+// a profile gives them: primaries as D50 XYZ colorants, as an ICC profile
+// holds them, and a tone curve. Only those a photo Shoebox serves may be
+// in: of these primaries and these curves; anything else (PQ, HLG) is
+// none of them.
+
+// chromaticities are H.273's colour primaries, by code: red, green and
+// blue, then the white point, as CIE xy.
+var chromaticities = map[byte][4][2]float64{
+	1:  {{0.640, 0.330}, {0.300, 0.600}, {0.150, 0.060}, {0.3127, 0.3290}}, // BT.709, sRGB
+	9:  {{0.708, 0.292}, {0.170, 0.797}, {0.131, 0.046}, {0.3127, 0.3290}}, // BT.2020
+	12: {{0.680, 0.320}, {0.265, 0.690}, {0.150, 0.060}, {0.3127, 0.3290}}, // Display P3
+}
+
+// bt709 is BT.709's tone curve, as its profile gives it: the inverse of its
+// camera's (H.273 transfer 1, 6, 14, 15).
+type bt709 struct{}
+
+func (bt709) Linear(v float64) float64 {
+	v = clamp(v)
+	if v < 0.081 {
+		return v / 4.5
+	}
+	return math.Pow((v+0.099)/1.099, 1/0.45)
+}
+
+type linear struct{}
+
+func (linear) Linear(v float64) float64 { return clamp(v) }
+
+// CICP is the space of a cICP chunk's primaries and transfer, as D50
+// colorants and a curve; false for one Shoebox does not know.
+func CICP(primaries, transfer byte) ([3][3]float64, Curve, bool) {
+	ch, ok := chromaticities[primaries]
+	if !ok {
+		return [3][3]float64{}, nil, false
+	}
+	var curve Curve
+	switch transfer {
+	case 13:
+		curve = SRGBCurve{}
+	case 1, 6, 14, 15:
+		curve = bt709{}
+	case 8:
+		curve = linear{}
+	default:
+		return [3][3]float64{}, nil, false
+	}
+	return colorantsOf(ch), curve, true
+}
+
+// Same reports whether two spaces' primaries and curves are the same, as
+// near as profiles write them.
+func Same(a [3][3]float64, ac [3]Curve, b [3][3]float64, bc Curve) bool {
+	for i := range 3 {
+		for j := range 3 {
+			if math.Abs(a[i][j]-b[i][j]) > 0.003 {
+				return false
+			}
+		}
+		for _, v := range []float64{0.02, 0.1, 0.25, 0.5, 0.75, 0.9} {
+			if math.Abs(ac[i].Linear(v)-bc.Linear(v)) > 1e-3 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// colorantsOf is the D50 colorants of primaries and a white point given
+// as xy: their XYZ under that white, adapted to D50 by Bradford, as ICC
+// profiles adapt them.
+func colorantsOf(ch [4][2]float64) [3][3]float64 {
+	xyz := func(p [2]float64) [3]float64 { return [3]float64{p[0] / p[1], 1, (1 - p[0] - p[1]) / p[1]} }
+	var prim [3][3]float64 // columns: red, green, blue
+	for i := range 3 {
+		c := xyz(ch[i])
+		for j := range 3 {
+			prim[j][i] = c[j]
+		}
+	}
+	w := xyz(ch[3])
+	s := apply(inv(prim), w)
+	var rgb2xyz [3][3]float64
+	for i := range 3 {
+		for j := range 3 {
+			rgb2xyz[i][j] = prim[i][j] * s[j]
+		}
+	}
+	bradford := [3][3]float64{{0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296}}
+	d50 := [3]float64{0.9642, 1, 0.8249}
+	src, dst := apply(bradford, w), apply(bradford, d50)
+	var scale [3][3]float64
+	for i := range 3 {
+		scale[i][i] = dst[i] / src[i]
+	}
+	adapt := mul(inv(bradford), mul(scale, bradford))
+	m := mul(adapt, rgb2xyz)
+	var out [3][3]float64 // by channel: its XYZ
+	for i := range 3 {
+		for j := range 3 {
+			out[i][j] = m[j][i]
+		}
+	}
+	return out
+}
+
+func apply(m [3][3]float64, v [3]float64) [3]float64 {
+	var out [3]float64
+	for i := range 3 {
+		for j := range 3 {
+			out[i] += m[i][j] * v[j]
+		}
+	}
+	return out
+}
+
+func mul(a, b [3][3]float64) [3][3]float64 {
+	var m [3][3]float64
+	for i := range 3 {
+		for j := range 3 {
+			for k := range 3 {
+				m[i][j] += a[i][k] * b[k][j]
+			}
+		}
+	}
+	return m
+}
+
+func inv(m [3][3]float64) [3][3]float64 {
+	a, b, c := m[0][0], m[0][1], m[0][2]
+	d, e, f := m[1][0], m[1][1], m[1][2]
+	g, h, i := m[2][0], m[2][1], m[2][2]
+	det := a*(e*i-f*h) - b*(d*i-f*g) + c*(d*h-e*g)
+	return [3][3]float64{
+		{(e*i - f*h) / det, (c*h - b*i) / det, (b*f - c*e) / det},
+		{(f*g - d*i) / det, (a*i - c*g) / det, (c*d - a*f) / det},
+		{(d*h - e*g) / det, (b*g - a*h) / det, (a*e - b*d) / det},
+	}
+}

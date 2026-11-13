@@ -81,19 +81,12 @@ func writePNG(t testing.TB, dir, name string, img image.Image, o uint16) string 
 	if err := png.Encode(&b, img); err != nil {
 		t.Fatal(err)
 	}
-	data := b.Bytes()
-	if o != 0 {
-		chunk := func(typ string, d []byte) []byte {
-			c := binary.BigEndian.AppendUint32(nil, uint32(len(d)))
-			c = append(append(c, typ...), d...)
-			return binary.BigEndian.AppendUint32(c, crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, d))
-		}
-		at := 8 + 12 + 13
-		data = append(append(append([]byte{}, data[:at]...), chunk("eXIf", exifWith(o))...), data[at:]...)
-	}
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	if o != 0 {
+		withChunk(t, path, "eXIf", exifWith(o))
 	}
 	return path
 }
@@ -338,18 +331,7 @@ func writePNGWithProfile(t testing.TB, dir, name string, img image.Image, profil
 // A grey photo with a grey profile is read by its curve, by Go, and
 // served as sRGB.
 func TestProcessGrey(t *testing.T) {
-	header := make([]byte, 128)
-	copy(header[12:], "mntr")
-	copy(header[16:], "GRAY")
-	copy(header[20:], "XYZ ")
-	copy(header[36:], "acsp")
-	ktrc := append(append([]byte("curv"), 0, 0, 0, 0, 0, 0, 0, 1), 1, 0) // gamma 1: linear
-	table := binary.BigEndian.AppendUint32(nil, 1)
-	table = append(table, "kTRC"...)
-	table = binary.BigEndian.AppendUint32(table, 128+4+12)
-	table = binary.BigEndian.AppendUint32(table, uint32(len(ktrc)))
-	profile := append(append(header, table...), ktrc...)
-	binary.BigEndian.PutUint32(profile, uint32(len(profile)))
+	profile := greyProfile(256) // gamma 1: linear
 	grey := image.NewGray(image.Rect(0, 0, 300, 200))
 	for i := range grey.Pix {
 		grey.Pix[i] = 128
@@ -402,14 +384,17 @@ func TestPNGColourChunksThatAgree(t *testing.T) {
 	if a.PixelHash != b.PixelHash || b.Space != "Display P3" {
 		t.Error("a P3 PNG with an agreeing cICP not read as one without it")
 	}
-	if c := pngSpace(pngchunk.Colour{CICP: &[4]byte{1, 13, 0, 1}}, true); c != "sRGB" {
-		t.Errorf("an sRGB cICP: %q", c)
+	srgbSaid := pngStated(pngchunk.Colour{CICP: &[4]byte{1, 13, 0, 1}}, true)
+	if !srgbSaid.set || srgbSaid.unknown {
+		t.Errorf("an sRGB cICP: %+v", srgbSaid)
 	}
-	// BT.2100 PQ, or anything else not sRGB or Display P3: the system's.
-	if c := pngSpace(pngchunk.Colour{CICP: &[4]byte{9, 16, 0, 1}}, false); c != "?" {
-		t.Errorf("a BT.2100 cICP: %q, want the system's to read", c)
+	// BT.2100 PQ, or limited range: the system's.
+	for _, c := range [][4]byte{{9, 16, 0, 1}, {1, 13, 0, 0}} {
+		if s := pngStated(pngchunk.Colour{CICP: &c}, false); !s.unknown {
+			t.Errorf("a cICP of %v: %+v, want the system's to read", c, s)
+		}
 	}
-	if _, ok := colourOf(simpleProfile(t), "sRGB"); ok {
+	if _, ok := colourOf(simpleProfile(t), false, srgbSaid); ok {
 		t.Error("a cICP of sRGB over a P3 profile taken as either")
 	}
 	gamma := writePNG(t, dir, "gamma.png", img, 0)
@@ -528,7 +513,10 @@ func TestProcessCICPWithoutAProfile(t *testing.T) {
 		}
 		return
 	}
-	if err == nil && r.Space == "sRGB" {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Space == "sRGB" {
 		t.Error("its cICP colour taken for sRGB")
 	}
 }
@@ -570,6 +558,141 @@ func TestAProfileOfAnotherSpaceIsPassedOver(t *testing.T) {
 	}
 }
 
+// A grey PNG with an alpha channel is grey, by its header's colour type,
+// whatever model Go decodes it to: its grey profile is read by.
+func TestGreyWithAlphaIsGrey(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 40, 30))
+	for i := range img.Pix {
+		img.Pix[i] = []uint8{128, 128, 128, 255}[i%4]
+	}
+	var b bytes.Buffer
+	(&png.Encoder{}).Encode(&b, img)
+	data := b.Bytes()
+	data[25] = 4 // grey and alpha
+	// Rewrite the image data as grey and alpha: two bytes a pixel.
+	var raw bytes.Buffer
+	for y := 0; y < 30; y++ {
+		raw.WriteByte(0)
+		for x := 0; x < 40; x++ {
+			raw.Write([]byte{128, 255})
+		}
+	}
+	var z bytes.Buffer
+	zw := zlib.NewWriter(&z)
+	zw.Write(raw.Bytes())
+	zw.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ga.png")
+	ihdr := append([]byte{}, data[8+8:8+8+13]...)
+	ihdr[9] = 4
+	chunk := func(typ string, d []byte) []byte {
+		c := binary.BigEndian.AppendUint32(nil, uint32(len(d)))
+		c = append(append(c, typ...), d...)
+		return binary.BigEndian.AppendUint32(c, crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, d))
+	}
+	file := append([]byte("\x89PNG\r\n\x1a\n"), chunk("IHDR", ihdr)...)
+	file = append(file, chunk("IDAT", z.Bytes())...)
+	file = append(file, chunk("IEND", nil)...)
+	if err := os.WriteFile(path, file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var zp bytes.Buffer
+	zw = zlib.NewWriter(&zp)
+	zw.Write(greyProfile(256))
+	zw.Close()
+	withChunk(t, path, "iCCP", append([]byte("grey\x00\x00"), zp.Bytes()...))
+	r, err := Process(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, _ := jpeg.Decode(bytes.NewReader(r.Renditions[0].JPEG))
+	if c := color.RGBAModel.Convert(dec.At(5, 5)).(color.RGBA); c.R < 184 || c.R > 192 {
+		t.Errorf("grey 128 of a linear curve, with alpha: %d, want about 188", c.R)
+	}
+}
+
+// An RGB profile on a grey JPEG is applied, as Chrome and Firefox apply it.
+func TestAnRGBProfileOnGreyIsApplied(t *testing.T) {
+	colorants, curve, _ := icc.CICP(1, 8) // sRGB's primaries, a linear curve
+	linear, err := icc.MakeOf(colorants, curve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	for i := range grey.Pix {
+		grey.Pix[i] = 128
+	}
+	r, err := Process(t.Context(), writeJPEG(t, t.TempDir(), "g.jpg", grey, 0, linear))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Space != "RGB" {
+		t.Errorf("an RGB profile on a grey JPEG: served in %q", r.Space)
+	}
+}
+
+// A PNG in BT.709, with a profile and a cICP that agrees (as Preview and
+// Photos write them), is read by Go, as it would be without the cICP.
+func TestAgreeingCICPOfAnotherSpace(t *testing.T) {
+	b, err := os.ReadFile("/System/Library/ColorSync/Profiles/ITU-709.icc")
+	if err != nil {
+		t.Skip("needs macOS's ITU-709 profile")
+	}
+	dir := t.TempDir()
+	img := marked(300, 200)
+	plain, err := Process(t.Context(), writePNGWithProfile(t, dir, "plain.png", img, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := writePNGWithProfile(t, dir, "with.png", img, b)
+	withChunk(t, with, "cICP", []byte{1, 1, 0, 1})
+	r, err := Process(t.Context(), with)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.PixelHash != plain.PixelHash {
+		t.Error("a BT.709 PNG with an agreeing cICP not read as one without it")
+	}
+}
+
+// A grey photo in sRGB's curve is the same photo untagged.
+func TestGreyInSRGBIsUntagged(t *testing.T) {
+	sgrey := greySRGB()
+	dir := t.TempDir()
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	for i := range grey.Pix {
+		grey.Pix[i] = uint8(i)
+	}
+	a, err1 := Process(t.Context(), writePNG(t, dir, "a.png", grey, 0))
+	b, err2 := Process(t.Context(), writePNGWithProfile(t, dir, "b.png", grey, sgrey))
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if a.PixelHash != b.PixelHash {
+		t.Error("a grey in sRGB's curve hashed apart from the same untagged")
+	}
+}
+
+// greySRGB is a grey profile of sRGB's curve.
+func greySRGB() []byte {
+	header := make([]byte, 128)
+	copy(header[12:], "mntr")
+	copy(header[16:], "GRAY")
+	copy(header[20:], "XYZ ")
+	copy(header[36:], "acsp")
+	ktrc := append([]byte("para"), 0, 0, 0, 0, 0, 3, 0, 0)
+	for _, v := range []float64{2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045} {
+		ktrc = binary.BigEndian.AppendUint32(ktrc, uint32(int32(math.Round(v*65536))))
+	}
+	table := binary.BigEndian.AppendUint32(nil, 1)
+	table = append(table, "kTRC"...)
+	table = binary.BigEndian.AppendUint32(table, 128+4+12)
+	table = binary.BigEndian.AppendUint32(table, uint32(len(ktrc)))
+	b := append(append(header, table...), ktrc...)
+	binary.BigEndian.PutUint32(b, uint32(len(b)))
+	return b
+}
+
 func TestTransparencyIsRefused(t *testing.T) {
 	img := image.NewNRGBA(image.Rect(0, 0, 40, 30))
 	for i := range img.Pix {
@@ -581,7 +704,7 @@ func TestTransparencyIsRefused(t *testing.T) {
 }
 
 func TestCheckPixels(t *testing.T) {
-	for _, wh := range [][2]int{{0, 10}, {10, 0}, {math.MaxInt32, math.MaxInt32}, {MaxPixels, 2}, {20000, 20000}} {
+	for _, wh := range [][2]int{{0, 10}, {10, 0}, {math.MaxInt32, math.MaxInt32}, {MaxPixels, 2}, {20000, 20000}, {120_000_000, 1}, {MaxAspect*10 + 1, 10}} {
 		if err := checkPixels(wh[0], wh[1]); err == nil {
 			t.Errorf("%v: taken", wh)
 		}

@@ -9,6 +9,12 @@ import (
 	"github.com/wisborg/shoebox/internal/icc"
 )
 
+// fromImage is decode's frame alone, as the tests here want it.
+func fromImage(img image.Image, t *transfer, o int) *frame {
+	f, _ := decode(img, t, o, nil)
+	return f
+}
+
 // The point of resizing in linear light: a fine pattern of black and
 // white, halved, is the grey of half the light -- 188 in sRGB, not 128,
 // which is what averaging the encoded values gives, and looks too dark.

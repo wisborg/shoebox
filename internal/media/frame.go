@@ -37,19 +37,20 @@ type transfer struct {
 	toCode [3][]uint8
 }
 
-// newTransfer makes the transfer for a photo's curves. A curve the same as
-// one before it -- red, green and blue are usually one curve -- shares its
-// tables.
+// newTransfer makes the transfer for a photo's curves. Red, green and
+// blue are usually one curve, and share its tables.
 func newTransfer(curves [3]icc.Curve) *transfer {
 	t := &transfer{}
 	for c, curve := range curves {
-		if same := sameAs(curves[:c], curve); same >= 0 {
-			t.toLinear[c], t.toCode[c] = t.toLinear[same], t.toCode[same]
-			continue
-		}
 		lin := make([]float32, 65536)
 		for i := range lin {
 			lin[i] = float32(curve.Linear(float64(i) / 65535))
+		}
+		// A curve the same as one before it, at every 16-bit value, shares
+		// that one's tables.
+		if same := slices.IndexFunc(t.toLinear[:c], func(l []float32) bool { return slices.Equal(l, lin) }); same >= 0 {
+			t.toLinear[c], t.toCode[c] = t.toLinear[same], t.toCode[same]
+			continue
 		}
 		t.toLinear[c] = lin
 		// The light of each 8-bit value, on the square-root scale, made
@@ -73,21 +74,6 @@ func newTransfer(curves [3]icc.Curve) *transfer {
 		t.toCode[c] = code
 	}
 	return t
-}
-
-// sameAs is the index of a curve among those given that is the same as
-// c, at every 8-bit value and between; -1 if none is.
-func sameAs(curves []icc.Curve, c icc.Curve) int {
-	for i, d := range curves {
-		same := true
-		for v := 0; v <= 1024 && same; v++ {
-			same = d.Linear(float64(v)/1024) == c.Linear(float64(v)/1024)
-		}
-		if same {
-			return i
-		}
-	}
-	return -1
 }
 
 // encode is the 8-bit value of light v in channel c.
@@ -196,25 +182,6 @@ func shownSize(o, w, h int) (int, int) {
 		return h, w
 	}
 	return w, h
-}
-
-// fromImage takes an image's pixels into linear light, through t, each
-// put where it is shown at orientation o: one pass, one frame.
-func fromImage(img image.Image, t *transfer, o int) *frame {
-	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
-	fw, fh := shownSize(o, w, h)
-	f := newFrame(fw, fh)
-	at := sampler(img)
-	for y := range h {
-		for x := range w {
-			r, g, bl := at(x, y)
-			nx, ny := shown(o, w, h, x, y)
-			i := (ny*fw + nx) * 3
-			f.px[i], f.px[i+1], f.px[i+2] = t.toLinear[0][r], t.toLinear[1][g], t.toLinear[2][bl]
-		}
-	}
-	return f
 }
 
 // toRGBA encodes f back through t, to 8 bits a channel.

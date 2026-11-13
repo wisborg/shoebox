@@ -203,3 +203,47 @@ func TestMake(t *testing.T) {
 		}
 	}
 }
+
+// A cICP's spaces, as worked out from their chromaticities, are those the
+// spaces' own profiles give, as near as profiles write them.
+func TestCICPIsAsTheProfilesAre(t *testing.T) {
+	for _, c := range []struct {
+		file                string
+		primaries, transfer byte
+	}{
+		{"sRGB Profile.icc", 1, 13},
+		{"Display P3.icc", 12, 13},
+		{"ITU-709.icc", 1, 1},
+		{"ITU-2020.icc", 9, 14},
+	} {
+		b, err := os.ReadFile("/System/Library/ColorSync/Profiles/" + c.file)
+		if err != nil {
+			t.Skip("no macOS profiles here")
+		}
+		p, _ := Parse(b)
+		colorants, _ := p.Colorants()
+		curves, _ := p.Simple()
+		want, curve, ok := CICP(c.primaries, c.transfer)
+		if !ok || !Same(colorants, curves, want, curve) {
+			t.Errorf("%s: not the space of cICP %d/%d", c.file, c.primaries, c.transfer)
+		}
+	}
+	if _, _, ok := CICP(9, 16); ok {
+		t.Error("PQ taken for a space Shoebox knows")
+	}
+}
+
+// A space made of a cICP's colorants and curve is read back as that space.
+func TestMakeOf(t *testing.T) {
+	colorants, curve, _ := CICP(9, 14)
+	b, err := MakeOf(colorants, curve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := Parse(b)
+	c, _ := p.Colorants()
+	cs, ok := p.Simple()
+	if !ok || !Same(c, cs, colorants, curve) {
+		t.Error("made, and read back otherwise")
+	}
+}
