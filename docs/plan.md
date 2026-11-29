@@ -267,9 +267,10 @@ For each photo:
    colour, that is -- what renditions carry is a profile written anew from its primaries and
    curves alone, named only by its space, since a profile's header can name the device, its
    maker and a date, and its tags' bytes can tell their writer apart or carry data in a
-   curve's low bits. A known space is written as its own standard profile, so that one space
-   is served alike whoever wrote it; another has its primaries rounded and any curve of no
-   known form drawn anew.
+   curve's low bits. Known primaries and known curves are written as their own standard
+   values, so that one space is served alike whoever wrote it; other primaries are rounded,
+   and a curve of no known form is not served at all: the rendition is encoded anew, from
+   linear light, by sRGB's curve.
    A lookup-table profile (ICC v4, as on every iPhone photo checked in phase 0) is converted
    to Display P3 at import, keeping the colours and replacing the profile: browsers and our
    resampler both need the simple kind. Renditions carry the resulting profile; resizing is

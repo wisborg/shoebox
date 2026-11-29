@@ -792,31 +792,36 @@ func TestProcessStopsWhenCancelled(t *testing.T) {
 	img := marked(300, 200)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, _, err := decode(ctx, img, srgb, 1, nil, true, 300, 200); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := decode(ctx, img, reading{in: srgb, o: 1, w: 300, h: 200}); !errors.Is(err, context.Canceled) {
 		t.Errorf("decode, cancelled: %v", err)
 	}
-	path := writeJPEG(t, t.TempDir(), "p.jpg", img, 0, nil)
-	// Once for decoding its 200 rows; cancelled by the first rendition.
-	if _, err := Process(&cancelsAfter{t.Context(), 1}, path); !errors.Is(err, context.Canceled) {
+	// 4000 wide, so made into six renditions, the widest of them as it is
+	// read: twice asked as its 300 rows are read, at the first and the
+	// 257th; cancelled before the first rendition is made of the frame.
+	path := writeJPEG(t, t.TempDir(), "p.jpg", marked(4000, 300), 0, nil)
+	if _, err := Process(&cancelsAfter{t.Context(), 2}, path); !errors.Is(err, context.Canceled) {
 		t.Errorf("Process, cancelled: %v", err)
 	}
 }
 
-// Resizing as the photo is decoded is resizing the whole photo decoded,
-// to the bit; and its hash is of the photo, whatever size it is made to.
+// Resizing as the photo is decoded, across and down or either alone, is
+// resizing the whole photo decoded, to the bit; and its hash is of the
+// photo, whatever size it is made to.
 func TestDecodeResizesAsItGoes(t *testing.T) {
 	img := marked(300, 200)
-	whole := fromImage(img, srgb, 6).resize(70, 101)
-	f, hash, err := decode(t.Context(), img, srgb, 6, nil, true, 70, 101)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.w != whole.w || f.h != whole.h || !slices.Equal(f.px, whole.px) {
-		t.Error("resized as it was decoded, it differs from the whole resized")
-	}
-	_, full, _ := decode(t.Context(), img, srgb, 6, nil, true, 200, 300)
-	if hash != full {
-		t.Error("the hash depends on the size made")
+	_, _, full, _ := decode(t.Context(), img, reading{in: srgb, o: 6, w: 200, h: 300})
+	for _, size := range [][2]int{{70, 101}, {70, 300}, {200, 101}} {
+		want := fromImage(img, srgb, 6).resize(size[0], size[1])
+		f, _, hash, err := decode(t.Context(), img, reading{in: srgb, o: 6, w: size[0], h: size[1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.w != want.w || f.h != want.h || !slices.Equal(f.px, want.px) {
+			t.Errorf("%v: resized as it was decoded, it differs from the whole resized", size)
+		}
+		if hash != full {
+			t.Errorf("%v: the hash depends on the size made", size)
+		}
 	}
 }
 
@@ -1207,22 +1212,23 @@ func TestAGreyIsItsCurve(t *testing.T) {
 // A photo at its own size, encoded straight from its values, is what it
 // would be taken whole into linear light and encoded, to the bit, and
 // hashes alike.
-func TestAsShownIsDecodedAndEncoded(t *testing.T) {
+func TestTheWholeIsDecodedAndEncoded(t *testing.T) {
 	img := marked(300, 200)
 	p, _ := icc.Parse(simpleProfile(t))
 	c, ok := colourOf(p, false, stated{})
 	if !ok {
 		t.Fatal("not read")
 	}
-	got, hash, err := asShown(t.Context(), img, c.in, c.out, 6, c.key)
+	f, _, want, err := decode(t.Context(), img, reading{in: c.in, o: 6, key: c.key, w: 200, h: 300})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, want, err := decode(t.Context(), img, c.in, 6, c.key, true, 200, 300)
+	// Encoded whole as the next size down is made of it, in one pass.
+	_, got, hash, err := decode(t.Context(), img, reading{in: c.in, o: 6, key: c.key, w: 140, h: 210, whole: c.out})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(got.Pix, f.toRGBA(c.out).Pix) || hash != want {
+	if !slices.Equal(got.(*image.RGBA).Pix, f.toRGBA(c.out).Pix) || hash != want {
 		t.Error("encoded straight from its values, it differs")
 	}
 }
@@ -1279,15 +1285,14 @@ func TestAPhotoAtItsOwnSizeIsNotHeldInLinearLight(t *testing.T) {
 }
 
 // Each channel is encoded by its own curve, straight from its values.
-func TestAsShownTakesEachChannelByItsOwn(t *testing.T) {
+func TestTheWholeTakesEachChannelByItsOwn(t *testing.T) {
 	img := marked(64, 48)
 	tr := newTransfer([3]icc.Curve{icc.Gamma(1), icc.SRGBCurve{}, icc.Gamma(2.2)})
-	got, _, err := asShown(t.Context(), img, tr, srgb, 1, nil)
+	f, got, _, err := decode(t.Context(), img, reading{in: tr, o: 1, w: 64, h: 48, whole: srgb})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, _, _ := decode(t.Context(), img, tr, 1, nil, true, 64, 48)
-	if !slices.Equal(got.Pix, f.toRGBA(srgb).Pix) {
+	if !slices.Equal(got.(*image.RGBA).Pix, f.toRGBA(srgb).Pix) {
 		t.Error("a channel encoded by another's curve")
 	}
 }
@@ -1309,5 +1314,88 @@ func TestEncodedByTheServedCurve(t *testing.T) {
 	}
 	if &c.out.toCode[0][0] != &srgb.toCode[0][0] || &c.in.toCode[0][0] == &srgb.toCode[0][0] {
 		t.Error("not read by its own curve and encoded by the served one")
+	}
+}
+
+// A grey photo served as sRGB is made into grey renditions, of one
+// component, the one at its own size as well as those made smaller, and
+// the same grey; one with an RGB profile applied keeps three.
+func TestGreyRenditionsAreGrey(t *testing.T) {
+	dir := t.TempDir()
+	for _, size := range [][2]int{{300, 200}, {4000, 100}} {
+		grey := image.NewGray(image.Rect(0, 0, size[0], size[1]))
+		for i := range grey.Pix {
+			grey.Pix[i] = 90
+		}
+		r, err := Process(t.Context(), writeJPEG(t, dir, "g.jpg", grey, 0, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rend := range r.Renditions {
+			img, err := jpeg.Decode(bytes.NewReader(rend.JPEG))
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, ok := img.(*image.Gray)
+			if !ok {
+				t.Errorf("%v, %d wide: a %T", size, rend.Width, img)
+				continue
+			}
+			if v := g.GrayAt(g.Rect.Dx()/2, g.Rect.Dy()/2).Y; v < 88 || v > 92 {
+				t.Errorf("%v, %d wide: grey 90 came out as %d", size, rend.Width, v)
+			}
+		}
+	}
+	colorants, curve, _ := icc.CICP(1, 8)
+	served, _ := icc.Served(colorants, [3]icc.Curve{curve, curve, curve})
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	r, err := Process(t.Context(), writeJPEG(t, dir, "rgb.jpg", grey, 0, served.Profile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img, _ := jpeg.Decode(bytes.NewReader(r.Renditions[0].JPEG)); img == nil || img.ColorModel() == color.GrayModel {
+		t.Error("a grey photo in an RGB profile made grey, which the profile is not of")
+	}
+}
+
+// A JPEG whose header Go reads, but whose coding it refuses only as it
+// decodes (a DC coefficient past its range), is the system's to read too:
+// sips is asked, on a Mac; elsewhere it is refused, saying why.
+func TestAJPEGGoRefusesAsItDecodes(t *testing.T) {
+	b := greyJPEG(8, 16, 16, func(bx, by int) int { return 100 }, true)
+	if _, err := jpeg.DecodeConfig(bytes.NewReader(b)); err != nil {
+		t.Fatalf("its header not read: %v", err)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(b)); err == nil {
+		t.Fatal("Go decodes it")
+	}
+	path := filepath.Join(t.TempDir(), "odd.jpg")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runs := watchSips(t)
+	_, err := Process(t.Context(), path)
+	if runtime.GOOS != "darwin" {
+		if err == nil || !strings.Contains(err.Error(), "only macOS's sips") {
+			t.Errorf("refused saying otherwise: %v", err)
+		}
+		return
+	}
+	if runs() == 0 {
+		t.Errorf("sips not asked: %v", err)
+	}
+}
+
+// A photo tagged sRGB is read as one untagged is, by sRGB's own curve, not
+// by its profile's way of writing it.
+func TestSRGBTaggedIsReadAsSRGB(t *testing.T) {
+	b, err := os.ReadFile("/System/Library/ColorSync/Profiles/sRGB Profile.icc")
+	if err != nil {
+		t.Skip("needs macOS's sRGB profile")
+	}
+	p, _ := icc.Parse(b)
+	c, ok := colourOf(p, false, stated{})
+	if !ok || c.in != srgb || c.key != nil {
+		t.Error("an sRGB profile not read as sRGB")
 	}
 }

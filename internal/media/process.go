@@ -92,7 +92,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	pw, ph := shownSize(p.o, b.Dx(), b.Dy())
 	ladder := sizes(pw, ph)
 	r := &Result{Width: pw, Height: ph, Profile: p.rebuilt, Space: p.space}
-	add := func(img *image.RGBA) error {
+	add := func(img image.Image) error {
 		var b bytes.Buffer
 		if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: quality}); err != nil {
 			return err
@@ -104,42 +104,37 @@ func Process(ctx context.Context, path string) (*Result, error) {
 				return err
 			}
 		}
-		r.Renditions = append(r.Renditions, Rendition{img.Rect.Dx(), img.Rect.Dy(), data})
+		r.Renditions = append(r.Renditions, Rendition{img.Bounds().Dx(), img.Bounds().Dy(), data})
 		return nil
 	}
 
-	// The photo is never held whole in linear light. The widest rendition
-	// is made as it is decoded, a row at a time; or, if that is the photo
-	// at its own size, encoded straight from its values (asShown), and the
-	// next made so, from the photo, after it.
+	// The photo is read once, and never held whole in linear light: the
+	// widest rendition is made as it is read, a row at a time; or, if that
+	// is the photo at its own size, encoded straight from its values, and
+	// the next made as it is read. If there is no next, the photo itself is
+	// made, at its own size, for the ThumbHash.
 	i := len(ladder) - 1
+	rd := reading{in: p.in, o: p.o, key: p.key}
 	if ladder[i] == [2]int{pw, ph} {
-		img, hash, err := asShown(ctx, p.img, p.in, p.out, p.o, p.key)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		r.PixelHash = hash
-		if err := add(img); err != nil {
-			return nil, err
-		}
+		rd.whole, rd.grey = p.out, p.grey
 		i--
 	}
-	// Made of the photo: the widest yet to make, or, if none is, the photo
-	// itself, which the ThumbHash is made of.
 	next := [2]int{pw, ph}
 	if i >= 0 {
 		next = ladder[i]
 	}
-	// Hashed as it is read, once.
-	hashed := r.PixelHash != ""
-	from, hash, err := decode(ctx, p.img, p.in, p.o, p.key, !hashed, next[0], next[1])
+	rd.w, rd.h = next[0], next[1]
+	from, whole, hash, err := decode(ctx, p.img, rd)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if !hashed {
-		r.PixelHash = hash
-	}
+	r.PixelHash = hash
 	p.img = nil
+	if whole != nil {
+		if err := add(whole); err != nil {
+			return nil, err
+		}
+	}
 
 	// Widest first, each made from the one before it, unsharpened: a
 	// resize of the whole photo costs much the same whatever its width,
@@ -160,7 +155,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		if w != pw {
 			f = f.sharpen(sharpness)
 		}
-		if err := add(f.toRGBA(p.out)); err != nil {
+		if err := add(f.toImage(p.out, p.grey)); err != nil {
 			return nil, err
 		}
 	}

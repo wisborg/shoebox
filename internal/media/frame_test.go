@@ -36,7 +36,7 @@ func shown(o, w, h, x, y int) (int, int) {
 // want it.
 func fromImage(img image.Image, t *transfer, o int) *frame {
 	w, h := shownSize(o, img.Bounds().Dx(), img.Bounds().Dy())
-	f, _, err := decode(context.Background(), img, t, o, nil, true, w, h)
+	f, _, _, err := decode(context.Background(), img, reading{in: t, o: o, w: w, h: h})
 	if err != nil {
 		panic(err)
 	}

@@ -67,7 +67,13 @@ func TestServed(t *testing.T) {
 		a, _ := p.Colorants()
 		was, _ := orig.Simple()
 		o, _ := orig.Colorants()
-		if !Same(a, curves, o, was[0]) || !Same(a, curves, s.Colorants, s.Curves[0]) {
+		// Of its own primaries, and its own curve if that is a known one;
+		// sRGB's if it is not (DCI-P3's gamma of 2.6).
+		want := was[0]
+		if _, known := knownCurve(want); !known {
+			want = SRGBCurve{}
+		}
+		if !Same(a, curves, o, want) || !Same(a, curves, s.Colorants, s.Curves[0]) {
 			t.Errorf("%s: served otherwise than it is", c.file)
 		}
 		if got := Name(a, curves); got != c.name || s.Name != c.name {
@@ -121,42 +127,35 @@ func TestNameNeedsTheCurveToo(t *testing.T) {
 
 // Nothing of a profile's tags' bytes is served: not what is past a tag's
 // value, nor a curve's own points, which can carry data in their low bits
-// -- a curve of no known form is drawn anew -- and two profiles of one
-// known space, written apart, are served alike.
+// -- a curve of no known form is served as sRGB's, whatever its length,
+// 1000 points as well as 4096 -- and two profiles of one known space,
+// written apart, are served alike.
 func TestServedCarriesNothingOfTheOriginal(t *testing.T) {
-	tags := matrixProfile(srgb)
-	tags["rXYZ"] = append(xyz(), "ACME Camera Co."...)
-	// A gamma of 1.6, of no known form, its low four bits a serial number.
-	serial := []byte("SN-0042-7731-ACME-CAMERA-SERIAL")
-	points := make([]uint16, 4096)
-	for i := range points {
-		v := math.Pow(float64(i)/4095, 1.6)
-		points[i] = uint16(math.Round(v*65535))&^15 | uint16(serial[i%len(serial)]&15)
-	}
-	tags["rTRC"] = curv(points...)
-	p, err := Parse(profile("RGB ", tags))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := servedOf(t, p)
-	if bytes.Contains(s.Profile, []byte("ACME")) {
-		t.Error("something past a tag's value was carried across")
-	}
-	q, _ := Parse(s.Profile)
-	r := q.Tags["rTRC"]
-	if len(r) != 12+2*tablePoints {
-		t.Fatalf("a curve of no known form served as %q", r[:12])
-	}
-	low := make([]byte, 0, len(r))
-	for i := 12; i+1 < len(r); i += 2 {
-		low = append(low, r[i+1]&15)
-	}
-	nibbles := make([]byte, len(serial))
-	for i, c := range serial {
-		nibbles[i] = c & 15
-	}
-	if bytes.Contains(low, nibbles) {
-		t.Error("a curve's low bits were carried across")
+	srgbTag, _ := curveTag(SRGBCurve{})
+	for _, n := range []int{1000, 4096} {
+		tags := matrixProfile(srgb)
+		tags["rXYZ"] = append(xyz(), "ACME Camera Co."...)
+		// A gamma of 1.6, of no known form, its low four bits a serial
+		// number.
+		serial := []byte("SN-0042-7731-ACME-CAMERA-SERIAL")
+		points := make([]uint16, n)
+		for i := range points {
+			v := math.Pow(float64(i)/float64(n-1), 1.6)
+			points[i] = uint16(math.Round(v*65535))&^15 | uint16(serial[i%len(serial)]&15)
+		}
+		tags["rTRC"] = curv(points...)
+		p, err := Parse(profile("RGB ", tags))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := servedOf(t, p)
+		if bytes.Contains(s.Profile, []byte("ACME")) {
+			t.Errorf("%d points: something past a tag's value was carried across", n)
+		}
+		q, _ := Parse(s.Profile)
+		if r := q.Tags["rTRC"]; !bytes.Equal(r, srgbTag) {
+			t.Errorf("%d points: a curve of no known form served as %q", n, r[:min(len(r), 12)])
+		}
 	}
 
 	apple, err := os.ReadFile("/System/Library/ColorSync/Profiles/Display P3.icc")
@@ -203,7 +202,19 @@ func TestGrey(t *testing.T) {
 // its name and read as simple.
 func TestServedNamed(t *testing.T) {
 	for _, n := range named {
-		s, err := Served(n.xyz, [3]Curve{n.curve, n.curve, n.curve})
+		var xyz [3][3]float64
+		var curve Curve
+		for _, k := range knownSpaces {
+			if k.name == n.primaries {
+				xyz = k.xyz
+			}
+		}
+		for _, k := range knownCurves {
+			if k.name == n.curve {
+				curve = k.curve
+			}
+		}
+		s, err := Served(xyz, [3]Curve{curve, curve, curve})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -312,6 +323,14 @@ func TestKeyHoldsAKnownSpaceWhateverItsRounding(t *testing.T) {
 	if bytes.Equal(Key(odd, s), Key(SRGBColorants, s)) || bytes.Equal(Key(odd, s), Key(apple, s)) {
 		t.Error("unknown primaries keyed as a known space's")
 	}
+	// Of a curve that makes no named space, the known primaries are still
+	// served as the known space's: one key, one profile.
+	g := [3]Curve{Gamma(2.2), Gamma(2.2), Gamma(2.2)}
+	sa, _ := Served(apple, g)
+	so, _ := Served(other, g)
+	if !bytes.Equal(sa.Key, so.Key) || !bytes.Equal(sa.Profile, so.Profile) || sa.Name != "RGB" {
+		t.Error("Display P3's primaries with gamma 2.2, written two ways, served apart")
+	}
 }
 
 // A grey space is keyed by its curve, however it was written: a gamma of
@@ -359,21 +378,20 @@ func TestFromChromaticities(t *testing.T) {
 	}
 }
 
-// A gamma served keeps the gamma it was given, to far finer than a curv's
-// 1/256: a PNG's gAMA is given to 1/100000.
+// A PNG's gAMA of 1/2.2 is served as Adobe RGB's gamma, which it is; one
+// of 1/2.4, of no known form, as sRGB's curve -- in a profile of a dozen
+// bytes a channel, not a table -- and keyed by its own.
 func TestServedGamma(t *testing.T) {
-	g := 100000 / 45455.0
-	s, err := Served(SRGBColorants, [3]Curve{Gamma(g), Gamma(g), Gamma(g)})
-	if err != nil {
-		t.Fatal(err)
+	g := Gamma(100000 / 45455.0)
+	s, _ := Served(SRGBColorants, [3]Curve{g, g, g})
+	if s.Curves[0] != gamma(563.0/256) {
+		t.Errorf("a gamma of 1/2.2 served as %v", s.Curves[0])
 	}
+	g = Gamma(2.4)
+	s, _ = Served(SRGBColorants, [3]Curve{g, g, g})
 	p, _ := Parse(s.Profile)
-	curves, ok := p.Simple()
-	if !ok {
-		t.Fatal("made, not simple")
-	}
-	if d := math.Abs(curves[0].Linear(0.5) - math.Pow(0.5, g)); d > 1e-5 {
-		t.Errorf("a gamma of %g, made, off by %g at 0.5", g, d)
+	if s.Curves[0] != (SRGBCurve{}) || s.Name != "sRGB" || s.Key == nil || len(p.Tags["rTRC"]) > 40 {
+		t.Errorf("a gamma of 2.4 served as %q, %d bytes, keyed %q", s.Name, len(p.Tags["rTRC"]), s.Key)
 	}
 }
 
@@ -393,14 +411,14 @@ func TestACurveIsComparedWhole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if SameCurve(c, SRGBCurve{}) || Name(SRGBColorants, [3]Curve{c, c, c}) == "sRGB" || GreyKey(c) == nil {
+	if SameCurve(c, SRGBCurve{}) || Key(SRGBColorants, [3]Curve{c, c, c}) == nil || GreyKey(c) == nil {
 		t.Error("a curve that is sRGB's only in part taken for sRGB's")
 	}
 }
 
 // Of primaries no space is known by, a known curve is served as that
-// curve; another, drawn anew, is served as what the profile holds; and
-// primaries that differ by their last bits are served alike.
+// curve, and another as sRGB's, which the profile holds; and primaries
+// that differ by their last bits are served alike, and keyed alike.
 func TestServedOfAnUnknownSpace(t *testing.T) {
 	odd := [3][3]float64{{0.45, 0.24, 0.0151}, {0.35, 0.67, 0.0901}, {0.1601, 0.0801, 0.7201}}
 	c, err := ParseCurve(curv(461)) // a gamma of 1.8
@@ -419,18 +437,15 @@ func TestServedOfAnUnknownSpace(t *testing.T) {
 	s, _ = Served(odd, [3]Curve{g, g, g})
 	p, _ = Parse(s.Profile)
 	held, _ := p.Simple()
-	for i := 0; i <= 64; i++ {
-		v := float64(i) / 64
-		if held[0].Linear(v) != s.Curves[0].Linear(v) {
-			t.Fatalf("served one curve, holding another, at %v", v)
-		}
+	if s.Curves[0] != (SRGBCurve{}) || !SameCurve(held[0], s.Curves[0]) {
+		t.Error("a curve of no known form not served as sRGB's")
 	}
 	nudged := odd
 	nudged[0][0] += 1.0 / 65536
 	a, _ := Served(odd, [3]Curve{g, g, g})
 	b, _ := Served(nudged, [3]Curve{g, g, g})
-	if !bytes.Equal(a.Profile, b.Profile) {
-		t.Error("primaries a last bit apart served apart")
+	if !bytes.Equal(a.Profile, b.Profile) || !bytes.Equal(a.Key, b.Key) {
+		t.Error("primaries a last bit apart served, or keyed, apart")
 	}
 }
 
@@ -440,5 +455,25 @@ func TestOneTableIsReadOnce(t *testing.T) {
 	curves, ok := p.Simple()
 	if !ok || curves[0] != curves[1] || curves[1] != curves[2] {
 		t.Error("one table's bytes read as three curves")
+	}
+}
+
+// A table that falls a little at each point, less than the tolerance from
+// one to the next, but far in all, and rises again between two of the
+// steps the whole curve is checked at, is refused: each point is held to
+// the highest before it.
+func TestATableThatFallsSlowlyIsRefused(t *testing.T) {
+	points := make([]uint16, 65536)
+	for i := range points {
+		v := float64(i) / 65535
+		// Between the steps at 64*500 and 64*501: thirty points down, by
+		// 0.0008 each, then thirty back up.
+		if d := i - 64*500 - 1; d >= 0 && d < 61 {
+			v -= 0.0008 * float64(min(d+1, 61-d))
+		}
+		points[i] = uint16(math.Round(v * 65535))
+	}
+	if _, err := ParseCurve(curv(points...)); err == nil {
+		t.Error("a table that falls slowly taken")
 	}
 }

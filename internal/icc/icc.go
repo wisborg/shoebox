@@ -149,13 +149,17 @@ func ParseCurve(d []byte) (Curve, error) {
 			c = gamma(g)
 		default:
 			t := &table{v: make([]float64, n)}
+			top := 0.0
 			for i := range t.v {
 				t.v[i] = float64(binary.BigEndian.Uint16(d[12+2*i:])) / 65535
 				// Checked at the table's own points, not only at the
-				// steps below: a dip between them would be missed.
-				if i > 0 && t.v[i] < t.v[i-1]-fallTolerance {
+				// steps below, which a dip between them would pass; and
+				// against the highest point yet, not the one before, which
+				// a slow fall, a little at each point, would pass.
+				if t.v[i] < top-fallTolerance {
 					return nil, errors.New("icc: a curve table that falls")
 				}
+				top = max(top, t.v[i])
 			}
 			c = t
 		}
@@ -210,8 +214,8 @@ func (p *Profile) Readable() bool {
 	return ok
 }
 
-// fallTolerance is the most of the light a curve may fall by, between two
-// neighbouring points, and still be taken.
+// fallTolerance is the most of the light a curve may fall by, below the
+// highest it has been, and still be taken.
 const fallTolerance = 1e-3
 
 // Grey returns a grey profile's tone curve (kTRC), if it is one of a tone

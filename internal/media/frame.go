@@ -170,6 +170,20 @@ func shownSize(o, w, h int) (int, int) {
 	return w, h
 }
 
+// toImage encodes f back through t, to 8 bits a channel: as grey, one
+// channel, if grey -- a photo all of whose channels are alike, which a JPEG
+// then holds as one component, not three -- or as RGB.
+func (f *frame) toImage(t *transfer, grey bool) image.Image {
+	if !grey {
+		return f.toRGBA(t)
+	}
+	img := image.NewGray(image.Rect(0, 0, f.w, f.h))
+	for i := range f.w * f.h {
+		img.Pix[i] = t.encode(0, f.px[i*3])
+	}
+	return img
+}
+
 // toRGBA encodes f back through t, to 8 bits a channel.
 func (f *frame) toRGBA(t *transfer) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, f.w, f.h))
