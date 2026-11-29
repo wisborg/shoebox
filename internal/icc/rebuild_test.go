@@ -387,6 +387,7 @@ func TestFromChromaticities(t *testing.T) {
 		"past 1":              {{0.3127, 0.329}, {0.8, 0.33}, {0.3, 0.6}, {0.15, 0.06}},
 		"an x below 0":        {{0.3127, 0.329}, {0.64, 0.33}, {-0.1, 0.6}, {0.15, 0.06}},
 		"primaries in a line": {{0.3127, 0.329}, {0.64, 0.33}, {0.64, 0.33}, {0.15, 0.06}},
+		"a white outside":     {{0.15, 0.60}, {0.64, 0.33}, {0.3, 0.6}, {0.15, 0.06}},
 	} {
 		if _, ok := FromChromaticities(ch[0], ch[1], ch[2], ch[3]); ok {
 			t.Errorf("%s: taken", name)
@@ -432,9 +433,10 @@ func TestACurveIsComparedWhole(t *testing.T) {
 	}
 }
 
-// Of primaries no space is known by, a known curve is served as that
-// curve, and another as sRGB's, which the profile holds; and primaries
-// that differ by their last bits are served alike, and keyed alike.
+// Of primaries no space is known by, converted into BT.2020's, any curve
+// -- a known one, as gamma 1.8, or of no known form -- is served as
+// sRGB's, which the profile holds; and primaries that differ by their
+// last bits are served alike, and keyed alike.
 func TestServedOfAnUnknownSpace(t *testing.T) {
 	odd := [3][3]float64{{0.45, 0.24, 0.0151}, {0.35, 0.67, 0.0901}, {0.1601, 0.0801, 0.7201}}
 	c, err := ParseCurve(curv(461)) // a gamma of 1.8
@@ -445,9 +447,10 @@ func TestServedOfAnUnknownSpace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srgbTag, _ := curveTag(SRGBCurve{})
 	p, _ := Parse(s.Profile)
-	if string(p.Tags["rTRC"][:4]) != "para" {
-		t.Errorf("a gamma of 1.8 served as %q", p.Tags["rTRC"][:4])
+	if !s.Converted || s.Curves[0] != (SRGBCurve{}) || !bytes.Equal(p.Tags["rTRC"], srgbTag) {
+		t.Errorf("a gamma of 1.8, converted, served as %q", p.Tags["rTRC"][:4])
 	}
 	g := Gamma(1.6)
 	s, _ = Served(odd, [3]Curve{g, g, g})

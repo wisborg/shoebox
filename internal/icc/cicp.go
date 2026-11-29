@@ -109,8 +109,8 @@ func Gamma(g float64) Curve { return gamma(g) }
 // FromChromaticities is the D50 colorants of primaries -- red, green and
 // blue -- under a white point, given as CIE xy, as a PNG's cHRM gives
 // them; false if they make no space a photo can be in: a y of 0 or less,
-// an x below 0, an x and y past 1, or primaries in a line, or so nearly
-// that the light of each is past all reason.
+// an x below 0, an x and y past 1, primaries in a line, or so nearly that
+// the light of each is past all reason, or a white outside them.
 func FromChromaticities(white, red, green, blue [2]float64) ([3][3]float64, bool) {
 	for _, p := range [][2]float64{white, red, green, blue} {
 		if p[1] <= 0 || p[0] < 0 || p[0]+p[1] > 1 {
@@ -123,6 +123,11 @@ func FromChromaticities(white, red, green, blue [2]float64) ([3][3]float64, bool
 			if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 10 {
 				return [3][3]float64{}, false
 			}
+		}
+		// A primary of no light, or less than none: a white outside the
+		// primaries' triangle, which no mix of them makes.
+		if row[1] <= 0 {
+			return [3][3]float64{}, false
 		}
 	}
 	return m, true

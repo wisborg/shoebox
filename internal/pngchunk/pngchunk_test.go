@@ -189,3 +189,19 @@ func TestReadKeepsOnlyWhatItReads(t *testing.T) {
 		t.Error("EXIF where there is none")
 	}
 }
+
+// A chunk Read does not read, failing its CRC, is the image decoder's to
+// refuse: what Read keeps still reads. One it keeps is refused.
+func TestOnlyWhatIsReadIsChecked(t *testing.T) {
+	p := with(encoded(t), chunk("tEXt", []byte("a")), chunk("gAMA", []byte{0, 0, 0xb1, 0x8f}))
+	bad := append([]byte{}, p...)
+	text := bytes.Index(bad, []byte("tEXt"))
+	bad[text+4] ^= 1
+	f, err := Read(bad)
+	if err != nil || f.Colour().Gamma != 45455 {
+		t.Errorf("a tEXt failing its CRC lost the gAMA: %v", err)
+	}
+	if _, err := Chunks(bad); err == nil {
+		t.Error("Chunks took a chunk failing its CRC")
+	}
+}

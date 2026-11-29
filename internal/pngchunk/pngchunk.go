@@ -34,7 +34,7 @@ type Chunk struct {
 // decoder, which reads them, checks them as it reads.
 func Chunks(png []byte) ([]Chunk, error) {
 	var chunks []Chunk
-	err := walk(png, func(typ, data []byte) {
+	err := walk(png, func([]byte) bool { return true }, func(typ, data []byte) {
 		chunks = append(chunks, Chunk{string(typ), data})
 	})
 	if err != nil {
@@ -44,9 +44,9 @@ func Chunks(png []byte) ([]Chunk, error) {
 }
 
 // walk hands fn each of a PNG's chunks, its type and its data, in their
-// order, up to and including IEND, checked as Chunks checks them, and
-// keeps none of them.
-func walk(png []byte, fn func(typ, data []byte)) error {
+// order, up to and including IEND, and keeps none of them. The CRC of each
+// chunk checked says it is wanted is checked, but for IDAT's (Chunks).
+func walk(png []byte, checked func(typ []byte) bool, fn func(typ, data []byte)) error {
 	if !bytes.HasPrefix(png, signature) {
 		return errors.New("pngchunk: not a PNG (no signature)")
 	}
@@ -61,7 +61,7 @@ func walk(png []byte, fn func(typ, data []byte)) error {
 		typ := png[at+4 : at+8]
 		data := png[at+8 : at+8+int(n)]
 		crc := binary.BigEndian.Uint32(png[at+8+int(n):])
-		if string(typ) != "IDAT" && crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != crc {
+		if string(typ) != "IDAT" && checked(typ) && crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != crc {
 			return fmt.Errorf("pngchunk: chunk %q fails its CRC", typ)
 		}
 		fn(typ, data)
@@ -72,19 +72,31 @@ func walk(png []byte, fn func(typ, data []byte)) error {
 	}
 }
 
+// kept reports whether Read keeps chunks of this type, and checks them.
+func kept(typ []byte) bool {
+	switch string(typ) {
+	case "iCCP", "cICP", "gAMA", "cHRM", "sRGB", "eXIf", "PLTE":
+		return true
+	}
+	return false
+}
+
 // PNG is a PNG's chunks, read and checked once.
 type PNG struct {
 	chunks []Chunk
 }
 
-// Read reads a PNG's chunks, every one checked (Chunks), keeping only
-// those it is asked for: the colour chunks, eXIf, and the first PLTE and
-// IDAT, where colour chunks stop counting (colourChunk). A PNG of many
-// other chunks costs nothing held.
+// Read reads a PNG's chunks, keeping only those it is asked for: the
+// colour chunks, eXIf, and the first PLTE and IDAT, where colour chunks
+// stop counting (colourChunk). A PNG of many other chunks costs nothing
+// held. The CRCs of those it keeps are checked; of the others, which it
+// does not read, they are the image decoder's to check, so that one of
+// them failing does not lose what these say (as the photo's colour, when
+// the system is to decode it).
 func Read(png []byte) (*PNG, error) {
 	var chunks []Chunk
 	plte, idat := false, false
-	err := walk(png, func(typ, data []byte) {
+	err := walk(png, kept, func(typ, data []byte) {
 		switch string(typ) {
 		case "iCCP", "cICP", "gAMA", "cHRM", "sRGB", "eXIf":
 		case "PLTE":

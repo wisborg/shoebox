@@ -146,24 +146,26 @@ func load(ctx context.Context, path string) (*photo, error) {
 	case "jpeg":
 		return loadJPEG(ctx, b)
 	case "png":
-		return loadPNG(ctx, b, false, false)
+		return loadPNG(ctx, b, false, false, nil)
 	case "heic":
 		// Decoded by the system's own decoder (docs/plan.md, "HEIC, and
 		// Apple Photos").
-		return throughSips(ctx, b, "heic", "a HEIC", false)
+		return throughSips(ctx, b, sipsJob{"heic", "a HEIC", false, nil})
 	}
 	return nil, errors.New("not a photo Shoebox takes: JPEG, PNG or HEIC, by its contents")
 }
 
+// loadJPEG reads a JPEG.
 func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(b))
 	if err != nil {
 		// Coded as Go's decoder does not take -- twelve bits a channel, or
 		// arithmetic coding -- or damaged, which the system's decoder may
 		// still make sense of, as browsers' do: its size asked of sips,
-		// since Go cannot read it, and its colour kept if Go can read by
-		// the profile sips finds (sRGB, if it has none).
-		return throughSips(ctx, b, "jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err), jpegGrey(b))
+		// since Go cannot read it. Its colour is its own, if Go can read
+		// that from its header (jpegColour), or the profile sips finds.
+		grey := jpegGrey(b)
+		return throughSips(ctx, b, sipsJob{"jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err), grey, jpegColour(b, grey)})
 	}
 	if err := checkPixels(cfg.Width, cfg.Height); err != nil {
 		return nil, err
@@ -171,101 +173,122 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 	grey := cfg.ColorModel == color.GrayModel
 	if cfg.ColorModel == color.CMYKModel {
 		// Go would take CMYK into RGB with no regard to ink: the system's.
-		return throughSips(ctx, b, "jpg", "a CMYK JPEG", grey)
+		return throughSips(ctx, b, sipsJob{"jpg", "a CMYK JPEG", grey, nil})
 	}
 	segs, err := jpegseg.Read(b)
 	if err != nil {
-		return throughSips(ctx, b, "jpg", "a JPEG whose segments are not as the format says", grey)
+		return throughSips(ctx, b, sipsJob{"jpg", "a JPEG whose segments are not as the format says", grey, nil})
 	}
 	raw, err := segs.ICC()
 	if err != nil {
 		// A profile that cannot be put together is the system's to make
 		// sense of, as a browser's colour management would, not a reason
 		// to lose the photo.
-		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile cannot be put together", grey)
+		return throughSips(ctx, b, sipsJob{"jpg", "a JPEG whose colour profile cannot be put together", grey, nil})
 	}
-	// An RGB profile on a grey JPEG is applied, as Chrome and Firefox
-	// apply it: each grey value is the same in all three of its channels.
-	p, ok := profileOf(raw, grey, true)
-	var c colour
-	if ok {
-		c, ok = colourOf(p, grey, stated{})
-	}
+	c, ok := jpegProfileColour(raw, grey)
 	if !ok {
-		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile is of lookup tables, or cannot be read", grey)
+		return throughSips(ctx, b, sipsJob{"jpg", "a JPEG whose colour profile is of lookup tables, or cannot be read", grey, nil})
 	}
 	img, err := jpeg.Decode(bytes.NewReader(b))
 	if err != nil {
 		// Coded as Go does not take, or damaged, which shows only past
 		// its header (a DC coefficient past its range, a marker after the
-		// first scan; cut short, a stray marker in its image data).
-		return throughSips(ctx, b, "jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err), grey)
+		// first scan; cut short, a stray marker in its image data): its
+		// pixels sips's, its colour its own.
+		return throughSips(ctx, b, sipsJob{"jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err), grey, &c})
 	}
 	return newPhoto(img, orientation(segs.Exif()), c, grey), nil
+}
+
+// jpegProfileColour is the colour of a JPEG's raw profile, if Go reads by
+// it. An RGB profile on a grey JPEG is applied, as Chrome and Firefox
+// apply it: each grey value is the same in all three of its channels. Not
+// as stored, then: macOS's own decoder, Safari's, passes such a profile
+// over, so the photo's own file would be shown otherwise than its
+// renditions.
+func jpegProfileColour(raw []byte, grey bool) (colour, bool) {
+	p, ok := profileOf(raw, grey, true)
+	if !ok {
+		return colour{}, false
+	}
+	c, ok := colourOf(p, grey, stated{})
+	if ok && grey && p != nil && p.Space == "RGB " {
+		c.asStored = false
+	}
+	return c, ok
+}
+
+// jpegColour is a JPEG's own colour, if Go can read it from its header
+// alone, as it can of one whose image data it cannot decode; nil if not.
+func jpegColour(b []byte, grey bool) *colour {
+	segs, err := jpegseg.Read(b)
+	if err != nil {
+		return nil
+	}
+	raw, err := segs.ICC()
+	if err != nil {
+		return nil
+	}
+	c, ok := jpegProfileColour(raw, grey)
+	if !ok {
+		return nil
+	}
+	return &c
 }
 
 // errSipsColour is sips's PNG coming out in colour Go cannot read.
 var errSipsColour = errors.New("sips gave colour Shoebox cannot read")
 
 // loadPNG reads a PNG. fromSips: it is sips's decoding of a photo, whose
-// colour must be one Go reads by now.
-func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool) (*photo, error) {
+// colour must be one Go reads by now, unless the photo's own is given
+// (own), which it is read in; greySource: that photo is grey.
+func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colour) (*photo, error) {
+	// Grey by its header's colour type (grey, or grey and alpha), not by
+	// the model Go decodes it to.
+	grey := len(b) > 25 && (b[25] == 0 || b[25] == 4)
 	// A PNG Go cannot read -- damaged, a chunk failing its CRC -- is the
 	// system's to make sense of, as browsers' decoders do; sips's own
-	// must be read.
-	damaged := func(err error) (*photo, error) {
+	// must be read. Its colour is its own, if Go can read that.
+	damaged := func(err error, c *colour) (*photo, error) {
 		if fromSips {
 			return nil, fmt.Errorf("sips's PNG: %w", err)
 		}
-		return throughSips(ctx, b, "png", fmt.Sprintf("a PNG Go cannot decode (%v)", err), len(b) > 25 && (b[25] == 0 || b[25] == 4))
+		return throughSips(ctx, b, sipsJob{"png", fmt.Sprintf("a PNG Go cannot decode (%v)", err), grey, c})
 	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(b))
 	if err != nil {
-		return damaged(err)
+		var c *colour
+		if f, err := pngchunk.Read(b); err == nil {
+			if own, ok := pngColour(f, grey); ok {
+				c = &own
+			}
+		}
+		return damaged(err, c)
 	}
 	if err := checkPixels(cfg.Width, cfg.Height); err != nil {
 		return nil, err
 	}
 	f, err := pngchunk.Read(b)
 	if err != nil {
-		return damaged(err)
+		return damaged(err, nil)
 	}
-	// Grey by its header's colour type (grey, or grey and alpha), not by
-	// the model Go decodes it to.
-	grey := b[25] == 0 || b[25] == 4
-	chunks := f.Colour()
 	var c colour
 	ok := true
-	if chunks.CICP != nil {
-		// A cICP comes before any profile: the space it names is the
-		// photo's, whatever its profile says, or whether it can be read
-		// at all (PNG, third edition), as browsers take it.
-		c, ok = colourOf(nil, grey, pngStated(chunks, false, grey))
+	if own != nil {
+		c = *own
 	} else {
-		raw, err := f.ICC()
-		ok = err == nil
-		var p *icc.Profile
-		// An RGB profile on a grey PNG is passed over, which the format
-		// forbids, as libpng passes over it.
-		if ok {
-			p, ok = profileOf(raw, grey, false)
-		}
-		if ok {
-			// Whether it has a profile, used or not: gAMA and cHRM come
-			// after any, and a profile of another space, passed over, does
-			// not let them speak -- browsers show the photo as sRGB.
-			c, ok = colourOf(p, grey, pngStated(chunks, raw != nil, grey))
-		}
+		c, ok = pngColour(f, grey)
 	}
 	if !ok {
 		if fromSips {
 			return nil, errSipsColour
 		}
-		return throughSips(ctx, b, "png", "a PNG whose colour profile is of lookup tables, or cannot be read, or whose cICP, gAMA or cHRM give a space Shoebox does not know (PQ, HLG, limited range, a gamma past all reason, primaries with no gamma)", grey)
+		return throughSips(ctx, b, sipsJob{"png", "a PNG whose colour profile is of lookup tables, or cannot be read, or whose cICP, gAMA or cHRM give a space Shoebox does not know (PQ, HLG, limited range, a gamma past all reason, primaries with no gamma)", grey, nil})
 	}
 	img, err := png.Decode(bytes.NewReader(b))
 	if err != nil {
-		return damaged(err)
+		return damaged(err, &c)
 	}
 	// A photo is opaque, and is served as JPEG, which has no transparency:
 	// what is transparent would show what was under it.
@@ -273,6 +296,31 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool) (*photo, 
 		return nil, errors.New("it has transparency, which a photo has not, and a JPEG cannot keep")
 	}
 	return newPhoto(img, orientation(f.Exif()), c, grey || greySource), nil
+}
+
+// pngColour is the colour a PNG's chunks say it is in, if Go reads by it.
+func pngColour(f *pngchunk.PNG, grey bool) (colour, bool) {
+	chunks := f.Colour()
+	if chunks.CICP != nil {
+		// A cICP comes before any profile: the space it names is the
+		// photo's, whatever its profile says, or whether it can be read
+		// at all (PNG, third edition), as browsers take it.
+		return colourOf(nil, grey, pngStated(chunks, false, grey))
+	}
+	raw, err := f.ICC()
+	if err != nil {
+		return colour{}, false
+	}
+	// An RGB profile on a grey PNG is passed over, which the format
+	// forbids, as libpng passes over it.
+	p, ok := profileOf(raw, grey, false)
+	if !ok {
+		return colour{}, false
+	}
+	// Whether it has a profile, used or not: gAMA and cHRM come after any,
+	// and a profile of another space, passed over, does not let them speak
+	// -- browsers show the photo as sRGB.
+	return colourOf(p, grey, pngStated(chunks, raw != nil, grey))
 }
 
 // jpegGrey reports whether a JPEG is of one component, by its frame
@@ -528,8 +576,9 @@ var sipsSize = regexp.MustCompile(`(?m)^\s*pixel(Width|Height): (\d+)$`)
 // not widened for that. Only on macOS: elsewhere such a photo is refused,
 // with why it is sips's to read (what it is). grey: the photo is grey
 // (jpegGrey, or its PNG header's), and is read so (sipsDecode).
-func throughSips(ctx context.Context, b []byte, ext, what string, grey bool) (*photo, error) {
-	if runtime.GOOS != "darwin" {
+func throughSips(ctx context.Context, b []byte, job sipsJob) (*photo, error) {
+	ext, what, grey := job.ext, job.what, job.grey
+	if !onMac {
 		return nil, fmt.Errorf("%s, which only macOS's sips reads (shoebox import, on a Mac)", what)
 	}
 	dir, err := os.MkdirTemp("", "shoebox-sips-")
@@ -546,6 +595,9 @@ func throughSips(ctx context.Context, b []byte, ext, what string, grey bool) (*p
 	extracted := filepath.Join(dir, "profile.icc")
 	out, first := sips(ctx, "-g", "pixelWidth", "-g", "pixelHeight", "--extractProfile", extracted, in)
 	if first != nil {
+		if ctx.Err() != nil {
+			return nil, first // cancelled, not wanting its profile
+		}
 		// No profile to extract fails the call: its size, then, alone.
 		if out, err = sips(ctx, "-g", "pixelWidth", "-g", "pixelHeight", in); err != nil {
 			return nil, err
@@ -566,17 +618,24 @@ func throughSips(ctx context.Context, b []byte, ext, what string, grey bool) (*p
 	if err := checkPixels(size["Width"], size["Height"]); err != nil {
 		return nil, err
 	}
-	convert := true
+	// Its own colour, if Go knows it, is what its pixels are read in:
+	// sips is asked for its pixels alone, as they are, since what sips
+	// writes of the colour it does not keep (a profile ColorSync refuses,
+	// an RGB profile on grey, a cICP) is not the photo's.
+	convert := job.own == nil
 	if raw, err := readUpTo(extracted, pngchunk.MaxProfile); err == nil && readable(raw) {
 		convert = false
 	}
-	p, err := sipsDecode(ctx, in, filepath.Join(dir, "decoded.png"), convert, grey)
-	if !convert && errors.Is(err, errSipsColour) {
-		// Kept as it was, it came out in colour Go cannot read after all --
-		// a HEIC with a readable profile and an HDR colour box (PQ, HLG),
-		// which sips writes as a cICP Shoebox does not know: converted, it
-		// can be read. Only that: any other failure would fail again.
-		p, err = sipsDecode(ctx, in, filepath.Join(dir, "converted.png"), true, grey)
+	p, err := sipsDecode(ctx, in, filepath.Join(dir, "decoded.png"), convert, grey, job.own)
+	var failed *exec.ExitError
+	if !convert && ctx.Err() == nil && (errors.Is(err, errSipsColour) || errors.As(err, &failed)) {
+		// Kept as it was, it came out in colour Go cannot read after all
+		// -- a HEIC with a readable profile and an HDR colour box (PQ,
+		// HLG), which sips writes as a cICP Shoebox does not know -- or
+		// sips could not write it so (a profile ColorSync refuses):
+		// converted, it can be. Not for what the photo is, which would
+		// fail again (transparency, its size).
+		p, err = sipsDecode(ctx, in, filepath.Join(dir, "converted.png"), true, grey, nil)
 	}
 	if p != nil {
 		// Its values are sips's decoding, converted or not: not what the
@@ -588,11 +647,13 @@ func throughSips(ctx context.Context, b []byte, ext, what string, grey bool) (*p
 
 // sipsDecode decodes in with sips into a PNG at out, converted to Display
 // P3 if convert, and reads it: a grey photo still, if grey, though sips
-// writes it as RGB.
-func sipsDecode(ctx context.Context, in, out string, convert, grey bool) (*photo, error) {
+// writes it as RGB; in the photo's own colour, if own is given, which
+// is so only unconverted.
+func sipsDecode(ctx context.Context, in, out string, convert, grey bool, own *colour) (*photo, error) {
 	args := []string{"-s", "format", "png"}
 	if convert {
-		args = append(args, "-m", displayP3)
+		// Converted, its values are Display P3's, not in its own colour.
+		args, own = append(args, "-m", displayP3), nil
 	}
 	if _, err := sips(ctx, append(args, in, "--out", out)...); err != nil {
 		return nil, err
@@ -601,7 +662,7 @@ func sipsDecode(ctx context.Context, in, out string, convert, grey bool) (*photo
 	if err != nil {
 		return nil, fmt.Errorf("sips's PNG: %w", err)
 	}
-	p, err := loadPNG(ctx, decoded, true, grey)
+	p, err := loadPNG(ctx, decoded, true, grey, own)
 	if convert && errors.Is(err, errSipsColour) {
 		return nil, fmt.Errorf("%w, though Display P3 was asked for", err)
 	}
@@ -617,6 +678,20 @@ const maxSipsPNG = MaxPixels*8 + 1<<20
 // asked of it.
 var sipsPath = "/usr/bin/sips"
 
+// onMac is whether sips is there to be asked. A variable for the tests,
+// which run what is done elsewhere than macOS on a Mac too.
+var onMac = runtime.GOOS == "darwin"
+
+// sipsJob is what throughSips is told of a photo: its file's extension;
+// why it is sips's to read (what); whether it is grey; and its own colour,
+// if Go can read that from its own bytes (own), as it can of a photo sent
+// to sips for its coding alone.
+type sipsJob struct {
+	ext, what string
+	grey      bool
+	own       *colour
+}
+
 // sips runs macOS's sips, and returns what it wrote, or its own words.
 func sips(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, sipsPath, args...)
@@ -624,6 +699,11 @@ func sips(ctx context.Context, args ...string) ([]byte, error) {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
+		// Cancelled, sips is killed, and says so as any failure: the
+		// import was cancelled, not the photo refused.
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("sips: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("sips: %w\n%s", err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	return out, nil

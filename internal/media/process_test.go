@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/icc"
 	"github.com/wisborg/shoebox/internal/jpegseg"
@@ -535,7 +536,7 @@ func TestProcessCICPWithoutAProfile(t *testing.T) {
 	hdr := writePNG(t, dir, "hdr.png", img, 0)
 	withChunk(t, hdr, "cICP", []byte{9, 16, 0, 1})
 	r, err = Process(t.Context(), hdr)
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		if err == nil {
 			t.Error("taken off macOS, where only sips could read it")
 		}
@@ -734,8 +735,8 @@ func TestJPEGsGoCannotDecode(t *testing.T) {
 	}
 	plain, err1 := Process(t.Context(), plainPath)
 	r, err2 := Process(t.Context(), path)
-	if runtime.GOOS != "darwin" {
-		if err1 == nil || err2 == nil || !strings.Contains(err1.Error(), "12 bits") {
+	if !onMac {
+		if err1 == nil || err2 == nil || !strings.Contains(err1.Error(), "only macOS's sips") || !strings.Contains(err1.Error(), "precision") {
 			t.Errorf("taken off macOS, where only sips could read it, or refused saying otherwise: %v", err1)
 		}
 		return
@@ -767,7 +768,7 @@ func TestJPEGsGoCannotDecode(t *testing.T) {
 // transparency -- is not said to have failed though Display P3 was asked
 // for; a HEIC so is not decoded a second time, converted.
 func TestASipsFailureIsTold(t *testing.T) {
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		t.Skip("HEIC is decoded by macOS's sips")
 	}
 	dir := t.TempDir()
@@ -1011,7 +1012,7 @@ func TestCheckPixels(t *testing.T) {
 // On a Mac: a HEIC in BT.709, a profile Go reads, which sips writes into
 // its PNG with a cICP of BT.709's that agrees, is kept in BT.709.
 func TestProcessHEICInBT709(t *testing.T) {
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		t.Skip("HEIC is decoded by macOS's sips")
 	}
 	dir := t.TempDir()
@@ -1071,7 +1072,7 @@ func TestProcessRefuses(t *testing.T) {
 
 // On a Mac: a HEIC, made here by sips, decoded by it again.
 func TestProcessHEIC(t *testing.T) {
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		t.Skip("HEIC is decoded by macOS's sips")
 	}
 	dir := t.TempDir()
@@ -1096,7 +1097,7 @@ func TestProcessHEIC(t *testing.T) {
 // On a Mac: a HEIC already in sRGB stays sRGB: converting it to the wider
 // space at 8 bits would only invite banding.
 func TestProcessKeepsAHEICsSimpleProfile(t *testing.T) {
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		t.Skip("HEIC is decoded by macOS's sips")
 	}
 	dir := t.TempDir()
@@ -1166,7 +1167,7 @@ func TestProcessKeepsROMM(t *testing.T) {
 // On a Mac: a JPEG whose profile is lookup tables is converted by sips to
 // Display P3, which its renditions then carry.
 func TestProcessConvertsAProfileThatIsNotSimple(t *testing.T) {
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		t.Skip("needs macOS's sips")
 	}
 	lut := lutProfile(t)
@@ -1417,7 +1418,7 @@ func TestAJPEGGoRefusesAsItDecodes(t *testing.T) {
 	}
 	runs := watchSips(t)
 	_, err := Process(t.Context(), path)
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		if err == nil || !strings.Contains(err.Error(), "only macOS's sips") {
 			t.Errorf("refused saying otherwise: %v", err)
 		}
@@ -1532,7 +1533,7 @@ func TestADamagedPhotoIsTheSystemsToRead(t *testing.T) {
 	for _, path := range []string{cut, png} {
 		runs := watchSips(t)
 		r, err := Process(t.Context(), path)
-		if runtime.GOOS != "darwin" {
+		if !onMac {
 			if err == nil || !strings.Contains(err.Error(), "only macOS's sips") || !strings.Contains(err.Error(), "cannot decode") {
 				t.Errorf("%s: refused saying otherwise: %v", filepath.Base(path), err)
 			}
@@ -1584,7 +1585,7 @@ func TestAsStored(t *testing.T) {
 // A photo sips decoded is not as stored, converted or not: its values are
 // sips's, not its file's.
 func TestThroughSipsIsNotAsStored(t *testing.T) {
-	if runtime.GOOS != "darwin" {
+	if !onMac {
 		t.Skip("only macOS's sips decodes such a photo")
 	}
 	dir := t.TempDir()
@@ -1803,4 +1804,153 @@ func writtenJPEG(t *testing.T, img image.Image) []byte {
 		t.Fatal(err)
 	}
 	return b.Bytes()
+}
+
+// TestMain runs the tests as elsewhere than macOS, where sips is not, if
+// SHOEBOX_TEST_OFF_MAC is 1: so that what is refused there, and why, is
+// tested on a Mac too (the gates run it so).
+func TestMain(m *testing.M) {
+	if os.Getenv("SHOEBOX_TEST_OFF_MAC") == "1" {
+		onMac = false
+	}
+	os.Exit(m.Run())
+}
+
+// cut is the file at path cut to two thirds of its bytes, written beside
+// it.
+func cut(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := path + ".cut" + filepath.Ext(path)
+	must(t, os.WriteFile(out, b[:len(b)*2/3], 0o644))
+	return out
+}
+
+// A photo sent to sips for its coding alone -- damaged -- whose colour Go
+// reads from its own bytes is read in that colour, with sips's pixels: not
+// in what sips writes of a colour it does not keep (an RGB profile on a
+// grey JPEG, which it passes over; a grey profile ColorSync refuses, which
+// it replaces; a cICP, which it does not write).
+func TestThroughSipsAPhotoKeepsItsOwnColour(t *testing.T) {
+	if !onMac {
+		t.Skip("only macOS's sips decodes a damaged photo")
+	}
+	romm, err := os.ReadFile("/System/Library/ColorSync/Profiles/ROMM RGB.icc")
+	if err != nil {
+		t.Skip("needs macOS's ROMM RGB profile")
+	}
+	dir := t.TempDir()
+	grey := func(v uint8) *image.Gray {
+		g := image.NewGray(image.Rect(0, 0, 400, 300))
+		for i := range g.Pix {
+			g.Pix[i] = v
+		}
+		return g
+	}
+	top := func(r *Result) color.RGBA {
+		img, err := jpeg.Decode(bytes.NewReader(r.Renditions[0].JPEG))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return color.RGBAModel.Convert(img.At(img.Bounds().Dx()/2, 2)).(color.RGBA)
+	}
+	for name, c := range map[string]struct {
+		path  string
+		space string
+		want  uint8 // the top row's red, as served
+	}{
+		"grey in ROMM RGB": {cut(t, writeJPEG(t, dir, "romm.jpg", grey(100), 0, romm)), "ROMM RGB", 0},
+		"grey, linear":     {cut(t, writeJPEG(t, dir, "lin.jpg", grey(105), 0, greyProfile(256))), "sRGB", 171},
+	} {
+		whole := strings.TrimSuffix(c.path, ".cut.jpg")
+		want, err := Process(t.Context(), whole)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := Process(t.Context(), c.path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if r.Space != c.space || r.Space != want.Space {
+			t.Errorf("%s: served in %q, whole in %q, want %q", name, r.Space, want.Space, c.space)
+		}
+		got, w := top(r), top(want)
+		if d := int(got.R) - int(w.R); d < -3 || d > 3 {
+			t.Errorf("%s: its top row came out as %v, whole as %v", name, got, w)
+		}
+		if c.want != 0 && (int(got.R) < int(c.want)-4 || int(got.R) > int(c.want)+4) {
+			t.Errorf("%s: %d, want about %d", name, got.R, c.want)
+		}
+	}
+	// A PNG of a cICP of BT.2020, one of whose chunks fails its CRC.
+	png := writePNG(t, dir, "bt2020.png", marked(400, 300), 0)
+	withChunk(t, png, "tEXt", []byte("Comment\x00hello"))
+	withChunk(t, png, "cICP", []byte{9, 1, 0, 1})
+	b, err := os.ReadFile(png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := bytes.Index(b, []byte("tEXt"))
+	b[text+4] ^= 1 // its data, after its CRC was made
+	must(t, os.WriteFile(png, b, 0o644))
+	r, err := Process(t.Context(), png)
+	if err != nil || r.Space != "BT.2020" {
+		t.Errorf("a damaged BT.2020 PNG served in %q: %v", r.Space, err)
+	}
+}
+
+// A grey JPEG with an RGB profile, applied (as Chrome and Firefox apply
+// it), is not as stored: macOS's own decoder passes the profile over, so
+// its file would be shown otherwise than its renditions.
+func TestAGreyInAnRGBProfileIsNotAsStored(t *testing.T) {
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	r, err := Process(t.Context(), writeJPEG(t, t.TempDir(), "g.jpg", grey, 0, simpleProfile(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Space != "Display P3" || r.AsStored {
+		t.Errorf("a grey JPEG in an RGB profile: %q, as stored %v", r.Space, r.AsStored)
+	}
+}
+
+// A photo sips cannot write as it is, but can converted -- a 12-bit grey
+// JPEG of a grey profile ColorSync refuses -- is imported, converted.
+func TestThroughSipsWhatFailsAsItIsIsConverted(t *testing.T) {
+	if !onMac {
+		t.Skip("only macOS's sips decodes a 12-bit JPEG")
+	}
+	b := twelveBitJPEG(48, 32, func(bx, by int) int { return 1000 + 300*bx })
+	var err error
+	if b, err = jpegseg.WithICC(b, greyProfile(256)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "g.jpg")
+	must(t, os.WriteFile(path, b, 0o644))
+	if _, err := Process(t.Context(), path); err != nil {
+		t.Errorf("refused: %v", err)
+	}
+}
+
+// An import cancelled while sips decodes says it was cancelled, not that
+// sips was killed.
+func TestCancelledInSipsIsCancelled(t *testing.T) {
+	if !onMac {
+		t.Skip("sips is run only on macOS")
+	}
+	dir := t.TempDir()
+	slow := filepath.Join(dir, "sips")
+	must(t, os.WriteFile(slow, []byte("#!/bin/sh\nsleep 10\n"), 0o755))
+	old := sipsPath
+	sipsPath = slow
+	t.Cleanup(func() { sipsPath = old })
+	heic := filepath.Join(dir, "p.heic")
+	must(t, os.WriteFile(heic, append([]byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"), make([]byte, 64)...), 0o644))
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := Process(ctx, heic); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("cancelled in sips: %v", err)
+	}
 }

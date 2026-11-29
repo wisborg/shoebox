@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -222,6 +223,14 @@ func cmdGates(ctx context.Context, args []string) error {
 		{"go mod verify", func() error { return eachModule(ctx, "go", "mod", "verify") }},
 		{"go vet", func() error { return eachModule(ctx, "go", "vet", "./...") }},
 		{"go test", func() error { return eachModule(ctx, "go", "test", "./...") }},
+		// On a Mac, the media tests again as if elsewhere, where sips is
+		// not: so what is refused there, and why, is tested here too.
+		{"test off mac", func() error {
+			if runtime.GOOS != "darwin" {
+				return fmt.Errorf("%w: off macOS already, which go test ran", errSkipped)
+			}
+			return inModuleWith(ctx, ".", []string{"SHOEBOX_TEST_OFF_MAC=1"}, "go", "test", "-count=1", "./internal/media")
+		}},
 		// govulncheck is a tool of the tools module, run there and pointed
 		// at each module in turn (-C), each in its own graph.
 		{"govulncheck", func() error {
@@ -373,9 +382,14 @@ func sameToolchain() error {
 // graph (GOWORK=off): the versions the server is checked with are those
 // a release of it links, not ones chosen together with the tools'.
 func inModule(ctx context.Context, dir, name string, args ...string) error {
+	return inModuleWith(ctx, dir, nil, name, args...)
+}
+
+// inModuleWith is inModule, with env added to the command's environment.
+func inModuleWith(ctx context.Context, dir string, env []string, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	cmd.Env = append(append(os.Environ(), "GOWORK=off"), env...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s (in %s): %w", strings.Join(append([]string{name}, args...), " "), dir, err)
