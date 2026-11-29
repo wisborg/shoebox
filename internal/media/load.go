@@ -66,6 +66,10 @@ func newPhoto(img image.Image, o int, c colour, grey bool) *photo {
 	return &photo{img, o, c, grey && one && c.rebuilt == nil}
 }
 
+// maxFtyp is the most bytes an ftyp box is taken to be: past any real
+// one's few brands by far.
+const maxFtyp = 4096
+
 // heicBrands are the HEIF brands of an HEVC-coded image (or sequence of
 // them): HEIC. mif1 and msf1 say only "HEIF", which an AVIF is too.
 var heicBrands = []string{"heic", "heix", "heim", "heis", "hevc", "hevx"}
@@ -80,25 +84,55 @@ func kind(b []byte) string {
 	case bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")):
 		return "png"
 	case len(b) >= 16 && string(b[4:8]) == "ftyp":
+		// No ftyp is longer than a few brands: a box of more is no HEIC's.
 		size := int(binary.BigEndian.Uint32(b))
-		if size < 16 || size > len(b) || size%4 != 0 {
+		if size < 16 || size > min(len(b), maxFtyp) || size%4 != 0 {
 			return ""
 		}
-		// The major brand, the minor version, then the compatible brands.
-		brands := []string{string(b[8:12])}
+		// The major brand, the minor version, then the compatible brands,
+		// each looked at where it is.
+		brand := func(at int) string { return string(b[at : at+4]) }
+		heic := slices.Contains(heicBrands, brand(8))
 		for at := 16; at+4 <= size; at += 4 {
-			brands = append(brands, string(b[at:at+4]))
-		}
-		if slices.Contains(brands, "avif") || slices.Contains(brands, "avis") {
-			return ""
-		}
-		for _, brand := range brands {
-			if slices.Contains(heicBrands, brand) {
-				return "heic"
+			switch {
+			case brand(at) == "avif" || brand(at) == "avis":
+				return ""
+			case slices.Contains(heicBrands, brand(at)):
+				heic = true
 			}
 		}
+		if brand(8) == "avif" || brand(8) == "avis" || !heic {
+			return ""
+		}
+		return "heic"
 	}
 	return ""
+}
+
+// boxesWhole reports whether an ISO-BMFF file's boxes (a HEIC's: ftyp,
+// meta, mdat and the rest) are all whole, at the top level: none runs
+// past the end of the file, as one cut short does.
+func boxesWhole(b []byte) bool {
+	for at := 0; at < len(b); {
+		if at+8 > len(b) {
+			return false
+		}
+		size, head := uint64(binary.BigEndian.Uint32(b[at:])), uint64(8)
+		switch size {
+		case 0:
+			return true // to the end of the file
+		case 1:
+			if at+16 > len(b) {
+				return false
+			}
+			size, head = binary.BigEndian.Uint64(b[at+8:]), 16
+		}
+		if size < head || size > uint64(len(b)-at) {
+			return false
+		}
+		at += int(size)
+	}
+	return true
 }
 
 // readFile reads a regular file of at most MaxBytes (readUpTo).
@@ -155,6 +189,10 @@ func load(ctx context.Context, path string) (*photo, error) {
 	case "heic":
 		// Decoded by the system's own decoder (docs/plan.md, "HEIC, and
 		// Apple Photos").
+		// One cut short is no one's to read: sips gives it back black.
+		if !boxesWhole(b) {
+			return nil, errors.New("a HEIC cut short, which neither Go nor the system reads")
+		}
 		return throughSips(ctx, b, sipsJob{"heic", "a HEIC", false, nil, false})
 	}
 	return nil, errors.New("not a photo Shoebox takes: JPEG, PNG or HEIC, by its contents")
@@ -202,12 +240,17 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 		return throughSips(ctx, b, sipsJob{"jpg", "a JPEG whose colour profile is of lookup tables, or cannot be read", grey, nil, false})
 	}
 	img, err := jpeg.Decode(bytes.NewReader(b))
-	if err != nil {
-		// Coded as Go does not take, or damaged, which shows only past
-		// its header (a DC coefficient past its range, a marker after the
-		// first scan; cut short, a stray marker in its image data): its
-		// pixels sips's, its colour its own.
+	if _, ok := errors.AsType[jpeg.UnsupportedError](err); ok {
+		// Coded as Go does not take, which shows only past its header (a
+		// DC coefficient past its range, a marker after the first scan):
+		// its pixels sips's, its colour its own.
 		return throughSips(ctx, b, sipsJob{"jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err), grey, &c, false})
+	}
+	if err != nil {
+		// Its image data damaged -- cut short, a stray marker in it --
+		// which is no one's to read whole: sips fills what it cannot read
+		// with grey or black, and says nothing.
+		return nil, fmt.Errorf("a JPEG whose image data is damaged, which neither Go nor the system reads whole (%v)", err)
 	}
 	return newPhoto(img, orientation(segs.Exif()), c, grey), nil
 }
@@ -270,6 +313,16 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 		if errors.Is(err, pngchunk.ErrCutShort) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil, fmt.Errorf("a PNG cut short, which neither Go nor the system reads (%v)", err)
 		}
+		// A cICP neither reads is refused, damaged or not; one of high
+		// dynamic range is the system's to convert.
+		if f, ok := pngchunk.ReadColour(b); ok {
+			if cc := f.Colour().CICP; cc != nil && pngStated(f.Colour(), false, grey).unknown {
+				if !cicpForSystem(*cc, grey) {
+					return nil, fmt.Errorf("a cICP of %d/%d/%d/%d, which names a space neither Shoebox nor the system reads", cc[0], cc[1], cc[2], cc[3])
+				}
+				return throughSips(ctx, b, sipsJob{"png", "a PNG whose cICP is of high dynamic range (PQ, HLG)", grey, nil, true})
+			}
+		}
 		return throughSips(ctx, b, sipsJob{"png", fmt.Sprintf("a PNG Go cannot decode (%v)", err), grey, c, false})
 	}
 	// Its own colour, from its colour chunks, which come before what is
@@ -317,6 +370,13 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 	}
 	img, err := png.Decode(bytes.NewReader(b))
 	if err != nil {
+		// Damage to a chunk not of its image -- one failing its CRC -- the
+		// system reads truly past; damage to its image data (an IDAT
+		// failing its CRC, or not as zlib makes it, too few pixels) sips
+		// fills with black, and says nothing: no one's to read whole.
+		if !errors.Is(err, png.FormatError("invalid checksum")) || !pngchunk.ImageIntact(b) {
+			return nil, fmt.Errorf("a PNG whose image data is damaged, which neither Go nor the system reads whole (%v)", err)
+		}
 		return damaged(err, &c)
 	}
 	// A photo is opaque, and is served as JPEG, which has no transparency:
@@ -404,8 +464,10 @@ type stated struct {
 // pngStated is what a PNG's colour chunks say of its space, besides its
 // profile (hasProfile). A cICP comes before a profile, and is the photo's
 // space whatever the profile says (loadPNG passes it over); a cICP of a
-// space Shoebox does not know (PQ, HLG), or of limited range or a matrix,
-// is the system's to read. gAMA and cHRM come after a profile and an sRGB chunk; without
+// space Shoebox does not know is unknown, and is the system's to read if
+// it is of high dynamic range (PQ, HLG), and refused if not, as of limited
+// range or a matrix (cicpForSystem). gAMA and cHRM come after a profile
+// and an sRGB chunk; without
 // either, they make a space as browsers make it: gAMA's power for a curve,
 // and cHRM's primaries, or sRGB's without one. A gAMA of 1/2.2 of sRGB's
 // primaries is how many tools write sRGB, and is taken for it; primaries
@@ -714,7 +776,28 @@ func sipsDecode(ctx context.Context, in, out, to string, grey bool, own *colour)
 	if to == displayP3 && errors.Is(err, errSipsColour) {
 		return nil, fmt.Errorf("%w, though Display P3 was asked for", err)
 	}
+	if err == nil && allBlack(p.img) {
+		return nil, errSipsBlack
+	}
 	return p, err
+}
+
+// errSipsBlack is sips giving back a photo of nothing but black, as it
+// gives back what it could not read -- and says it could.
+var errSipsBlack = errors.New("sips gave back nothing but black, as it gives back a photo it could not read (or the photo is black, every pixel of it)")
+
+// allBlack reports whether every pixel of img is black, as decoded.
+func allBlack(img image.Image) bool {
+	at := sampler(img)
+	b := img.Bounds()
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			if r, g, bl := at(x, y); r|g|bl != 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // maxSipsPNG is the most bytes sips's PNG may be: as large as a PNG of the

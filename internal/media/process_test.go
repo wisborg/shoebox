@@ -1513,19 +1513,33 @@ func TestAGreyTintedByItsProfileIsNotMadeGrey(t *testing.T) {
 	}
 }
 
-// A photo Go cannot read for damage -- a JPEG cut short, a PNG one of
-// whose chunks fails its CRC -- is the system's to make sense of, as
-// browsers' decoders make sense of it: on a Mac, sips reads it, and it is
-// imported; elsewhere it is refused, saying what Go found.
+// A photo Go cannot read for damage outside its image data -- a PNG one
+// of whose chunks fails its CRC -- is the system's to make sense of, and
+// sips reads it truly: on a Mac it is imported, the same photo as the
+// undamaged; elsewhere it is refused, saying what Go found. Damage to its
+// image data -- a JPEG cut short, or with a stray marker in its scan -- is
+// no one's to read whole, sips filling what it cannot read with grey or
+// black: refused, on every system.
 func TestADamagedPhotoIsTheSystemsToRead(t *testing.T) {
 	dir := t.TempDir()
-	whole, err := os.ReadFile(writeJPEG(t, dir, "whole.jpg", marked(400, 300), 0, nil))
+	img := marked(400, 300)
+	whole, err := os.ReadFile(writeJPEG(t, dir, "whole.jpg", img, 0, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cut := filepath.Join(dir, "cut.jpg")
-	must(t, os.WriteFile(cut, whole[:len(whole)*2/3], 0o644))
-	png := writePNG(t, dir, "bad.png", marked(400, 300), 0)
+	sos := bytes.Index(whole, []byte{0xff, 0xda})
+	at := sos + (len(whole)-sos)/2
+	stray := append(append(append([]byte{}, whole[:at]...), 0xff, 0xd5), whole[at:]...)
+	for name, b := range map[string][]byte{"cut short": whole[:len(whole)*2/3], "a stray marker": stray} {
+		if _, err := Process(t.Context(), writeRaw(t, b)); err == nil || !strings.Contains(err.Error(), "image data is damaged") {
+			t.Errorf("a JPEG %s: %v", name, err)
+		}
+	}
+	plain, err := Process(t.Context(), writePNG(t, dir, "plain.png", img, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	png := writePNG(t, dir, "bad.png", img, 0)
 	withChunk(t, png, "tEXt", []byte("Comment\x00hello"))
 	b, err := os.ReadFile(png)
 	if err != nil {
@@ -1533,22 +1547,25 @@ func TestADamagedPhotoIsTheSystemsToRead(t *testing.T) {
 	}
 	b[8+25+8+4] ^= 1 // the tEXt chunk's data, after its CRC was made
 	must(t, os.WriteFile(png, b, 0o644))
-	for _, path := range []string{cut, png} {
-		runs := watchSips(t)
-		r, err := Process(t.Context(), path)
-		if !onMac {
-			if err == nil || !strings.Contains(err.Error(), "only macOS's sips") || !strings.Contains(err.Error(), "cannot decode") {
-				t.Errorf("%s: refused saying otherwise: %v", filepath.Base(path), err)
-			}
-			continue
+	runs := watchSips(t)
+	r, err := Process(t.Context(), png)
+	if !onMac {
+		if err == nil || !strings.Contains(err.Error(), "only macOS's sips") || !strings.Contains(err.Error(), "cannot decode") {
+			t.Errorf("refused saying otherwise: %v", err)
 		}
-		if err != nil {
-			t.Errorf("%s: not read by sips: %v", filepath.Base(path), err)
-			continue
-		}
-		if runs() == 0 || r.Width != 400 || r.Height != 300 {
-			t.Errorf("%s: %dx%d, sips run %d times", filepath.Base(path), r.Width, r.Height, runs())
-		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("not read by sips: %v", err)
+	}
+	if runs() == 0 || r.PixelHash != plain.PixelHash {
+		t.Errorf("not the same photo as the undamaged, or sips run %d times", runs())
+	}
+	// Its image data damaged, an IDAT failing its CRC: refused.
+	idat := bytes.Index(b, []byte("IDAT"))
+	b[idat+4+20] ^= 1
+	if _, err := Process(t.Context(), writeRaw(t, b)); err == nil || !strings.Contains(err.Error(), "image data is damaged") {
+		t.Errorf("a PNG whose IDAT fails its CRC: %v", err)
 	}
 }
 
@@ -1598,7 +1615,7 @@ func TestThroughSipsIsNotAsStored(t *testing.T) {
 	dir := t.TempDir()
 	for name, path := range map[string]string{
 		"a profile of lookup tables": writeJPEG(t, dir, "lut.jpg", marked(64, 48), 0, lutProfile(t)),
-		"cut short":                  cutJPEG(t, dir),
+		"of 12 bits":                 writeRaw(t, twelveBitJPEG(48, 32, func(bx, by int) int { return 1000 + 300*bx })),
 	} {
 		r, err := Process(t.Context(), path)
 		if err != nil {
@@ -1608,18 +1625,6 @@ func TestThroughSipsIsNotAsStored(t *testing.T) {
 			t.Errorf("%s: as stored, though sips decoded it", name)
 		}
 	}
-}
-
-// cutJPEG is a 400 by 300 JPEG cut to two thirds of its bytes.
-func cutJPEG(t *testing.T, dir string) string {
-	t.Helper()
-	whole, err := os.ReadFile(writeJPEG(t, dir, "whole.jpg", marked(400, 300), 0, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cut := filepath.Join(dir, "cut.jpg")
-	must(t, os.WriteFile(cut, whole[:len(whole)*2/3], 0o644))
-	return cut
 }
 
 // A photo in primaries of no known space is served in BT.2020's, its light
@@ -1864,33 +1869,26 @@ func TestThroughSipsAPhotoKeepsItsOwnColour(t *testing.T) {
 		}
 		return color.RGBAModel.Convert(img.At(img.Bounds().Dx()/2, 2)).(color.RGBA)
 	}
-	for name, c := range map[string]struct {
-		path  string
-		space string
-		want  uint8 // the top row's red, as served
-	}{
-		"grey in ROMM RGB": {cut(t, writeJPEG(t, dir, "romm.jpg", grey(100), 0, romm)), "ROMM RGB", 0},
-		"grey, linear":     {cut(t, writeJPEG(t, dir, "lin.jpg", grey(105), 0, greyProfile(256))), "sRGB", 171},
-	} {
-		whole := strings.TrimSuffix(c.path, ".cut.jpg")
-		want, err := Process(t.Context(), whole)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r, err := Process(t.Context(), c.path)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if r.Space != c.space || r.Space != want.Space {
-			t.Errorf("%s: served in %q, whole in %q, want %q", name, r.Space, want.Space, c.space)
-		}
-		got, w := top(r), top(want)
-		if d := int(got.R) - int(w.R); d < -3 || d > 3 {
-			t.Errorf("%s: its top row came out as %v, whole as %v", name, got, w)
-		}
-		if c.want != 0 && (int(got.R) < int(c.want)-4 || int(got.R) > int(c.want)+4) {
-			t.Errorf("%s: %d, want about %d", name, got.R, c.want)
-		}
+	// A 12-bit grey JPEG in ROMM RGB, which Go cannot decode: its own
+	// colour from its header, its values sips's, as an 8-bit grey JPEG in
+	// ROMM RGB Go decodes comes out.
+	want, err := Process(t.Context(), writeJPEG(t, dir, "romm8.jpg", grey(100), 0, romm))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b12, err := jpegseg.WithICC(twelveBitJPEG(48, 32, func(bx, by int) int { return (100*4095 + 127) / 255 }), romm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Process(t.Context(), writeRaw(t, b12))
+	if err != nil {
+		t.Fatalf("a 12-bit grey JPEG in ROMM RGB: %v", err)
+	}
+	if r.Space != "ROMM RGB" || r.Space != want.Space {
+		t.Errorf("a 12-bit grey JPEG in ROMM RGB served in %q, as Go decodes one in %q", r.Space, want.Space)
+	}
+	if got, w := top(r), top(want); absDiff(got.R, w.R) > 3 {
+		t.Errorf("a 12-bit grey JPEG in ROMM RGB came out as %v, as Go decodes one as %v", got, w)
 	}
 	// A PNG of a cICP of BT.2020, one of whose chunks fails its CRC.
 	png := writePNG(t, dir, "bt2020.png", marked(400, 300), 0)
@@ -1903,7 +1901,7 @@ func TestThroughSipsAPhotoKeepsItsOwnColour(t *testing.T) {
 	text := bytes.Index(b, []byte("tEXt"))
 	b[text+4] ^= 1 // its data, after its CRC was made
 	must(t, os.WriteFile(png, b, 0o644))
-	r, err := Process(t.Context(), png)
+	r, err = Process(t.Context(), png)
 	if err != nil {
 		t.Fatalf("a damaged BT.2020 PNG: %v", err)
 	}
@@ -1937,9 +1935,10 @@ func TestAGreyInAnRGBProfileIsNotAsStored(t *testing.T) {
 	}
 }
 
-// A photo sips cannot write as it is, but can converted -- a 12-bit grey
-// JPEG of a grey profile ColorSync refuses -- is imported, converted.
-func TestThroughSipsWhatFailsAsItIsIsConverted(t *testing.T) {
+// A photo sips cannot write as it is -- a 12-bit grey JPEG of a grey
+// profile ColorSync refuses -- it gives back black, every pixel, however
+// it is converted: refused, not imported black.
+func TestThroughSipsBlackIsRefused(t *testing.T) {
 	if !onMac {
 		t.Skip("only macOS's sips decodes a 12-bit JPEG")
 	}
@@ -1950,8 +1949,8 @@ func TestThroughSipsWhatFailsAsItIsIsConverted(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "g.jpg")
 	must(t, os.WriteFile(path, b, 0o644))
-	if _, err := Process(t.Context(), path); err != nil {
-		t.Errorf("refused: %v", err)
+	if _, err := Process(t.Context(), path); !errors.Is(err, errSipsBlack) {
+		t.Errorf("not refused as black: %v", err)
 	}
 }
 
@@ -2059,6 +2058,113 @@ func TestAPNGCutShortIsRefused(t *testing.T) {
 	path := cut(t, writePNG(t, t.TempDir(), "p.png", marked(400, 300), 0))
 	if _, err := Process(t.Context(), path); err == nil || !strings.Contains(err.Error(), "cut short") {
 		t.Errorf("a cut PNG: %v", err)
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+}
+
+// A HEIC cut short is refused, unread by sips, which gives one back
+// black, every pixel of it, at its whole size; one whole is not.
+func TestAHEICCutShortIsRefused(t *testing.T) {
+	if !boxesWhole(heicHeader()) {
+		t.Fatal("a whole HEIC header taken for cut short")
+	}
+	b := heicHeader()
+	if boxesWhole(b[:len(b)-1]) {
+		t.Error("a HEIC header cut short taken for whole")
+	}
+	if !onMac {
+		return
+	}
+	dir := t.TempDir()
+	src := writePNG(t, dir, "src.png", marked(800, 600), 0)
+	heic := filepath.Join(dir, "p.heic")
+	if out, err := exec.Command("/usr/bin/sips", "-s", "format", "heic", src, "--out", heic).CombinedOutput(); err != nil {
+		t.Skipf("sips cannot write HEIC here: %v\n%s", err, out)
+	}
+	runs := watchSips(t)
+	if _, err := Process(t.Context(), cut(t, heic)); err == nil || !strings.Contains(err.Error(), "cut short") {
+		t.Errorf("a HEIC cut short: %v", err)
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+}
+
+// heicHeader is a HEIC's ftyp box and an empty meta box, whole.
+func heicHeader() []byte {
+	b := []byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic")
+	return append(b, "\x00\x00\x00\x0cmeta\x00\x00\x00\x00"...)
+}
+
+// Off macOS, a HEIC is refused, saying only sips reads it, and sips is
+// not run.
+func TestAHEICOffMacIsRefused(t *testing.T) {
+	if onMac {
+		t.Skip("on macOS, sips reads a HEIC")
+	}
+	path := filepath.Join(t.TempDir(), "p.heic")
+	must(t, os.WriteFile(path, heicHeader(), 0o644))
+	if _, err := Process(t.Context(), path); err == nil || !strings.Contains(err.Error(), "a HEIC, which only macOS's sips reads") {
+		t.Errorf("a HEIC off macOS: %v", err)
+	}
+}
+
+// An ftyp box claiming to be of most of a file costs nothing to look at:
+// no ftyp is more than a few brands.
+func TestAHugeFtypIsNoHEIC(t *testing.T) {
+	b := make([]byte, 16<<20)
+	binary.BigEndian.PutUint32(b, uint32(len(b)))
+	copy(b[4:], "ftypmif1")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := kind(b)
+	runtime.ReadMemStats(&after)
+	if got != "" || after.TotalAlloc-before.TotalAlloc > 1<<20 {
+		t.Errorf("a huge ftyp: %q, %d bytes allocated", got, after.TotalAlloc-before.TotalAlloc)
+	}
+	// Even of HEIC's brand: past maxFtyp, it is no ftyp a HEIC has.
+	copy(b[4:], "ftypheic")
+	binary.BigEndian.PutUint32(b, maxFtyp+4)
+	if got := kind(b); got != "" {
+		t.Errorf("an ftyp of %d bytes taken for a %s", maxFtyp+4, got)
+	}
+}
+
+// A PNG of too few pixels, its chunks whole and every CRC passing, and a
+// damaged PNG of a cICP neither Go nor the system reads, are refused on
+// every system: sips would fill the one with black, and pass the other's
+// cICP over.
+func TestADamagedPNGIsRefusedAsItWouldBeWhole(t *testing.T) {
+	runs := watchSips(t)
+	full, err := os.ReadFile(writePNG(t, t.TempDir(), "p.png", marked(400, 300), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// IHDR, then an IDAT of an empty zlib stream, then IEND.
+	var z bytes.Buffer
+	zlib.NewWriter(&z).Close()
+	chunk := func(typ string, d []byte) []byte {
+		c := binary.BigEndian.AppendUint32(nil, uint32(len(d)))
+		c = append(append(c, typ...), d...)
+		return binary.BigEndian.AppendUint32(c, crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, d))
+	}
+	few := append(append(append([]byte{}, full[:8+25]...), chunk("IDAT", z.Bytes())...), chunk("IEND", nil)...)
+	if _, err := Process(t.Context(), writeRaw(t, few)); err == nil || !strings.Contains(err.Error(), "image data is damaged") {
+		t.Errorf("a PNG of too few pixels: %v", err)
+	}
+	// Its eXIf failing its CRC, which Read checks, so the photo is taken
+	// for damaged before its cICP is looked at.
+	limited := writePNG(t, t.TempDir(), "l.png", marked(400, 300), 1)
+	withChunk(t, limited, "cICP", []byte{1, 13, 0, 0})
+	b, err := os.ReadFile(limited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[bytes.Index(b, []byte("eXIf"))+4] ^= 1
+	if _, err := Process(t.Context(), writeRaw(t, b)); err == nil || !strings.Contains(err.Error(), "neither Shoebox nor the system reads") {
+		t.Errorf("a damaged PNG of a limited-range cICP: %v", err)
 	}
 	if n := runs(); n != 0 {
 		t.Errorf("sips run %d times", n)

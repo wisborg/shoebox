@@ -255,3 +255,32 @@ func (p *PNG) Colour() Colour {
 	c.SRGB = p.colourChunk("sRGB") != nil
 	return c
 }
+
+// ImageIntact reports whether a PNG is whole and every IDAT chunk of it
+// passes its CRC: whether what fails in it, if anything does, is not its
+// image data.
+func ImageIntact(png []byte) bool {
+	if !bytes.HasPrefix(png, signature) {
+		return false
+	}
+	for at := len(signature); ; {
+		if at+12 > len(png) {
+			return false
+		}
+		n := uint64(binary.BigEndian.Uint32(png[at:]))
+		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
+			return false
+		}
+		typ := png[at+4 : at+8]
+		if string(typ) == "IDAT" {
+			data := png[at+8 : at+8+int(n)]
+			if crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != binary.BigEndian.Uint32(png[at+8+int(n):]) {
+				return false
+			}
+		}
+		at += 12 + int(n)
+		if string(typ) == "IEND" {
+			return true
+		}
+	}
+}
