@@ -526,20 +526,22 @@ func TestExtractRefusesAnObjectOfTheWrongTypePromptly(t *testing.T) {
 	}
 }
 
-// The ThumbHash copy is compared with Clack's at the pinned commit: past
-// its package comment, and its fixture byte for byte; a change in either
-// is found, and no Clack at the default place is a skip.
+// The ThumbHash copy is compared with Clack's at the pinned commit: but
+// for its package comment, its licence notice too, and its fixture byte
+// for byte; a change in any is found, and no Clack at the default place
+// is a skip.
 func TestSameThumbHash(t *testing.T) {
+	notice := "// Copyright (c) 2023 Evan Wallace\n\n"
 	code := "package thumbhash\n\nfunc Encode() {}\n"
 	clack, commit := repo(t, map[string]string{
 		"go.mod":                                "module github.com/wisborg/clack\n",
-		"tools/internal/thumbhash/thumbhash.go": "// Clack's.\n" + code,
+		"tools/internal/thumbhash/thumbhash.go": notice + "// Package thumbhash is Clack's.\n" + code,
 		"test/fixtures/thumbhash.json":          "[1]\n",
 	})
 	t.Chdir(t.TempDir())
 	must(t, writePin(commit, map[string][]byte{"clack.min.js": []byte("js"), "clack.min.js.map": []byte("map")}))
 	must(t, os.MkdirAll("internal/thumbhash/testdata", 0o755))
-	must(t, os.WriteFile("internal/thumbhash/thumbhash.go", []byte("// Shoebox's copy.\n"+code), 0o644))
+	must(t, os.WriteFile("internal/thumbhash/thumbhash.go", []byte(notice+"// Package thumbhash is Shoebox's copy.\n//\n// Of Clack's.\n"+code), 0o644))
 	must(t, os.WriteFile("internal/thumbhash/testdata/thumbhash.json", []byte("[1]\n"), 0o644))
 	if err := sameThumbHash(t.Context(), clack, false); err != nil {
 		t.Errorf("the same, but for its comment: %v", err)
@@ -549,9 +551,13 @@ func TestSameThumbHash(t *testing.T) {
 		t.Errorf("another fixture: %v", err)
 	}
 	must(t, os.WriteFile("internal/thumbhash/testdata/thumbhash.json", []byte("[1]\n"), 0o644))
-	must(t, os.WriteFile("internal/thumbhash/thumbhash.go", []byte("package thumbhash\n\nfunc Encode() { _ = 1 }\n"), 0o644))
+	must(t, os.WriteFile("internal/thumbhash/thumbhash.go", []byte(notice+"package thumbhash\n\nfunc Encode() { _ = 1 }\n"), 0o644))
 	if err := sameThumbHash(t.Context(), clack, false); err == nil || !strings.Contains(err.Error(), "thumbhash.go") {
 		t.Errorf("other code: %v", err)
+	}
+	must(t, os.WriteFile("internal/thumbhash/thumbhash.go", []byte("// Package thumbhash is Shoebox's copy.\n"+code), 0o644))
+	if err := sameThumbHash(t.Context(), clack, false); err == nil || !strings.Contains(err.Error(), "thumbhash.go") {
+		t.Errorf("the licence notice gone: %v", err)
 	}
 	if err := sameThumbHash(t.Context(), filepath.Join(t.TempDir(), "no-clack"), true); !errors.Is(err, errSkipped) {
 		t.Errorf("no Clack, by default: %v", err)

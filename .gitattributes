@@ -11,3 +11,7 @@ go.work text eol=lf
 web/clack/clack.min.js binary
 web/clack/clack.min.js.map binary
 web/clack/PIN -text
+
+# The ThumbHash fixture is held byte for byte to Clack's (the thumbhash gate,
+# and its own test): never line-ending converted.
+internal/thumbhash/testdata/thumbhash.json -text

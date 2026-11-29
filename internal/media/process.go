@@ -118,15 +118,19 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	// The photo is read once, and never held whole in linear light: the
 	// widest rendition is made as it is read, a row at a time; or, if that
 	// is the photo at its own size, encoded straight from its values, and
-	// the next made as it is read. If there is no next, the photo itself is
-	// made, at its own size, for the ThumbHash.
+	// the next made as it is read. If there is no next, what is made as it
+	// is read is the ThumbHash's size, which it is made of.
+	//
+	// ThumbHash takes at most 100 pixels a side, and is drawn as sRGB.
+	scale := min(1, 100/float64(max(pw, ph)))
+	tw, th := max(1, int(float64(pw)*scale)), max(1, int(float64(ph)*scale))
 	i := len(ladder) - 1
-	rd := reading{in: p.in, o: p.o, key: p.key}
+	rd := reading{in: p.in, mix: p.mix, o: p.o, key: p.key}
 	if ladder[i] == [2]int{pw, ph} {
 		rd.whole, rd.grey = p.out, p.grey
 		i--
 	}
-	next := [2]int{pw, ph}
+	next := [2]int{tw, th}
 	if i >= 0 {
 		next = ladder[i]
 	}
@@ -168,9 +172,6 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	}
 	slices.Reverse(r.Renditions)
 
-	// ThumbHash takes at most 100 pixels a side, and is drawn as sRGB.
-	scale := min(1, 100/float64(max(pw, ph)))
-	tw, th := max(1, int(float64(pw)*scale)), max(1, int(float64(ph)*scale))
 	small := from.resize(tw, th)
 	if p.rebuilt != nil {
 		small = small.toSRGB(p.colorants)

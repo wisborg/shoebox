@@ -268,9 +268,12 @@ For each photo:
    curves alone, named only by its space, since a profile's header can name the device, its
    maker and a date, and its tags' bytes can tell their writer apart or carry data in a
    curve's low bits. Known primaries and known curves are written as their own standard
-   values, so that one space is served alike whoever wrote it; other primaries are rounded,
-   and a curve of no known form is not served at all: the rendition is encoded anew, from
-   linear light, by sRGB's curve.
+   values, so that one space is served alike whoever wrote it. Nothing else is served at all,
+   since a rendition is encoded anew from linear light anyway: primaries of no known space
+   (a device's own, which would tell it apart) are converted into BT.2020's, and a curve of
+   no known form, or linear light (which 8 bits hold badly), is served as sRGB's. A photo
+   decoded by `sips`, or served otherwise than its file stores it, is marked so (`AsStored`,
+   step 6).
    A lookup-table profile (ICC v4, as on every iPhone photo checked in phase 0) is converted
    to Display P3 at import, keeping the colours and replacing the profile: browsers and our
    resampler both need the simple kind. Renditions carry the resulting profile; resizing is
@@ -285,8 +288,8 @@ For each photo:
    none, so such a photo's values must be encoded anew to be shown in what is served, and its
    full-size file is a re-encoded JPEG, as a converted photo's is (below). The JPEG is rewritten segment by
    segment, keeping only an allow-list (image data, tables, the Adobe colour transform marker)
-   and dropping everything else -- the photo's own ICC profile too, which is replaced by the
-   one its renditions carry (step 4) — EXIF, GPS, XMP, IPTC, maker notes (which
+   and dropping everything else: the photo's own ICC profile (replaced by the one its
+   renditions carry, step 4), EXIF, GPS, XMP, IPTC, maker notes (which
    hold serial numbers), embedded thumbnails (which can show the photo *before* it was cropped),
    C2PA manifests, Photoshop blocks. An allow-list rather than a block-list, so a metadata
    format nobody has heard of yet is dropped too. The pixels are untouched. PNG and WebP get

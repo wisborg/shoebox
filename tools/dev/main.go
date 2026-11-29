@@ -594,8 +594,9 @@ func verifyPin(ctx context.Context, repo string, optional bool) error {
 
 // copied are the files Shoebox holds as copies of Clack's, by their path
 // in Clack and in Shoebox (DEPENDENCIES.md, "Code that follows
-// another's"); code is compared past its package comment, which says
-// whose it is.
+// another's"); code is compared but for its package comment, which says
+// whose it is -- the licence notice above it, which the copy must carry,
+// is compared too.
 var copied = []struct {
 	clack, shoebox string
 	code           bool
@@ -639,7 +640,7 @@ func sameThumbHash(ctx context.Context, repo string, optional bool) error {
 			return err
 		}
 		if c.code {
-			theirs, ours = pastPackageComment(theirs), pastPackageComment(ours)
+			theirs, ours = withoutPackageComment(theirs), withoutPackageComment(ours)
 		}
 		if !bytes.Equal(theirs, ours) {
 			errs = append(errs, fmt.Errorf("%s is not Clack %s's %s: copy it again, fixture and all", c.shoebox, short(commit), c.clack))
@@ -648,12 +649,15 @@ func sameThumbHash(ctx context.Context, repo string, optional bool) error {
 	return errors.Join(errs...)
 }
 
-// pastPackageComment is Go source from its package clause on.
-func pastPackageComment(src []byte) []byte {
-	if i := bytes.Index(src, []byte("\npackage ")); i >= 0 {
-		return src[i+1:]
+// withoutPackageComment is Go source without its package comment: the
+// comment that begins "// Package" and runs to the package clause.
+func withoutPackageComment(src []byte) []byte {
+	i := bytes.Index(src, []byte("\n// Package "))
+	j := bytes.Index(src, []byte("\npackage "))
+	if i < 0 || j < i {
+		return src
 	}
-	return src
+	return append(append([]byte{}, src[:i+1]...), src[j+1:]...)
 }
 
 // gitOutput runs git in the repository at repo (gitIn) and returns its

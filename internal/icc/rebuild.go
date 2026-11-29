@@ -64,16 +64,20 @@ var knownSpaces = []struct {
 }
 
 // knownCurves are the tone curves a photo is commonly in: what a cICP
-// names, and the common working spaces'.
+// names, and the common working spaces'. All but linear light are served
+// as they are; linear light, at 8 bits, would crush the shadows (every
+// value below 0.002 of the light one code), so it is known, and keyed by
+// its name, but served as sRGB's.
 var knownCurves = []struct {
-	name  string
-	curve Curve
+	name   string
+	curve  Curve
+	served bool
 }{
-	{"sRGB", SRGBCurve{}},
-	{"BT.709", bt709{}},
-	{"gamma 2.2", gamma(563.0 / 256)}, // Adobe RGB's own, and 2.2 as others write it
-	{"gamma 1.8", gamma(1.8)},         // ROMM's
-	{"linear", linear{}},
+	{"sRGB", SRGBCurve{}, true},
+	{"BT.709", bt709{}, true},
+	{"gamma 2.2", gamma(563.0 / 256), true}, // Adobe RGB's own, and 2.2 as others write it
+	{"gamma 1.8", gamma(1.8), true},         // ROMM's
+	{"linear", linear{}, false},
 }
 
 // named are the spaces a photo is served in that are called by a name:
@@ -89,9 +93,11 @@ var named = []struct{ name, primaries, curve string }{
 
 // Space is a colour space as Shoebox serves it: its name, its primaries
 // (D50 colorants) and tone curves, and the profile that holds them; the
-// key of the space the photo was in (Key); and whether the profile holds
-// the photo's own curves, so that its values as stored are what the
-// profile describes (AsStored) -- false where a curve of no known form is
+// key of the space the photo was in (Key); whether its primaries are
+// another's than the photo's (Converted), so that its light must be taken
+// into them (Between); and whether the profile holds the photo's own
+// primaries and curves, so that its values as stored are what the profile
+// describes (AsStored) -- false where they are converted, or a curve is
 // served as sRGB's, and the photo must be encoded anew to be shown in it.
 type Space struct {
 	Name      string
@@ -99,31 +105,32 @@ type Space struct {
 	Curves    [3]Curve
 	Profile   []byte
 	Key       []byte
+	Converted bool
 	AsStored  bool
 }
 
 // Served is the space a photo of these primaries and curves is served in,
-// its profile written anew from its colour alone, so that nothing of how
-// the photo's own profile was written reaches what Shoebox serves -- not
-// its header, which can name the device, its maker and a date, nor its
-// tags' bytes, which can tell their writer apart, or carry data in a
-// curve's low bits -- and a photo of one space is served alike, whoever
-// wrote its profile. Primaries that are a known space's (SamePrimaries)
-// are served as that space's; others are rounded to 1/500, near enough to
-// be the same colours (Same's tolerance is 0.003), and too coarse to
-// carry the writer's own rounding -- though primaries of a space of a
-// device's own are, as near as that, its own, and tell it apart. Each
-// curve that is a known one (SameCurve) is served as that, and any other
-// as sRGB's: a rendition is encoded anew, from linear light, by the curve
-// it is served with, so the photo's own need not be served at all.
+// its profile written anew from known values alone, so that nothing of
+// the photo's own profile reaches what Shoebox serves -- not its header,
+// which can name the device, its maker and a date, nor its tags' bytes,
+// which can tell their writer apart, or carry data in a curve's low bits,
+// nor a space of a device's own -- and a photo of one space is served
+// alike, whoever wrote its profile. A rendition is encoded anew, from
+// linear light, so the space it is served in need not be the photo's:
+// primaries that are a known space's (SamePrimaries) are served as that
+// space's, and others are converted into BT.2020's, which hold nearly
+// every colour there is (Converted); each curve that is a known one
+// (SameCurve) is served as that, but for linear light, which 8 bits hold
+// badly, and any other, which are served as sRGB's.
 //
 // Its Key is what the space the photo is in is known by, so that its
-// pixels are hashed by what they mean: its primaries as they are served,
-// and each curve by its name, or, if it is of no known form, by its light
-// at a few points, rounded. So the same photo, whichever profile or cICP
-// gave its space, however it was written, has one key -- an unknown space
-// as near as the rounding holds it -- and one key is always served as one
-// profile. Nil for sRGB, which is the same photo untagged.
+// pixels are hashed by what they mean: its primaries by their name, or
+// their own values rounded to 1/500, and each curve by its name, or, if it
+// is of no known form, by its light at a few points, rounded. So the same
+// photo, whichever profile or cICP gave its space, however it was written,
+// has one key -- an unknown space as near as the rounding holds it -- and
+// one key is always served as one profile. Nil for sRGB, which is the same
+// photo untagged.
 func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 	var s Space
 	key := []byte("RGB ")
@@ -136,27 +143,31 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 			break
 		}
 	}
+	exactly := true
 	if primaries == "" {
+		// Keyed by its own, rounded, so that its pixels are hashed by what
+		// they mean; served in BT.2020's, into which its light is taken: a
+		// space of a device's own would tell the device apart.
 		key = append(key, 'r')
 		for i := range 3 {
 			for j := range 3 {
-				v := math.Round(colorants[i][j] * 500)
-				s.Colorants[i][j] = v / 500
-				key = binary.BigEndian.AppendUint32(key, uint32(int32(v)))
+				key = binary.BigEndian.AppendUint32(key, uint32(int32(math.Round(colorants[i][j]*500))))
 			}
 		}
+		s.Colorants, primaries = colorantsOf(chromaticities[9]), "BT.2020"
+		s.Converted, exactly = true, false
 	}
 	var served [3]string
-	exactly := true
 	for i, c := range curves {
-		name, known := knownCurve(c)
 		key = curveKey(key, c)
-		if !known {
-			name, exactly = "sRGB", false
+		served[i] = "sRGB"
+		if name, known := knownCurve(c); known && servedAsItIs(name) {
+			served[i] = name
+		} else {
+			exactly = false
 		}
-		served[i] = name
 		for _, k := range knownCurves {
-			if k.name == name {
+			if k.name == served[i] {
 				s.Curves[i] = k.curve
 			}
 		}
@@ -191,6 +202,17 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 		{"desc", mluc(s.Name)}, {"cprt", mluc("No copyright, use freely")},
 	})
 	return s, nil
+}
+
+// servedAsItIs reports whether the known curve of this name is served as
+// it is (knownCurves).
+func servedAsItIs(name string) bool {
+	for _, k := range knownCurves {
+		if k.name == name {
+			return k.served
+		}
+	}
+	return false
 }
 
 // knownCurve is the name of the known curve c is (SameCurve), and whether
@@ -270,7 +292,13 @@ func curveKey(key []byte, c Curve) []byte {
 // colorants to linear light in sRGB's primaries, both D50, as profiles
 // give them.
 func ToSRGB(colorants [3][3]float64) [3][3]float64 {
-	return mul(inv(columns(SRGBColorants)), columns(colorants))
+	return Between(colorants, SRGBColorants)
+}
+
+// Between is the matrix that takes linear light in a space of colorants
+// from to linear light in one of colorants to, both D50.
+func Between(from, to [3][3]float64) [3][3]float64 {
+	return mul(inv(columns(to)), columns(from))
 }
 
 // columns is the matrix whose columns are the colorants: RGB to XYZ.

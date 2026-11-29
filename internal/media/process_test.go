@@ -669,8 +669,14 @@ func TestGAMAAndCHRMMakeASpace(t *testing.T) {
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
-	if a.PixelHash != b.PixelHash || a.Space != "RGB" || a.Profile == nil {
-		t.Errorf("a gAMA of 1: in %q, hashed apart from cICP 1/8", a.Space)
+	// Linear light, which 8 bits hold badly, is served as sRGB, its
+	// renditions encoded anew by sRGB's curve; still keyed as linear.
+	plain, err := Process(t.Context(), writePNG(t, dir, "plain.png", img, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PixelHash != b.PixelHash || a.PixelHash == plain.PixelHash || a.Space != "sRGB" || a.Profile != nil || a.AsStored {
+		t.Errorf("a gAMA of 1: in %q, hashed apart from cICP 1/8, or as sRGB", a.Space)
 	}
 	var p3 []byte
 	for _, v := range []uint32{31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000} {
@@ -894,25 +900,30 @@ func TestGreyWithAlphaIsGrey(t *testing.T) {
 	}
 }
 
-// An RGB profile on a grey JPEG is applied, as Chrome and Firefox apply it.
+// An RGB profile on a grey JPEG is applied, as Chrome and Firefox apply
+// it: 128 of a linear curve is half the light, sRGB's 188.
 func TestAnRGBProfileOnGreyIsApplied(t *testing.T) {
-	colorants, curve, _ := icc.CICP(1, 8) // sRGB's primaries, a linear curve
-	served, err := icc.Served(colorants, [3]icc.Curve{curve, curve, curve})
-	if err != nil {
-		t.Fatal(err)
-	}
-	linear := served.Profile
 	grey := image.NewGray(image.Rect(0, 0, 40, 30))
 	for i := range grey.Pix {
 		grey.Pix[i] = 128
 	}
-	r, err := Process(t.Context(), writeJPEG(t, t.TempDir(), "g.jpg", grey, 0, linear))
+	r, err := Process(t.Context(), writeJPEG(t, t.TempDir(), "g.jpg", grey, 0, linearRGB()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Space != "RGB" {
-		t.Errorf("an RGB profile on a grey JPEG: served in %q", r.Space)
+	img, err := jpeg.Decode(bytes.NewReader(r.Renditions[0].JPEG))
+	if err != nil {
+		t.Fatal(err)
 	}
+	if c := color.RGBAModel.Convert(img.At(20, 15)).(color.RGBA); c.R < 184 || c.R > 192 {
+		t.Errorf("grey 128 in a linear RGB profile came out as %d, want about 188", c.R)
+	}
+}
+
+// linearRGB is an RGB profile of sRGB's primaries and linear light.
+func linearRGB() []byte {
+	lin := []byte("curv\x00\x00\x00\x00\x00\x00\x00\x00")
+	return rgbProfile(icc.SRGBColorants, [3][]byte{lin, lin, lin})
 }
 
 // A PNG in BT.709, with a profile and a cICP that agrees (as Preview and
@@ -1227,9 +1238,7 @@ func TestAGreyIsItsCurve(t *testing.T) {
 	}
 	// An RGB profile on a grey PNG, which the format forbids, is passed
 	// over, as libpng passes over it.
-	colorants, curve, _ := icc.CICP(1, 8)
-	served, _ := icc.Served(colorants, [3]icc.Curve{curve, curve, curve})
-	if r := process("rgb.png", served.Profile); r.PixelHash != plain.PixelHash {
+	if r := process("rgb.png", linearRGB()); r.PixelHash != plain.PixelHash {
 		t.Error("an RGB profile on a grey PNG applied")
 	}
 }
@@ -1348,7 +1357,8 @@ func TestEncodedByTheServedCurve(t *testing.T) {
 
 // A grey photo served as sRGB is made into grey renditions, of one
 // component, the one at its own size as well as those made smaller, and
-// the same grey; one with an RGB profile applied keeps three.
+// the same grey; one with an RGB profile of another space applied (here
+// Display P3) keeps three.
 func TestGreyRenditionsAreGrey(t *testing.T) {
 	dir := t.TempDir()
 	for _, size := range [][2]int{{300, 200}, {4000, 100}} {
@@ -1375,10 +1385,8 @@ func TestGreyRenditionsAreGrey(t *testing.T) {
 			}
 		}
 	}
-	colorants, curve, _ := icc.CICP(1, 8)
-	served, _ := icc.Served(colorants, [3]icc.Curve{curve, curve, curve})
 	grey := image.NewGray(image.Rect(0, 0, 40, 30))
-	r, err := Process(t.Context(), writeJPEG(t, dir, "rgb.jpg", grey, 0, served.Profile))
+	r, err := Process(t.Context(), writeJPEG(t, dir, "rgb.jpg", grey, 0, simpleProfile(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1565,5 +1573,108 @@ func TestAsStored(t *testing.T) {
 		if r.AsStored != c.want {
 			t.Errorf("%s: as stored %v, want %v", name, r.AsStored, c.want)
 		}
+	}
+}
+
+// A photo sips decoded is not as stored, converted or not: its values are
+// sips's, not its file's.
+func TestThroughSipsIsNotAsStored(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("only macOS's sips decodes such a photo")
+	}
+	dir := t.TempDir()
+	for name, path := range map[string]string{
+		"a profile of lookup tables": writeJPEG(t, dir, "lut.jpg", marked(64, 48), 0, lutProfile(t)),
+		"cut short":                  cutJPEG(t, dir),
+	} {
+		r, err := Process(t.Context(), path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if r.AsStored {
+			t.Errorf("%s: as stored, though sips decoded it", name)
+		}
+	}
+}
+
+// cutJPEG is a 400 by 300 JPEG cut to two thirds of its bytes.
+func cutJPEG(t *testing.T, dir string) string {
+	t.Helper()
+	whole, err := os.ReadFile(writeJPEG(t, dir, "whole.jpg", marked(400, 300), 0, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := filepath.Join(dir, "cut.jpg")
+	must(t, os.WriteFile(cut, whole[:len(whole)*2/3], 0o644))
+	return cut
+}
+
+// A photo in primaries of no known space is served in BT.2020's, its light
+// taken into them: so its pure red is BT.2020's red as near as that, at
+// its own size and made smaller alike; and it is not as stored.
+func TestUnknownPrimariesAreConverted(t *testing.T) {
+	odd := [3][3]float64{{0.4543, 0.2419, 0.0149}, {0.3533, 0.6736, 0.0906}, {0.1566, 0.0845, 0.7196}} // Generic RGB's
+	s := paraOf(3, 2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045)
+	profile := rgbProfile(odd, [3][]byte{s, s, s})
+	m := icc.Between(odd, func() [3][3]float64 {
+		colorants, _, _ := icc.CICP(9, 13)
+		return colorants
+	}())
+	var want [3]uint8
+	for c := range 3 {
+		want[c] = srgb.encode(c, float32(m[c][0]))
+	}
+	dir := t.TempDir()
+	for _, size := range [][2]int{{300, 200}, {4000, 100}} {
+		img := image.NewRGBA(image.Rect(0, 0, size[0], size[1]))
+		for i := range img.Pix {
+			img.Pix[i] = []uint8{255, 0, 0, 255}[i%4]
+		}
+		r, err := Process(t.Context(), writePNGWithProfile(t, dir, "odd.png", img, profile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.AsStored || r.Profile == nil {
+			t.Fatalf("%v: as stored %v, profile %d bytes", size, r.AsStored, len(r.Profile))
+		}
+		p, _ := icc.Parse(r.Profile)
+		served, _ := p.Colorants()
+		bt2020, _, _ := icc.CICP(9, 13)
+		if !icc.SamePrimaries(served, bt2020) {
+			t.Errorf("%v: served in primaries %v", size, served)
+		}
+		for _, rend := range []Rendition{r.Renditions[0], r.Renditions[len(r.Renditions)-1]} {
+			dec, err := jpeg.Decode(bytes.NewReader(rend.JPEG))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := color.RGBAModel.Convert(dec.At(rend.Width/2, rend.Height/2)).(color.RGBA)
+			for i, v := range []uint8{c.R, c.G, c.B} {
+				if d := int(v) - int(want[i]); d < -6 || d > 6 {
+					t.Errorf("%v, %d wide: red came out as %v, want about %v", size, rend.Width, c, want)
+					break
+				}
+			}
+		}
+	}
+}
+
+// A photo of one rendition, at its own size, is read straight into the
+// size its ThumbHash is made of: 320 by 20000 pixels would be 77 MB in
+// linear light.
+func TestAPhotoOfOneRenditionIsNotHeldInLinearLight(t *testing.T) {
+	path := writeJPEG(t, t.TempDir(), "strip.jpg", marked(320, 20000), 0, nil)
+	if _, err := Process(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r, err := Process(t.Context(), path)
+	runtime.ReadMemStats(&after)
+	if err != nil || len(r.Renditions) != 1 {
+		t.Fatal(err)
+	}
+	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 60 {
+		t.Errorf("%d MiB allocated, as if it were held whole in linear light", got)
 	}
 }

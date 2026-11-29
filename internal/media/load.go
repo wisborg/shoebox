@@ -366,7 +366,9 @@ func checkPixels(w, h int) error {
 // written anew (nil for sRGB), and its space's name and primaries, as
 // served; what is hashed of its colour space with its pixels; and whether
 // the photo's values as stored are what that profile describes, the
-// curves it is written by its own (icc.Space's AsStored).
+// curves it is written by its own (icc.Space's AsStored); and, for one
+// served in other primaries than its own (icc.Space's Converted), the
+// matrix that takes its light into them.
 type colour struct {
 	in, out   *transfer
 	rebuilt   []byte
@@ -374,11 +376,12 @@ type colour struct {
 	colorants [3][3]float64
 	key       []byte
 	asStored  bool
+	mix       *[3][3]float32
 }
 
 // srgbColour is the colour of a photo in sRGB, tagged or not: served as
 // sRGB, with no profile -- the same photo either way.
-var srgbColour = colour{srgb, srgb, nil, "sRGB", icc.SRGBColorants, nil, true}
+var srgbColour = colour{srgb, srgb, nil, "sRGB", icc.SRGBColorants, nil, true, nil}
 
 // colourOf is the colour of a photo's profile (profileOf), and whether Go
 // can read by it: none, sRGB itself, any other simple RGB profile, or a
@@ -423,7 +426,7 @@ func colourOf(p *icc.Profile, grey bool, said stated) (colour, bool) {
 // grey is the same photo untagged.
 func greyColour(g icc.Curve) colour {
 	key := icc.GreyKey(g)
-	return colour{readTransfer([3]icc.Curve{g, g, g}), srgb, nil, "sRGB", icc.SRGBColorants, key, key == nil}
+	return colour{readTransfer([3]icc.Curve{g, g, g}), srgb, nil, "sRGB", icc.SRGBColorants, key, key == nil, nil}
 }
 
 // rgbColour is the colour of an RGB space, as icc.Served serves it: its
@@ -441,9 +444,19 @@ func rgbColour(colorants [3][3]float64, curves [3]icc.Curve) (colour, bool) {
 	case s.Name == "sRGB" && s.Key == nil:
 		return srgbColour, true
 	case s.Name == "sRGB":
-		return colour{readTransfer(curves), srgb, nil, "sRGB", icc.SRGBColorants, s.Key, false}, true
+		return colour{readTransfer(curves), srgb, nil, "sRGB", icc.SRGBColorants, s.Key, false, nil}, true
 	}
-	return colour{readTransfer(curves), newTransfer(s.Curves), s.Profile, s.Name, s.Colorants, s.Key, s.AsStored}, true
+	var mix *[3][3]float32
+	if s.Converted {
+		m := icc.Between(colorants, s.Colorants)
+		mix = &[3][3]float32{}
+		for i := range 3 {
+			for j := range 3 {
+				mix[i][j] = float32(m[i][j])
+			}
+		}
+	}
+	return colour{readTransfer(curves), newTransfer(s.Curves), s.Profile, s.Name, s.Colorants, s.Key, s.AsStored, mix}, true
 }
 
 // readable reports whether Go can read by a raw profile, without making
@@ -530,6 +543,11 @@ func throughSips(ctx context.Context, b []byte, ext, what string) (*photo, error
 		// which sips writes as a cICP Shoebox does not know: converted, it
 		// can be read. Only that: any other failure would fail again.
 		p, err = sipsDecode(ctx, in, filepath.Join(dir, "converted.png"), true)
+	}
+	if p != nil {
+		// Its values are sips's decoding, converted or not: not what the
+		// photo's own file stores, which cannot be served for it.
+		p.asStored = false
 	}
 	return p, err
 }
@@ -644,9 +662,11 @@ func shownRows(ctx context.Context, img image.Image, o int, key []byte, fn func(
 // by, in, and its orientation, o; key, for its hash (shownRows); the frame
 // it makes, w by h, no larger than the photo is shown; and whole, if the
 // photo is also to be encoded at its own size, by that transfer -- grey, a
-// photo all of whose channels are alike, as grey.
+// photo all of whose channels are alike, as grey. mix, if set, takes its
+// light into the primaries it is served in (colour's), as it is read.
 type reading struct {
 	in    *transfer
+	mix   *[3][3]float32
 	o     int
 	key   []byte
 	w, h  int
@@ -697,13 +717,15 @@ func decode(ctx context.Context, img image.Image, r reading) (*frame, image.Imag
 	var whole image.Image
 	var rgba *image.RGBA
 	var gray *image.Gray
-	if r.whole != nil {
+	if r.whole != nil && r.mix == nil {
 		for c := range 3 {
 			code[c] = make([]uint8, 65536)
 			for v := range code[c] {
 				code[c][v] = r.whole.encode(c, r.in.toLinear[c][v])
 			}
 		}
+	}
+	if r.whole != nil {
 		if r.grey {
 			gray = image.NewGray(image.Rect(0, 0, fw, fh))
 			whole = gray
@@ -713,21 +735,6 @@ func decode(ctx context.Context, img image.Image, r reading) (*frame, image.Imag
 		}
 	}
 	hash, err := shownRows(ctx, img, r.o, r.key, func(y int, rgb []uint16) {
-		switch {
-		case gray != nil:
-			pix := gray.Pix[y*gray.Stride:][:fw]
-			for x := range fw {
-				pix[x] = code[0][rgb[x*3]]
-			}
-		case rgba != nil:
-			pix := rgba.Pix[y*rgba.Stride:][:fw*4]
-			for x := range fw {
-				pix[x*4] = code[0][rgb[x*3]]
-				pix[x*4+1] = code[1][rgb[x*3+1]]
-				pix[x*4+2] = code[2][rgb[x*3+2]]
-				pix[x*4+3] = 255
-			}
-		}
 		dst := across
 		if dst == nil {
 			dst = out.px[y*w*3:][:w*3]
@@ -739,6 +746,39 @@ func decode(ctx context.Context, img image.Image, r reading) (*frame, image.Imag
 		lr, lg, lb := r.in.toLinear[0], r.in.toLinear[1], r.in.toLinear[2]
 		for i := 0; i+2 < len(rgb); i += 3 {
 			src[i], src[i+1], src[i+2] = lr[rgb[i]], lg[rgb[i+1]], lb[rgb[i+2]]
+		}
+		if m := r.mix; m != nil {
+			for i := 0; i+2 < len(src); i += 3 {
+				a, b, c := src[i], src[i+1], src[i+2]
+				src[i] = m[0][0]*a + m[0][1]*b + m[0][2]*c
+				src[i+1] = m[1][0]*a + m[1][1]*b + m[1][2]*c
+				src[i+2] = m[2][0]*a + m[2][1]*b + m[2][2]*c
+			}
+		}
+		switch {
+		case gray != nil:
+			pix := gray.Pix[y*gray.Stride:][:fw]
+			for x := range fw {
+				pix[x] = code[0][rgb[x*3]]
+			}
+		case rgba != nil && r.mix != nil:
+			// Mixed, a pixel's channels are not each of one value: encoded
+			// from its light, as the frame is (toRGBA).
+			pix := rgba.Pix[y*rgba.Stride:][:fw*4]
+			for x := range fw {
+				pix[x*4] = r.whole.encode(0, src[x*3])
+				pix[x*4+1] = r.whole.encode(1, src[x*3+1])
+				pix[x*4+2] = r.whole.encode(2, src[x*3+2])
+				pix[x*4+3] = 255
+			}
+		case rgba != nil:
+			pix := rgba.Pix[y*rgba.Stride:][:fw*4]
+			for x := range fw {
+				pix[x*4] = code[0][rgb[x*3]]
+				pix[x*4+1] = code[1][rgb[x*3+1]]
+				pix[x*4+2] = code[2][rgb[x*3+2]]
+				pix[x*4+3] = 255
+			}
 		}
 		if line != nil {
 			acrossRow(line, dst, ws)

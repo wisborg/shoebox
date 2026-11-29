@@ -30,6 +30,7 @@ func servedOf(t *testing.T, p *Profile) Space {
 // profiles write them, called by its space's name, of a D50 white, and
 // names no device, maker, creator or date.
 func TestServed(t *testing.T) {
+	needSystemProfiles(t)
 	for _, c := range []struct{ file, name string }{
 		{"Display P3.icc", "Display P3"},
 		{"sRGB Profile.icc", "sRGB"},
@@ -40,9 +41,12 @@ func TestServed(t *testing.T) {
 		{"Generic RGB Profile.icc", "RGB"},
 		{"DCI(P3) RGB.icc", "RGB"},
 	} {
-		b, err := os.ReadFile("/System/Library/ColorSync/Profiles/" + c.file)
+		b, err := os.ReadFile(systemProfiles + c.file)
 		if err != nil {
-			t.Skip("no macOS profiles here")
+			// One a system has not (an older macOS's): the rest are still
+			// checked.
+			t.Logf("%s: not here: %v", c.file, err)
+			continue
 		}
 		// Device and maker fields filled in, as a camera's might be.
 		dirty := append([]byte{}, b...)
@@ -67,14 +71,21 @@ func TestServed(t *testing.T) {
 		a, _ := p.Colorants()
 		was, _ := orig.Simple()
 		o, _ := orig.Colorants()
-		// Of its own primaries, and its own curve if that is a known one;
-		// sRGB's if it is not (DCI-P3's gamma of 2.6).
+		// Of its own primaries, or BT.2020's if they are of no known space
+		// (Generic RGB's, DCI-P3's), and its own curve if that is a known
+		// one, or sRGB's (DCI-P3's gamma of 2.6).
 		want := was[0]
-		if _, known := knownCurve(want); !known {
+		if name, known := knownCurve(want); !known || !servedAsItIs(name) {
 			want = SRGBCurve{}
+		}
+		if s.Converted {
+			o = colorantsOf(chromaticities[9])
 		}
 		if !Same(a, curves, o, want) || !Same(a, curves, s.Colorants, s.Curves[0]) {
 			t.Errorf("%s: served otherwise than it is", c.file)
+		}
+		if s.Converted != (c.file == "Generic RGB Profile.icc" || c.file == "DCI(P3) RGB.icc") {
+			t.Errorf("%s: converted %v", c.file, s.Converted)
 		}
 		if got := Name(a, curves); got != c.name || s.Name != c.name {
 			t.Errorf("%s: called %q and %q, want %q", c.file, got, s.Name, c.name)
@@ -253,6 +264,7 @@ func TestKeyIsOfTheColour(t *testing.T) {
 // A cICP's spaces, as worked out from their chromaticities, are those the
 // spaces' own profiles give, as near as profiles write them.
 func TestCICPIsAsTheProfilesAre(t *testing.T) {
+	needSystemProfiles(t)
 	for _, c := range []struct {
 		file                string
 		primaries, transfer byte
@@ -262,9 +274,12 @@ func TestCICPIsAsTheProfilesAre(t *testing.T) {
 		{"ITU-709.icc", 1, 1},
 		{"ITU-2020.icc", 9, 14},
 	} {
-		b, err := os.ReadFile("/System/Library/ColorSync/Profiles/" + c.file)
+		b, err := os.ReadFile(systemProfiles + c.file)
 		if err != nil {
-			t.Skip("no macOS profiles here")
+			// One a system has not (an older macOS's): the rest are still
+			// checked.
+			t.Logf("%s: not here: %v", c.file, err)
+			continue
 		}
 		p, _ := Parse(b)
 		colorants, _ := p.Colorants()
@@ -482,5 +497,17 @@ func TestATableThatFallsSlowlyIsRefused(t *testing.T) {
 	}
 	if _, err := ParseCurve(curv(points...)); err == nil {
 		t.Error("a table that falls slowly taken")
+	}
+}
+
+// systemProfiles is where macOS keeps its colour profiles.
+const systemProfiles = "/System/Library/ColorSync/Profiles/"
+
+// needSystemProfiles skips a test that is of macOS's profiles where there
+// are none.
+func needSystemProfiles(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(systemProfiles); err != nil {
+		t.Skip("no macOS profiles here")
 	}
 }
