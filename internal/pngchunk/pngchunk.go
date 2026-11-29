@@ -33,28 +33,41 @@ type Chunk struct {
 // IDAT chunks are not checked: they are most of a PNG, and the image
 // decoder, which reads them, checks them as it reads.
 func Chunks(png []byte) ([]Chunk, error) {
-	if !bytes.HasPrefix(png, signature) {
-		return nil, errors.New("pngchunk: not a PNG (no signature)")
-	}
 	var chunks []Chunk
+	err := walk(png, func(typ, data []byte) {
+		chunks = append(chunks, Chunk{string(typ), data})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return chunks, nil
+}
+
+// walk hands fn each of a PNG's chunks, its type and its data, in their
+// order, up to and including IEND, checked as Chunks checks them, and
+// keeps none of them.
+func walk(png []byte, fn func(typ, data []byte)) error {
+	if !bytes.HasPrefix(png, signature) {
+		return errors.New("pngchunk: not a PNG (no signature)")
+	}
 	for at := len(signature); ; {
 		if at+12 > len(png) {
-			return nil, errors.New("pngchunk: ends before IEND")
+			return errors.New("pngchunk: ends before IEND")
 		}
 		n := uint64(binary.BigEndian.Uint32(png[at:]))
 		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
-			return nil, fmt.Errorf("pngchunk: a chunk of %d bytes runs past the end", n)
+			return fmt.Errorf("pngchunk: a chunk of %d bytes runs past the end", n)
 		}
 		typ := png[at+4 : at+8]
 		data := png[at+8 : at+8+int(n)]
 		crc := binary.BigEndian.Uint32(png[at+8+int(n):])
 		if string(typ) != "IDAT" && crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != crc {
-			return nil, fmt.Errorf("pngchunk: chunk %q fails its CRC", typ)
+			return fmt.Errorf("pngchunk: chunk %q fails its CRC", typ)
 		}
-		chunks = append(chunks, Chunk{string(typ), data})
+		fn(typ, data)
 		at += 12 + int(n)
 		if string(typ) == "IEND" {
-			return chunks, nil
+			return nil
 		}
 	}
 }
@@ -64,9 +77,31 @@ type PNG struct {
 	chunks []Chunk
 }
 
-// Read reads a PNG's chunks.
+// Read reads a PNG's chunks, every one checked (Chunks), keeping only
+// those it is asked for: the colour chunks, eXIf, and the first PLTE and
+// IDAT, where colour chunks stop counting (colourChunk). A PNG of many
+// other chunks costs nothing held.
 func Read(png []byte) (*PNG, error) {
-	chunks, err := Chunks(png)
+	var chunks []Chunk
+	plte, idat := false, false
+	err := walk(png, func(typ, data []byte) {
+		switch string(typ) {
+		case "iCCP", "cICP", "gAMA", "cHRM", "sRGB", "eXIf":
+		case "PLTE":
+			if plte {
+				return
+			}
+			plte = true
+		case "IDAT":
+			if idat {
+				return
+			}
+			idat = true
+		default:
+			return
+		}
+		chunks = append(chunks, Chunk{string(typ), data})
+	})
 	if err != nil {
 		return nil, err
 	}

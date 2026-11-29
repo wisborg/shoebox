@@ -168,22 +168,22 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 	if err := checkPixels(cfg.Width, cfg.Height); err != nil {
 		return nil, err
 	}
+	grey := cfg.ColorModel == color.GrayModel
 	if cfg.ColorModel == color.CMYKModel {
 		// Go would take CMYK into RGB with no regard to ink: the system's.
-		return throughSips(ctx, b, "jpg", "a CMYK JPEG", jpegGrey(b))
+		return throughSips(ctx, b, "jpg", "a CMYK JPEG", grey)
 	}
 	segs, err := jpegseg.Read(b)
 	if err != nil {
-		return throughSips(ctx, b, "jpg", "a JPEG whose segments are not as the format says", jpegGrey(b))
+		return throughSips(ctx, b, "jpg", "a JPEG whose segments are not as the format says", grey)
 	}
 	raw, err := segs.ICC()
 	if err != nil {
 		// A profile that cannot be put together is the system's to make
 		// sense of, as a browser's colour management would, not a reason
 		// to lose the photo.
-		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile cannot be put together", jpegGrey(b))
+		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile cannot be put together", grey)
 	}
-	grey := cfg.ColorModel == color.GrayModel
 	// An RGB profile on a grey JPEG is applied, as Chrome and Firefox
 	// apply it: each grey value is the same in all three of its channels.
 	p, ok := profileOf(raw, grey, true)
@@ -192,14 +192,14 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 		c, ok = colourOf(p, grey, stated{})
 	}
 	if !ok {
-		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile is of lookup tables, or cannot be read", jpegGrey(b))
+		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile is of lookup tables, or cannot be read", grey)
 	}
 	img, err := jpeg.Decode(bytes.NewReader(b))
 	if err != nil {
 		// Coded as Go does not take, or damaged, which shows only past
 		// its header (a DC coefficient past its range, a marker after the
 		// first scan; cut short, a stray marker in its image data).
-		return throughSips(ctx, b, "jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err), jpegGrey(b))
+		return throughSips(ctx, b, "jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err), grey)
 	}
 	return newPhoto(img, orientation(segs.Exif()), c, grey), nil
 }
@@ -279,17 +279,18 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool) (*photo, 
 // header, which one Go cannot decode has too: grey, which sips decodes
 // into an RGB PNG.
 func jpegGrey(b []byte) bool {
-	segs, err := jpegseg.Segments(b)
-	if err != nil {
-		return false
-	}
-	for _, s := range segs {
+	grey := false
+	// Up to the frame header: what is past it, damaged or not, does not
+	// change what it says.
+	jpegseg.Walk(b, func(s jpegseg.Segment) bool {
 		// The frame headers, SOF0 to SOF15, but for DHT, JPG and DAC.
 		if s.Marker >= 0xc0 && s.Marker <= 0xcf && s.Marker != 0xc4 && s.Marker != 0xc8 && s.Marker != 0xcc {
-			return len(s.Data) > 5 && s.Data[5] == 1
+			grey = len(s.Data) > 5 && s.Data[5] == 1
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return grey
 }
 
 // profileOf is a photo's raw profile, parsed, and whether Go may go on to

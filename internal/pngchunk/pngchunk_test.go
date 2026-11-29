@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
+	"runtime"
 	"testing"
 )
 
@@ -160,5 +161,31 @@ func TestColourAfterThePaletteIsPassedOver(t *testing.T) {
 	late = append(late, p[at:]...)
 	if g := read(t, late).Colour().Gamma; g != 0 {
 		t.Errorf("a gAMA after the palette taken: %d", g)
+	}
+}
+
+// A PNG of a great many chunks Shoebox does not read costs nothing held:
+// they are checked, and passed over.
+func TestReadKeepsOnlyWhatItReads(t *testing.T) {
+	p := encoded(t)
+	at := 8 + 12 + 13
+	text := chunk("tEXt", nil)
+	many := append([]byte{}, p[:at]...)
+	for range 200_000 {
+		many = append(many, text...)
+	}
+	many = append(many, p[at:]...)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f, err := Read(many)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Errorf("reading 200,000 tEXt chunks allocated %d bytes", got)
+	}
+	if f.Exif() != nil {
+		t.Error("EXIF where there is none")
 	}
 }

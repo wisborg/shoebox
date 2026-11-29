@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image"
 	"image/jpeg"
+	"runtime"
 	"testing"
 )
 
@@ -162,4 +163,27 @@ func FuzzJPEG(f *testing.F) {
 			}
 		}
 	})
+}
+
+// A header of a great many empty segments costs nothing held: only those
+// read from (APP1, APP2) are kept.
+func TestReadKeepsOnlyWhatItReads(t *testing.T) {
+	b := []byte{0xff, 0xd8}
+	for range 500_000 {
+		b = append(b, 0xff, 0xe0, 0, 2) // an empty APP0
+	}
+	b = append(b, 0xff, 0xda, 0, 2)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	j, err := Read(b)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Errorf("reading half a million empty segments allocated %d bytes", got)
+	}
+	if j.Exif() != nil {
+		t.Error("EXIF where there is none")
+	}
 }

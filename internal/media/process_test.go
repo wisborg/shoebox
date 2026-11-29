@@ -1777,3 +1777,30 @@ func TestARenditionMadeSmallerIsSharpened(t *testing.T) {
 		t.Error("the 640 rendition is not the photo at 640, sharpened")
 	}
 }
+
+// A grey JPEG Go cannot decode, whose header past its frame header is
+// damaged (a stray marker), is still known to be grey by that frame
+// header, so that sips's RGB PNG of it is read as grey (throughSips).
+func TestAGreyKnownByItsFrameHeader(t *testing.T) {
+	b := twelveBitJPEG(48, 32, func(bx, by int) int { return 1000 + 300*bx })
+	// A stray TEM marker after the frame header, which jpegseg refuses.
+	sof := bytes.Index(b, []byte{0xff, 0xc1})
+	n := int(b[sof+2])<<8 | int(b[sof+3])
+	odd := append(append(append([]byte{}, b[:sof+2+n]...), 0xff, 0x01), b[sof+2+n:]...)
+	if _, err := jpegseg.Segments(odd); err == nil {
+		t.Fatal("the stray marker not refused")
+	}
+	if !jpegGrey(odd) || jpegGrey(writtenJPEG(t, marked(16, 16))) {
+		t.Error("grey not known by the frame header, or colour taken for it")
+	}
+}
+
+// writtenJPEG is img as Go writes a JPEG of it.
+func writtenJPEG(t *testing.T, img image.Image) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}

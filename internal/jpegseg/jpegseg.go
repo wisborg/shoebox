@@ -30,16 +30,31 @@ type Segment struct {
 // start-of-image marker to its first start-of-scan, which it includes;
 // what follows is image data.
 func Segments(jpeg []byte) ([]Segment, error) {
-	if len(jpeg) < 2 || jpeg[0] != 0xff || jpeg[1] != soi {
-		return nil, errors.New("jpegseg: not a JPEG (no start-of-image marker)")
-	}
 	var segs []Segment
+	err := Walk(jpeg, func(s Segment) bool {
+		segs = append(segs, s)
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return segs, nil
+}
+
+// Walk hands fn the marker segments of a JPEG in their order, as Segments
+// returns them, without keeping them: a header of many empty segments
+// costs nothing held. fn returning false stops the walk there, with no
+// error, whatever comes after.
+func Walk(jpeg []byte, fn func(Segment) bool) error {
+	if len(jpeg) < 2 || jpeg[0] != 0xff || jpeg[1] != soi {
+		return errors.New("jpegseg: not a JPEG (no start-of-image marker)")
+	}
 	for at := 2; ; {
 		// Stray bytes between segments, as some cameras and editors leave,
 		// are passed over, as decoders and browsers pass over them; then
 		// any number of 0xff fill bytes may come before a marker.
 		if next := bytes.IndexByte(jpeg[min(at, len(jpeg)):], 0xff); next < 0 {
-			return nil, fmt.Errorf("jpegseg: no marker after byte %d", at)
+			return fmt.Errorf("jpegseg: no marker after byte %d", at)
 		} else {
 			at += next
 		}
@@ -47,7 +62,7 @@ func Segments(jpeg []byte) ([]Segment, error) {
 			at++
 		}
 		if at >= len(jpeg) {
-			return nil, errors.New("jpegseg: ends in fill bytes")
+			return errors.New("jpegseg: ends in fill bytes")
 		}
 		marker := jpeg[at]
 		at++
@@ -58,19 +73,21 @@ func Segments(jpeg []byte) ([]Segment, error) {
 			// decoder and libjpeg pass over them.
 			continue
 		case marker == soi || marker == eoi || marker == 0x01:
-			return nil, fmt.Errorf("jpegseg: marker 0x%02x before the image data", marker)
+			return fmt.Errorf("jpegseg: marker 0x%02x before the image data", marker)
 		}
 		if at+2 > len(jpeg) {
-			return nil, fmt.Errorf("jpegseg: marker 0x%02x has no length", marker)
+			return fmt.Errorf("jpegseg: marker 0x%02x has no length", marker)
 		}
 		n := int(jpeg[at])<<8 | int(jpeg[at+1])
 		if n < 2 || at+n > len(jpeg) {
-			return nil, fmt.Errorf("jpegseg: marker 0x%02x's %d bytes run past the end", marker, n)
+			return fmt.Errorf("jpegseg: marker 0x%02x's %d bytes run past the end", marker, n)
 		}
-		segs = append(segs, Segment{marker, jpeg[at+2 : at+n]})
+		if !fn(Segment{marker, jpeg[at+2 : at+n]}) {
+			return nil
+		}
 		at += n
 		if marker == sos {
-			return segs, nil
+			return nil
 		}
 	}
 }
@@ -82,9 +99,16 @@ type JPEG struct {
 	segs []Segment
 }
 
-// Read reads a JPEG's segments (Segments).
+// Read reads a JPEG's segments (Segments), keeping only those its EXIF and
+// its profile are in (APP1, APP2).
 func Read(jpeg []byte) (*JPEG, error) {
-	segs, err := Segments(jpeg)
+	var segs []Segment
+	err := Walk(jpeg, func(s Segment) bool {
+		if s.Marker == app1 || s.Marker == app2 {
+			segs = append(segs, s)
+		}
+		return true
+	})
 	if err != nil {
 		return nil, err
 	}

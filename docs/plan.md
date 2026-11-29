@@ -293,8 +293,10 @@ For each photo:
    hold serial numbers), embedded thumbnails (which can show the photo *before* it was cropped),
    C2PA manifests, Photoshop blocks. An allow-list rather than a block-list, so a metadata
    format nobody has heard of yet is dropped too. The pixels are untouched. PNG and WebP get
-   the same treatment at their chunk level (keep image data, transparency and colour chunks;
-   drop `eXIf`, `tEXt`/`iTXt`, `EXIF`, `XMP `). If the photo needs rotating, the stripped file
+   the same treatment at their chunk level (keep image data and transparency; drop `eXIf`,
+   `tEXt`/`iTXt`, `EXIF`, `XMP `, and the photo's own colour chunks -- `iCCP`, `cICP`, `gAMA`,
+   `cHRM`, `sRGB` -- writing the profile its renditions carry as a new `iCCP`, as for a JPEG;
+   and only where `AsStored`). If the photo needs rotating, the stripped file
    gets a **new** EXIF block that we write, holding the orientation tag and nothing else — it
    reveals nothing, and browsers honour it. (Rotating the JPEG losslessly instead, as
    `jpegtran` does, means rewriting its compressed blocks; worth doing only if we write our own
@@ -344,7 +346,12 @@ a portrait matte, and an HDR gain map.
   decoder. `shoebox import`, run on a Mac, asks the system to decode each HEIC into a temporary
   PNG with Apple's own `sips`, converting a lookup-table profile to Display P3 on the way
   (step 4). (PNG, not TIFF as first planned: `sips` writes the profile and the orientation
-  into it, and Go reads PNG itself, so the first version needs no TIFF decoder.) Phase 0 found `sips` enough: full size, full depth, the colour kept (see below).
+  into it, and Go reads PNG itself, so the first version needs no TIFF decoder.) Phase 0 found `sips` enough: full size, full depth, the colour kept (see below) -- full
+  depth where the photo's colour is kept as it is. Converted to Display P3 (`-m`), `sips`
+  writes 8 bits a channel whatever the source's depth (checked 2026-11: a 16-bit PNG and a
+  10-bit HEIC both come out at 8 bits, as PNG or TIFF), so a converted photo -- every one with
+  a lookup-table profile -- is quantised to 8 bits before it is resized. Keeping its depth
+  would take another way to convert than `sips`: an open question.
   From the decoded pixels on, the photo goes through the same pipeline as any other.
 - **The full-size file is a high-quality JPEG** (4:4:4, high quality, in Display P3 or the
   profile written anew of the source's own simple one, step 4).

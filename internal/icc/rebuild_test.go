@@ -79,7 +79,8 @@ func TestServed(t *testing.T) {
 			want = SRGBCurve{}
 		}
 		if s.Converted {
-			o = colorantsOf(chromaticities[9])
+			// And with sRGB's curve, whatever its own (Generic RGB's 1.8).
+			o, want = colorantsOf(chromaticities[9]), SRGBCurve{}
 		}
 		if !Same(a, curves, o, want) || !Same(a, curves, s.Colorants, s.Curves[0]) {
 			t.Errorf("%s: served otherwise than it is", c.file)
@@ -535,5 +536,20 @@ func TestServedGivesItsAdaptation(t *testing.T) {
 	q, _ := Parse(romm.Profile)
 	if _, ok := q.Tags["chad"]; ok || romm.Name != "ROMM RGB" {
 		t.Errorf("ROMM's profile, of D50's own white, given a chad (%q)", romm.Name)
+	}
+}
+
+// A photo converted out of a device's own primaries is served with sRGB's
+// curve, whatever known curve its own profile had: every converted photo
+// carries the one profile.
+func TestAConvertedPhotoIsServedOneWay(t *testing.T) {
+	odd := [3][3]float64{{0.45, 0.24, 0.0151}, {0.35, 0.67, 0.0901}, {0.1601, 0.0801, 0.7201}}
+	a, _ := Served(odd, [3]Curve{gamma(1.8), gamma(1.8), gamma(1.8)})
+	b, _ := Served(odd, [3]Curve{SRGBCurve{}, SRGBCurve{}, SRGBCurve{}})
+	if !a.Converted || a.Curves[0] != (SRGBCurve{}) || !bytes.Equal(a.Profile, b.Profile) {
+		t.Error("converted photos of two curves served apart")
+	}
+	if bytes.Equal(a.Key, b.Key) {
+		t.Error("converted photos of two curves keyed alike")
 	}
 }

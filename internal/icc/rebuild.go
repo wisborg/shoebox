@@ -121,9 +121,9 @@ type Space struct {
 // linear light, so the space it is served in need not be the photo's:
 // primaries that are a known space's (SamePrimaries) are served as that
 // space's, and others are converted into BT.2020's, which hold nearly
-// every colour there is (Converted); each curve that is a known one
-// (SameCurve) is served as that, but for linear light, which 8 bits hold
-// badly, and any other, which are served as sRGB's.
+// every colour there is (Converted), with sRGB's curve; each curve that is
+// a known one (SameCurve) is served as that, but for linear light, which 8
+// bits hold badly, and any other, which are served as sRGB's.
 //
 // Its Key is what the space the photo is in is known by, so that its
 // pixels are hashed by what they mean: its primaries by their name, or
@@ -164,7 +164,10 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 	for i, c := range curves {
 		key = curveKey(key, c)
 		served[i] = "sRGB"
-		if name, known := knownCurve(c); known && servedAsItIs(name) {
+		// A converted photo is served with sRGB's curve whatever its own:
+		// which known curve a device's own space has would tell it apart
+		// too.
+		if name, known := knownCurve(c); known && servedAsItIs(name) && !s.Converted {
 			served[i] = name
 		} else {
 			exactly = false

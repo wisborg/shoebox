@@ -81,8 +81,10 @@ type Result struct {
 	// every machine: their arithmetic in float32, which one architecture
 	// fuses (arm64) and another does not (amd64), and the system's own
 	// math, may differ in a last bit, and a value on an 8-bit rounding's
-	// edge go either way. PixelHash, of the values as decoded, is the same
-	// everywhere.
+	// edge go either way. PixelHash hashes the values as decoded, which are
+	// the same everywhere, with its space's key, which is the same unless
+	// that space is of no known form and a value of it falls within a last
+	// bit of an edge of the rounding the key is made by.
 	//
 	// AsStored is whether the photo's own values, as its file stores them,
 	// are what Profile describes (nil: sRGB), so that its file may be served
