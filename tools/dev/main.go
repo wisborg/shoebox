@@ -236,6 +236,7 @@ func cmdGates(ctx context.Context, args []string) error {
 		{"clack pin", checkPin},
 		// Not there by default is a skip; not there as named, a failure.
 		{"clack build", func() error { return verifyPin(ctx, repo, !named) }},
+		{"thumbhash", func() error { return sameThumbHash(ctx, repo, !named) }},
 	}
 	status := make([]string, len(gates))
 	failed, interrupted := false, false
@@ -589,6 +590,70 @@ func verifyPin(ctx context.Context, repo string, optional bool) error {
 		}
 	}
 	return nil
+}
+
+// copied are the files Shoebox holds as copies of Clack's, by their path
+// in Clack and in Shoebox (DEPENDENCIES.md, "Code that follows
+// another's"); code is compared past its package comment, which says
+// whose it is.
+var copied = []struct {
+	clack, shoebox string
+	code           bool
+}{
+	{"tools/internal/thumbhash/thumbhash.go", "internal/thumbhash/thumbhash.go", true},
+	{"test/fixtures/thumbhash.json", "internal/thumbhash/testdata/thumbhash.json", false},
+}
+
+// sameThumbHash checks Shoebox's ThumbHash encoder and its fixture are
+// Clack's at the pinned commit, as they are: so that what Shoebox makes is
+// what the decoder of the Clack it serves is tested on, and a pin moved to
+// a Clack whose encoder changed fails until the copy is made again. Read
+// as the pin's build reads the commit (extract), object by object.
+func sameThumbHash(ctx context.Context, repo string, optional bool) error {
+	commit, _, err := readPin()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil && optional {
+		return fmt.Errorf("%w: no Clack repository at %s, so the copy was not compared", errSkipped, repo)
+	}
+	if err := isRepository(ctx, repo); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp("", "shoebox-clack-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if err := extract(ctx, repo, commit, tmp); err != nil {
+		return err
+	}
+	var errs []error
+	for _, c := range copied {
+		theirs, err := os.ReadFile(filepath.Join(tmp, filepath.FromSlash(c.clack)))
+		if err != nil {
+			return fmt.Errorf("Clack %s has no %s: %w", short(commit), c.clack, err)
+		}
+		ours, err := os.ReadFile(filepath.FromSlash(c.shoebox))
+		if err != nil {
+			return err
+		}
+		if c.code {
+			theirs, ours = pastPackageComment(theirs), pastPackageComment(ours)
+		}
+		if !bytes.Equal(theirs, ours) {
+			errs = append(errs, fmt.Errorf("%s is not Clack %s's %s: copy it again, fixture and all", c.shoebox, short(commit), c.clack))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// pastPackageComment is Go source from its package clause on.
+func pastPackageComment(src []byte) []byte {
+	if i := bytes.Index(src, []byte("\npackage ")); i >= 0 {
+		return src[i+1:]
+	}
+	return src
 }
 
 // gitOutput runs git in the repository at repo (gitIn) and returns its

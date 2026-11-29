@@ -55,12 +55,15 @@ type photo struct {
 }
 
 // newPhoto is a photo of img, shown at orientation o, of colour c. Grey,
-// if img is and it is served with no profile, as sRGB: its channels are
-// alike, and its renditions are encoded as grey, of one component. One
-// with an RGB profile applied (profileOf) keeps three, which the profile
-// is of.
+// if img is, its three channels are read by one curve, and it is served
+// with no profile, as sRGB: then its channels are alike, and its
+// renditions are encoded as grey, of one component. One with an RGB
+// profile applied (profileOf) keeps three if the profile is of another
+// space than sRGB, which it is then served in, or if its channels' curves
+// differ, which tints the grey.
 func newPhoto(img image.Image, o int, c colour, grey bool) *photo {
-	return &photo{img, o, c, grey && c.rebuilt == nil}
+	one := &c.in.toLinear[0][0] == &c.in.toLinear[1][0] && &c.in.toLinear[1][0] == &c.in.toLinear[2][0]
+	return &photo{img, o, c, grey && one && c.rebuilt == nil}
 }
 
 // heicBrands are the HEIF brands of an HEVC-coded image (or sequence of
@@ -154,14 +157,15 @@ func load(ctx context.Context, path string) (*photo, error) {
 
 func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(b))
-	if _, ok := errors.AsType[jpeg.UnsupportedError](err); ok {
+	if err != nil {
 		// Coded as Go's decoder does not take -- twelve bits a channel, or
-		// arithmetic coding -- which the system's does: its size asked of
-		// sips, since Go cannot read it, and its colour kept if Go can
-		// read by the profile sips finds (sRGB, if it has none).
-		return throughSips(ctx, b, "jpg", "a JPEG coded as Go does not decode (12 bits a channel, arithmetic coding)")
+		// arithmetic coding -- or damaged, which the system's decoder may
+		// still make sense of, as browsers' do: its size asked of sips,
+		// since Go cannot read it, and its colour kept if Go can read by
+		// the profile sips finds (sRGB, if it has none).
+		return throughSips(ctx, b, "jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err))
 	}
-	if err := checkSize(cfg, err); err != nil {
+	if err := checkPixels(cfg.Width, cfg.Height); err != nil {
 		return nil, err
 	}
 	if cfg.ColorModel == color.CMYKModel {
@@ -180,7 +184,9 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile cannot be put together")
 	}
 	grey := cfg.ColorModel == color.GrayModel
-	p, ok := profileOf(raw, grey)
+	// An RGB profile on a grey JPEG is applied, as Chrome and Firefox
+	// apply it: each grey value is the same in all three of its channels.
+	p, ok := profileOf(raw, grey, true)
 	var c colour
 	if ok {
 		c, ok = colourOf(p, grey, stated{})
@@ -189,13 +195,11 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 		return throughSips(ctx, b, "jpg", "a JPEG whose colour profile is of lookup tables, or cannot be read")
 	}
 	img, err := jpeg.Decode(bytes.NewReader(b))
-	if _, ok := errors.AsType[jpeg.UnsupportedError](err); ok {
-		// Coded as Go does not take, which shows only past its header
-		// (a DC coefficient past its range, a marker after the first scan).
-		return throughSips(ctx, b, "jpg", "a JPEG coded as Go does not decode")
-	}
 	if err != nil {
-		return nil, err
+		// Coded as Go does not take, or damaged, which shows only past
+		// its header (a DC coefficient past its range, a marker after the
+		// first scan; cut short, a stray marker in its image data).
+		return throughSips(ctx, b, "jpg", fmt.Sprintf("a JPEG Go cannot decode (%v)", err))
 	}
 	return newPhoto(img, orientation(segs.Exif()), c, grey), nil
 }
@@ -206,38 +210,62 @@ var errSipsColour = errors.New("sips gave colour Shoebox cannot read")
 // loadPNG reads a PNG. fromSips: it is sips's decoding of a photo, whose
 // colour must be one Go reads by now.
 func loadPNG(ctx context.Context, b []byte, fromSips bool) (*photo, error) {
+	// A PNG Go cannot read -- damaged, a chunk failing its CRC -- is the
+	// system's to make sense of, as browsers' decoders do; sips's own
+	// must be read.
+	damaged := func(err error) (*photo, error) {
+		if fromSips {
+			return nil, fmt.Errorf("sips's PNG: %w", err)
+		}
+		return throughSips(ctx, b, "png", fmt.Sprintf("a PNG Go cannot decode (%v)", err))
+	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(b))
-	if err := checkSize(cfg, err); err != nil {
+	if err != nil {
+		return damaged(err)
+	}
+	if err := checkPixels(cfg.Width, cfg.Height); err != nil {
 		return nil, err
 	}
 	f, err := pngchunk.Read(b)
 	if err != nil {
-		return nil, err
+		return damaged(err)
 	}
-	raw, err := f.ICC()
 	// Grey by its header's colour type (grey, or grey and alpha), not by
 	// the model Go decodes it to.
 	grey := b[25] == 0 || b[25] == 4
+	chunks := f.Colour()
 	var c colour
-	ok := err == nil
-	if ok {
+	ok := true
+	if chunks.CICP != nil {
+		// A cICP comes before any profile: the space it names is the
+		// photo's, whatever its profile says, or whether it can be read
+		// at all (PNG, third edition), as browsers take it.
+		c, ok = colourOf(nil, grey, pngStated(chunks, false))
+	} else {
+		raw, err := f.ICC()
+		ok = err == nil
 		var p *icc.Profile
-		if p, ok = profileOf(raw, grey); ok {
+		// An RGB profile on a grey PNG is passed over, which the format
+		// forbids, as libpng passes over it.
+		if ok {
+			p, ok = profileOf(raw, grey, false)
+		}
+		if ok {
 			// Whether it has a profile, used or not: gAMA and cHRM come
 			// after any, and a profile of another space, passed over, does
 			// not let them speak -- browsers show the photo as sRGB.
-			c, ok = colourOf(p, grey, pngStated(f.Colour(), raw != nil))
+			c, ok = colourOf(p, grey, pngStated(chunks, raw != nil))
 		}
 	}
 	if !ok {
 		if fromSips {
 			return nil, errSipsColour
 		}
-		return throughSips(ctx, b, "png", "a PNG whose colour profile is of lookup tables, or cannot be read, or whose cICP, gAMA or cHRM give a space Shoebox does not know (PQ, HLG, limited range, a gamma past all reason, primaries with no gamma) or one its profile disagrees with")
+		return throughSips(ctx, b, "png", "a PNG whose colour profile is of lookup tables, or cannot be read, or whose cICP, gAMA or cHRM give a space Shoebox does not know (PQ, HLG, limited range, a gamma past all reason, primaries with no gamma)")
 	}
 	img, err := png.Decode(bytes.NewReader(b))
 	if err != nil {
-		return nil, err
+		return damaged(err)
 	}
 	// A photo is opaque, and is served as JPEG, which has no transparency:
 	// what is transparent would show what was under it.
@@ -251,10 +279,10 @@ func loadPNG(ctx context.Context, b []byte, fromSips bool) (*photo, error) {
 // read the photo: nil, for none, or for one of another space than the
 // photo's (grey, CMYK or Lab on a colour photo; CMYK or Lab on a grey
 // one), which is passed over, as browsers pass over it. An RGB profile on
-// a grey photo is applied, as Chrome and Firefox apply it: each grey
-// value is the same in all three of its channels. A profile that cannot
-// be parsed is the system's to make sense of.
-func profileOf(raw []byte, grey bool) (*icc.Profile, bool) {
+// a grey photo is applied if rgbOnGrey (a JPEG's), and passed over if not
+// (a PNG's). A profile that cannot be parsed is the system's to make
+// sense of.
+func profileOf(raw []byte, grey, rgbOnGrey bool) (*icc.Profile, bool) {
 	if raw == nil {
 		return nil, true
 	}
@@ -262,7 +290,7 @@ func profileOf(raw []byte, grey bool) (*icc.Profile, bool) {
 	if err != nil {
 		return nil, false
 	}
-	if p.Space == "RGB " || (grey && p.Space == "GRAY") {
+	if grey && p.Space == "GRAY" || (!grey || rgbOnGrey) && p.Space == "RGB " {
 		return p, true
 	}
 	return nil, true
@@ -278,10 +306,10 @@ type stated struct {
 }
 
 // pngStated is what a PNG's colour chunks say of its space, besides its
-// profile (hasProfile). A cICP comes before a profile, and must be the
-// same space as it, or makes one of none; a cICP of a space Shoebox does
-// not know (PQ, HLG), or of limited range or a matrix, is the system's
-// to read. gAMA and cHRM come after a profile and an sRGB chunk; without
+// profile (hasProfile). A cICP comes before a profile, and is the photo's
+// space whatever the profile says (loadPNG passes it over); a cICP of a
+// space Shoebox does not know (PQ, HLG), or of limited range or a matrix,
+// is the system's to read. gAMA and cHRM come after a profile and an sRGB chunk; without
 // either, they make a space as browsers make it: gAMA's power for a curve,
 // and cHRM's primaries, or sRGB's without one. A gAMA of 1/2.2 of sRGB's
 // primaries is how many tools write sRGB, and is taken for it; primaries
@@ -316,13 +344,6 @@ func pngStated(c pngchunk.Colour, hasProfile bool) stated {
 	return stated{set: true, colorants: colorants, curve: icc.Gamma(power)}
 }
 
-func checkSize(c image.Config, err error) error {
-	if err != nil {
-		return err
-	}
-	return checkPixels(c.Width, c.Height)
-}
-
 func checkPixels(w, h int) error {
 	if w <= 0 || h <= 0 {
 		return fmt.Errorf("a size of %d by %d pixels, which is none", w, h)
@@ -343,25 +364,29 @@ func checkPixels(w, h int) error {
 // colour is how a photo's values are read and written: the transfer they
 // come in by and the one they go out by; the profile they go out in,
 // written anew (nil for sRGB), and its space's name and primaries, as
-// served; and what is hashed of its colour space with its pixels.
+// served; what is hashed of its colour space with its pixels; and whether
+// the photo's values as stored are what that profile describes, the
+// curves it is written by its own (icc.Space's AsStored).
 type colour struct {
 	in, out   *transfer
 	rebuilt   []byte
 	space     string
 	colorants [3][3]float64
 	key       []byte
+	asStored  bool
 }
 
 // srgbColour is the colour of a photo in sRGB, tagged or not: served as
 // sRGB, with no profile -- the same photo either way.
-var srgbColour = colour{srgb, srgb, nil, "sRGB", icc.SRGBColorants, nil}
+var srgbColour = colour{srgb, srgb, nil, "sRGB", icc.SRGBColorants, nil, true}
 
 // colourOf is the colour of a photo's profile (profileOf), and whether Go
 // can read by it: none, sRGB itself, any other simple RGB profile, or a
-// grey one of a tone curve. said is the space the photo's other colour
-// chunks say it is in (pngStated): it must be the profile's, or makes one
-// of none. A grey photo -- grey, its profile grey or none -- has a curve
-// and no primaries, whichever way its curve is given (greyColour).
+// grey one of a tone curve. said is the space a PNG's other colour
+// chunks say it is in (pngStated), for one with no profile: a cICP passes
+// any profile over (loadPNG), and gAMA and cHRM speak only where there is
+// none. A grey photo -- grey, its profile grey or none -- has a curve and
+// no primaries, whichever way its curve is given (greyColour).
 func colourOf(p *icc.Profile, grey bool, said stated) (colour, bool) {
 	if said.unknown {
 		return colour{}, false
@@ -379,9 +404,6 @@ func colourOf(p *icc.Profile, grey bool, said stated) (colour, bool) {
 		return rgbColour(said.colorants, [3]icc.Curve{said.curve, said.curve, said.curve})
 	}
 	if g, ok := p.Grey(); ok {
-		if said.set && !icc.SameCurve(g, said.curve) {
-			return colour{}, false
-		}
 		return greyColour(g), true
 	}
 	curves, ok := p.Simple()
@@ -392,9 +414,6 @@ func colourOf(p *icc.Profile, grey bool, said stated) (colour, bool) {
 	if err != nil {
 		return colour{}, false
 	}
-	if said.set && !icc.Same(colorants, curves, said.colorants, said.curve) {
-		return colour{}, false
-	}
 	return rgbColour(colorants, curves)
 }
 
@@ -403,7 +422,8 @@ func colourOf(p *icc.Profile, grey bool, said stated) (colour, bool) {
 // by its curve, as an RGB space is (icc.GreyKey): none for sRGB's, whose
 // grey is the same photo untagged.
 func greyColour(g icc.Curve) colour {
-	return colour{newTransfer([3]icc.Curve{g, g, g}), srgb, nil, "sRGB", icc.SRGBColorants, icc.GreyKey(g)}
+	key := icc.GreyKey(g)
+	return colour{readTransfer([3]icc.Curve{g, g, g}), srgb, nil, "sRGB", icc.SRGBColorants, key, key == nil}
 }
 
 // rgbColour is the colour of an RGB space, as icc.Served serves it: its
@@ -421,9 +441,9 @@ func rgbColour(colorants [3][3]float64, curves [3]icc.Curve) (colour, bool) {
 	case s.Name == "sRGB" && s.Key == nil:
 		return srgbColour, true
 	case s.Name == "sRGB":
-		return colour{newTransfer(curves), srgb, nil, "sRGB", icc.SRGBColorants, s.Key}, true
+		return colour{readTransfer(curves), srgb, nil, "sRGB", icc.SRGBColorants, s.Key, false}, true
 	}
-	return colour{newTransfer(curves), newTransfer(s.Curves), s.Profile, s.Name, s.Colorants, s.Key}, true
+	return colour{readTransfer(curves), newTransfer(s.Curves), s.Profile, s.Name, s.Colorants, s.Key, s.AsStored}, true
 }
 
 // readable reports whether Go can read by a raw profile, without making
@@ -477,8 +497,8 @@ func throughSips(ctx context.Context, b []byte, ext, what string) (*photo, error
 	// Its size and its profile, in one call. No profile -- sips could not
 	// give one -- leaves it to be converted.
 	extracted := filepath.Join(dir, "profile.icc")
-	out, err := sips(ctx, "-g", "pixelWidth", "-g", "pixelHeight", "--extractProfile", extracted, in)
-	if err != nil {
+	out, first := sips(ctx, "-g", "pixelWidth", "-g", "pixelHeight", "--extractProfile", extracted, in)
+	if first != nil {
 		// No profile to extract fails the call: its size, then, alone.
 		if out, err = sips(ctx, "-g", "pixelWidth", "-g", "pixelHeight", in); err != nil {
 			return nil, err
@@ -487,6 +507,14 @@ func throughSips(ctx context.Context, b []byte, ext, what string) (*photo, error
 	size := map[string]int{}
 	for _, m := range sipsSize.FindAllStringSubmatch(string(out), -1) {
 		size[m[1]], _ = strconv.Atoi(m[2])
+	}
+	if _, ok := size["Width"]; !ok {
+		// A photo sips cannot read is given a size of "<nil>", and no
+		// error, by the second call: the first said why.
+		if first == nil {
+			first = errors.New("it gave no size")
+		}
+		return nil, fmt.Errorf("sips could not read it: %w", first)
 	}
 	if err := checkPixels(size["Width"], size["Height"]); err != nil {
 		return nil, err

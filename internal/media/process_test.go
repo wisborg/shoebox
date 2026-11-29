@@ -372,7 +372,8 @@ func withChunk(t testing.TB, path, typ string, data []byte) {
 
 // A Display P3 PNG with a cICP that agrees, as macOS writes them, is read
 // by Go, as it would be without the cICP; one whose cICP disagrees with
-// its profile is not taken as either. A gAMA of 1/2.2 alone is sRGB.
+// its profile, or whose profile cannot be read, is read by its cICP, which
+// comes first. A gAMA of 1/2.2 alone is sRGB.
 func TestPNGColourChunksThatAgree(t *testing.T) {
 	dir := t.TempDir()
 	img := marked(300, 200)
@@ -397,9 +398,24 @@ func TestPNGColourChunksThatAgree(t *testing.T) {
 			t.Errorf("a cICP of %v: %+v, want the system's to read", c, s)
 		}
 	}
-	p3, _ := icc.Parse(simpleProfile(t))
-	if _, ok := colourOf(p3, false, srgbSaid); ok {
-		t.Error("a cICP of sRGB over a P3 profile taken as either")
+	runs := watchSips(t)
+	untagged, err := Process(t.Context(), writePNG(t, dir, "untagged.png", img, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := writePNGWithProfile(t, dir, "over.png", img, simpleProfile(t))
+	withChunk(t, over, "cICP", []byte{1, 13, 0, 1})
+	broken := writePNG(t, dir, "broken.png", img, 0)
+	withChunk(t, broken, "iCCP", []byte("broken\x00\x00not zlib"))
+	withChunk(t, broken, "cICP", []byte{1, 13, 0, 1})
+	for _, path := range []string{over, broken} {
+		r, err := Process(t.Context(), path)
+		if err != nil || r.PixelHash != untagged.PixelHash || r.Space != "sRGB" {
+			t.Errorf("%s: a cICP of sRGB over another profile not read by it: %v", filepath.Base(path), err)
+		}
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
 	}
 	gamma := writePNG(t, dir, "gamma.png", img, 0)
 	withChunk(t, gamma, "gAMA", []byte{0, 0, 0xb1, 0x8f})
@@ -1203,9 +1219,18 @@ func TestAGreyIsItsCurve(t *testing.T) {
 	if n := runs(); n != 0 {
 		t.Errorf("sips run %d times", n)
 	}
-	p, _ := icc.Parse(greySRGB())
-	if _, ok := colourOf(p, true, stated{set: true, colorants: icc.SRGBColorants, curve: icc.Gamma(1)}); ok {
-		t.Error("a grey profile taken with a cICP of another curve")
+	// A cICP of a linear curve comes before a grey profile of sRGB's: the
+	// photo is the one of a linear grey profile.
+	linear := process("linear.png", greyProfile(256))
+	if r := process("over.png", greySRGB(), []byte("cICP\x01\x08\x00\x01")); r.PixelHash != linear.PixelHash {
+		t.Error("a grey with a cICP of another curve than its profile's not read by the cICP")
+	}
+	// An RGB profile on a grey PNG, which the format forbids, is passed
+	// over, as libpng passes over it.
+	colorants, curve, _ := icc.CICP(1, 8)
+	served, _ := icc.Served(colorants, [3]icc.Curve{curve, curve, curve})
+	if r := process("rgb.png", served.Profile); r.PixelHash != plain.PixelHash {
+		t.Error("an RGB profile on a grey PNG applied")
 	}
 }
 
@@ -1312,8 +1337,12 @@ func TestEncodedByTheServedCurve(t *testing.T) {
 	if !ok || c.space != "Display P3" {
 		t.Fatalf("read as %q", c.space)
 	}
-	if &c.out.toCode[0][0] != &srgb.toCode[0][0] || &c.in.toCode[0][0] == &srgb.toCode[0][0] {
+	if &c.out.toCode[0][0] != &srgb.toCode[0][0] || &c.in.toLinear[0][0] == &srgb.toLinear[0][0] {
 		t.Error("not read by its own curve and encoded by the served one")
+	}
+	// What it is read by is not written by: no tables for that are made.
+	if c.in.toCode[0] != nil {
+		t.Error("encoding tables made for the curve it is read by")
 	}
 }
 
@@ -1381,8 +1410,9 @@ func TestAJPEGGoRefusesAsItDecodes(t *testing.T) {
 		}
 		return
 	}
-	if runs() == 0 {
-		t.Errorf("sips not asked: %v", err)
+	// Asked, and saying, as it cannot read it either, that it could not.
+	if runs() == 0 || err == nil || !strings.Contains(err.Error(), "sips could not read it") {
+		t.Errorf("sips not asked, or its failure not told: %v", err)
 	}
 }
 
@@ -1397,5 +1427,143 @@ func TestSRGBTaggedIsReadAsSRGB(t *testing.T) {
 	c, ok := colourOf(p, false, stated{})
 	if !ok || c.in != srgb || c.key != nil {
 		t.Error("an sRGB profile not read as sRGB")
+	}
+}
+
+// rgbProfile is a simple RGB profile of these primaries (D50) and a curve
+// tag for each channel, made here.
+func rgbProfile(colorants [3][3]float64, trc [3][]byte) []byte {
+	xyz := func(v [3]float64) []byte {
+		b := append([]byte("XYZ "), 0, 0, 0, 0)
+		for _, c := range v {
+			b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(c*65536))))
+		}
+		return b
+	}
+	tags := []struct {
+		sig  string
+		data []byte
+	}{
+		{"wtpt", xyz([3]float64{0.9642, 1, 0.8249})},
+		{"rXYZ", xyz(colorants[0])}, {"gXYZ", xyz(colorants[1])}, {"bXYZ", xyz(colorants[2])},
+		{"rTRC", trc[0]}, {"gTRC", trc[1]}, {"bTRC", trc[2]},
+	}
+	header := make([]byte, 128)
+	header[8] = 4
+	copy(header[12:], "mntr")
+	copy(header[16:], "RGB ")
+	copy(header[20:], "XYZ ")
+	copy(header[36:], "acsp")
+	table := binary.BigEndian.AppendUint32(nil, uint32(len(tags)))
+	var data []byte
+	for _, tg := range tags {
+		table = append(table, tg.sig...)
+		table = binary.BigEndian.AppendUint32(table, uint32(128+4+12*len(tags)+len(data)))
+		table = binary.BigEndian.AppendUint32(table, uint32(len(tg.data)))
+		data = append(data, tg.data...)
+		for len(data)%4 != 0 {
+			data = append(data, 0)
+		}
+	}
+	b := append(append(header, table...), data...)
+	binary.BigEndian.PutUint32(b, uint32(len(b)))
+	return b
+}
+
+// A grey JPEG with an RGB profile of sRGB's primaries but a curve of its
+// own for each channel is tinted by them, as browsers show it: it is
+// served as sRGB, no longer grey, its channels apart.
+func TestAGreyTintedByItsProfileIsNotMadeGrey(t *testing.T) {
+	profile := rgbProfile(icc.SRGBColorants, [3][]byte{paraOf(0, 2.6), paraOf(0, 1.6), paraOf(0, 3.0)})
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	for i := range grey.Pix {
+		grey.Pix[i] = 128
+	}
+	r, err := Process(t.Context(), writeJPEG(t, t.TempDir(), "tinted.jpg", grey, 0, profile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(r.Renditions[0].JPEG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := img.(*image.Gray); ok {
+		t.Fatal("made grey")
+	}
+	c := color.RGBAModel.Convert(img.At(20, 15)).(color.RGBA)
+	if c.G < c.R+20 || c.G < c.B+20 {
+		t.Errorf("tinted grey 128 came out as %v, want green the brightest, as its curves make it", c)
+	}
+}
+
+// A photo Go cannot read for damage -- a JPEG cut short, a PNG one of
+// whose chunks fails its CRC -- is the system's to make sense of, as
+// browsers' decoders make sense of it: on a Mac, sips reads it, and it is
+// imported; elsewhere it is refused, saying what Go found.
+func TestADamagedPhotoIsTheSystemsToRead(t *testing.T) {
+	dir := t.TempDir()
+	whole, err := os.ReadFile(writeJPEG(t, dir, "whole.jpg", marked(400, 300), 0, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := filepath.Join(dir, "cut.jpg")
+	must(t, os.WriteFile(cut, whole[:len(whole)*2/3], 0o644))
+	png := writePNG(t, dir, "bad.png", marked(400, 300), 0)
+	withChunk(t, png, "tEXt", []byte("Comment\x00hello"))
+	b, err := os.ReadFile(png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[8+25+8+4] ^= 1 // the tEXt chunk's data, after its CRC was made
+	must(t, os.WriteFile(png, b, 0o644))
+	for _, path := range []string{cut, png} {
+		runs := watchSips(t)
+		r, err := Process(t.Context(), path)
+		if runtime.GOOS != "darwin" {
+			if err == nil || !strings.Contains(err.Error(), "only macOS's sips") || !strings.Contains(err.Error(), "cannot decode") {
+				t.Errorf("%s: refused saying otherwise: %v", filepath.Base(path), err)
+			}
+			continue
+		}
+		if err != nil || runs() == 0 || r.Width != 400 || r.Height != 300 {
+			t.Errorf("%s: not read by sips: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+// must fails the test on an error.
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Whether a photo's own values are what its served profile describes: so
+// for sRGB, a known space, and a grey of sRGB's curve; not for a curve of
+// no known form, served as sRGB's, nor a grey of another curve, served as
+// sRGB.
+func TestAsStored(t *testing.T) {
+	dir := t.TempDir()
+	img := marked(64, 48)
+	grey := image.NewGray(image.Rect(0, 0, 64, 48))
+	for name, c := range map[string]struct {
+		path string
+		want bool
+	}{
+		"untagged":        {writePNG(t, dir, "u.png", img, 0), true},
+		"Display P3":      {writePNGWithProfile(t, dir, "p3.png", img, simpleProfile(t)), true},
+		"a gamma of 1.6":  {writePNGWithProfile(t, dir, "g.png", img, rgbProfile(icc.SRGBColorants, [3][]byte{paraOf(0, 1.6), paraOf(0, 1.6), paraOf(0, 1.6)})), false},
+		"grey, sRGB's":    {writePNGWithProfile(t, dir, "gs.png", grey, greySRGB()), true},
+		"grey, linear":    {writePNGWithProfile(t, dir, "gl.png", grey, greyProfile(256)), false},
+		"P3, unknown TRC": {writePNGWithProfile(t, dir, "pu.png", img, rgbProfile([3][3]float64{{0.5151, 0.2412, -0.0011}, {0.2920, 0.6922, 0.0419}, {0.1571, 0.0666, 0.7841}}, [3][]byte{paraOf(0, 1.6), paraOf(0, 1.6), paraOf(0, 1.6)})), false},
+	} {
+		r, err := Process(t.Context(), c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.AsStored != c.want {
+			t.Errorf("%s: as stored %v, want %v", name, r.AsStored, c.want)
+		}
 	}
 }

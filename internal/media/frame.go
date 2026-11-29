@@ -37,16 +37,23 @@ type transfer struct {
 	toCode [3][]uint8
 }
 
+// readTransfer makes the transfer a photo's values are read by: to linear
+// light alone (toLinear), since nothing is written by it.
+func readTransfer(curves [3]icc.Curve) *transfer {
+	return makeTransfer(curves, srgb, false)
+}
+
 // newTransfer makes the transfer for a photo's curves. Red, green and
 // blue are usually one curve, read once (icc.Curve values are == then),
 // and share its tables; sRGB's curve shares srgb's.
 func newTransfer(curves [3]icc.Curve) *transfer {
-	return makeTransfer(curves, srgb)
+	return makeTransfer(curves, srgb, true)
 }
 
 // makeTransfer is newTransfer, sRGB's curve sharing shared's tables (nil
-// for none: as srgb itself is made).
-func makeTransfer(curves [3]icc.Curve, shared *transfer) *transfer {
+// for none: as srgb itself is made), and the tables for encoding (toCode)
+// made only if encodes.
+func makeTransfer(curves [3]icc.Curve, shared *transfer, encodes bool) *transfer {
 	t := &transfer{}
 	for c, curve := range curves {
 		if same := slices.Index(curves[:c], curve); same >= 0 {
@@ -62,6 +69,9 @@ func makeTransfer(curves [3]icc.Curve, shared *transfer) *transfer {
 			lin[i] = float32(curve.Linear(float64(i) / 65535))
 		}
 		t.toLinear[c] = lin
+		if !encodes {
+			continue
+		}
 		// The light of each 8-bit value, on the square-root scale, made
 		// never to fall, so that the walk below can only go up.
 		var levels [256]float64
@@ -92,7 +102,7 @@ func (t *transfer) encode(c int, v float32) uint8 {
 }
 
 // srgb is the transfer of a photo with no profile, and of a ThumbHash.
-var srgb = makeTransfer([3]icc.Curve{icc.SRGBCurve{}, icc.SRGBCurve{}, icc.SRGBCurve{}}, nil)
+var srgb = makeTransfer([3]icc.Curve{icc.SRGBCurve{}, icc.SRGBCurve{}, icc.SRGBCurve{}}, nil, true)
 
 // sampler reads a decoded image's pixel at x, y (from its bounds' corner)
 // as 16-bit red, green and blue, as stored: by the image's own type where

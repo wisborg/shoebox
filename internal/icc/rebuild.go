@@ -88,27 +88,34 @@ var named = []struct{ name, primaries, curve string }{
 }
 
 // Space is a colour space as Shoebox serves it: its name, its primaries
-// (D50 colorants) and tone curves, and the profile that holds them; and
-// the key of the space the photo was in (Key).
+// (D50 colorants) and tone curves, and the profile that holds them; the
+// key of the space the photo was in (Key); and whether the profile holds
+// the photo's own curves, so that its values as stored are what the
+// profile describes (AsStored) -- false where a curve of no known form is
+// served as sRGB's, and the photo must be encoded anew to be shown in it.
 type Space struct {
 	Name      string
 	Colorants [3][3]float64
 	Curves    [3]Curve
 	Profile   []byte
 	Key       []byte
+	AsStored  bool
 }
 
 // Served is the space a photo of these primaries and curves is served in,
-// its profile written anew from its colour alone, so that nothing of the
-// photo's own profile reaches what Shoebox serves -- not its header, which
-// can name the device, its maker and a date, nor its tags' bytes, which
-// can tell their writer apart, or carry data in a curve's low bits -- and
-// a photo of one space is served alike, whoever wrote its profile.
-// Primaries that are a known space's (SamePrimaries) are served as that
-// space's, and others rounded to 1/10000; each curve that is a known one
-// (SameCurve) is served as that, and any other as sRGB's: a rendition is
-// encoded anew, from linear light, by the curve it is served with, so the
-// photo's own need not be served at all.
+// its profile written anew from its colour alone, so that nothing of how
+// the photo's own profile was written reaches what Shoebox serves -- not
+// its header, which can name the device, its maker and a date, nor its
+// tags' bytes, which can tell their writer apart, or carry data in a
+// curve's low bits -- and a photo of one space is served alike, whoever
+// wrote its profile. Primaries that are a known space's (SamePrimaries)
+// are served as that space's; others are rounded to 1/500, near enough to
+// be the same colours (Same's tolerance is 0.003), and too coarse to
+// carry the writer's own rounding -- though primaries of a space of a
+// device's own are, as near as that, its own, and tell it apart. Each
+// curve that is a known one (SameCurve) is served as that, and any other
+// as sRGB's: a rendition is encoded anew, from linear light, by the curve
+// it is served with, so the photo's own need not be served at all.
 //
 // Its Key is what the space the photo is in is known by, so that its
 // pixels are hashed by what they mean: its primaries as they are served,
@@ -133,8 +140,8 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 		key = append(key, 'r')
 		for i := range 3 {
 			for j := range 3 {
-				v := math.Round(colorants[i][j] * 10000)
-				s.Colorants[i][j] = v / 10000
+				v := math.Round(colorants[i][j] * 500)
+				s.Colorants[i][j] = v / 500
 				key = binary.BigEndian.AppendUint32(key, uint32(int32(v)))
 			}
 		}
@@ -163,6 +170,7 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 	if s.Name != "sRGB" || !exactly {
 		s.Key = key
 	}
+	s.AsStored = exactly
 	var trc [3][]byte
 	for i, c := range s.Curves {
 		var err error

@@ -77,6 +77,13 @@ type Result struct {
 	Profile []byte
 	// Space is what that profile is called: "sRGB" for none.
 	Space string
+	// AsStored is whether the photo's own values, as its file stores them,
+	// are what Profile describes (nil: sRGB), so that its file may be served
+	// with Profile in place of its own (the stripper, docs/plan.md, step 6).
+	// False where its curves are of no known form, or a grey one's not
+	// sRGB's: its renditions are encoded anew by the curve they are served
+	// with, and so must its full-size file be.
+	AsStored bool
 }
 
 // Process makes the renditions, ThumbHash and pixel hash of the photo at
@@ -91,7 +98,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	b := p.img.Bounds()
 	pw, ph := shownSize(p.o, b.Dx(), b.Dy())
 	ladder := sizes(pw, ph)
-	r := &Result{Width: pw, Height: ph, Profile: p.rebuilt, Space: p.space}
+	r := &Result{Width: pw, Height: ph, Profile: p.rebuilt, Space: p.space, AsStored: p.asStored}
 	add := func(img image.Image) error {
 		var b bytes.Buffer
 		if err := jpeg.Encode(&b, img, &jpeg.Options{Quality: quality}); err != nil {
@@ -132,7 +139,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	p.img = nil
 	if whole != nil {
 		if err := add(whole); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
 
@@ -142,7 +149,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	for ; i >= 0; i-- {
 		// Each takes a while: a cancelled import stops between them.
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		w, h := ladder[i][0], ladder[i][1]
 		// Not clamped between sizes: a resize's ringing past black or
@@ -156,7 +163,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 			f = f.sharpen(sharpness)
 		}
 		if err := add(f.toImage(p.out, p.grey)); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
 	slices.Reverse(r.Renditions)
@@ -169,7 +176,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		small = small.toSRGB(p.colorants)
 	}
 	if r.ThumbHash, err = thumbhash.Encode(tw, th, small.toRGBA(srgb).Pix); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return r, nil
 }

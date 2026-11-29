@@ -447,6 +447,13 @@ func TestServedOfAnUnknownSpace(t *testing.T) {
 	if !bytes.Equal(a.Profile, b.Profile) || !bytes.Equal(a.Key, b.Key) {
 		t.Error("primaries a last bit apart served, or keyed, apart")
 	}
+	// Nor three ten-thousandths, past any writer's rounding, but not past
+	// the 1/500 they are served to.
+	nudged[0][0] = odd[0][0] + 0.0003
+	b, _ = Served(nudged, [3]Curve{g, g, g})
+	if !bytes.Equal(a.Profile, b.Profile) {
+		t.Error("primaries served to finer than 1/500")
+	}
 }
 
 // Curves of one table's bytes are read once: the same curve, ==.

@@ -280,7 +280,10 @@ For each photo:
    write, and a light post-resize sharpen. Every rendition is a newly encoded image, so it
    carries no metadata by construction.
 6. **Make the full-size file by stripping, not re-encoding**, where the photo's profile is
-   kept (step 4). The JPEG is rewritten segment by
+   kept (step 4) and the profile its renditions carry describes its values as they are stored
+   (`AsStored`): a curve of no known form is served as sRGB's, and a grey photo's curve as
+   none, so such a photo's values must be encoded anew to be shown in what is served, and its
+   full-size file is a re-encoded JPEG, as a converted photo's is (below). The JPEG is rewritten segment by
    segment, keeping only an allow-list (image data, tables, the Adobe colour transform marker)
    and dropping everything else -- the photo's own ICC profile too, which is replaced by the
    one its renditions carry (step 4) — EXIF, GPS, XMP, IPTC, maker notes (which
