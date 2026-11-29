@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/wisborg/shoebox/internal/icc"
@@ -194,6 +195,73 @@ func TestWeightsKeepWithin(t *testing.T) {
 			if ws.first[i] < 0 || ws.first[i]+len(ws.w[i]) > nm[0] || math.Abs(sum-1) > 1e-5 {
 				t.Errorf("%v, output %d: from %d, %d weights summing to %v", nm, i, ws.first[i], len(ws.w[i]), sum)
 			}
+		}
+	}
+}
+
+// wholeResize is resize as it was first written, across all of f and then
+// down all of that, held whole: what the streamed resize must equal.
+func wholeResize(f *frame, w, h int) *frame {
+	across := f.across(w)
+	if h == f.h {
+		return across
+	}
+	out := newFrame(w, h)
+	ws := newWeights(f.h, h)
+	for y := range h {
+		for k, wt := range ws.w[y] {
+			src := across.px[(ws.first[y]+k)*w*3:][:w*3]
+			dst := out.px[y*w*3:][:w*3]
+			for i, v := range src {
+				dst[i] += wt * v
+			}
+		}
+	}
+	return out
+}
+
+// wholeSharpen is sharpen as it was first written, of sums held whole.
+func wholeSharpen(f *frame, amount float32) *frame {
+	row := 3 * f.w
+	across := make([]float32, len(f.px))
+	for y := range f.h {
+		src, dst := f.px[y*row:][:row], across[y*row:][:row]
+		for x := range f.w {
+			l, r := clampIndex(x-1, f.w)*3, clampIndex(x+1, f.w)*3
+			for c := range 3 {
+				dst[x*3+c] = src[l+c] + src[x*3+c] + src[r+c]
+			}
+		}
+	}
+	out := newFrame(f.w, f.h)
+	for y := range f.h {
+		up, down := across[clampIndex(y-1, f.h)*row:][:row], across[clampIndex(y+1, f.h)*row:][:row]
+		mid, src, dst := across[y*row:][:row], f.px[y*row:][:row], out.px[y*row:][:row]
+		for i, v := range src {
+			avg := (up[i] + mid[i] + down[i]) / 9
+			dst[i] = min(max(v+amount*(v-avg), 0), 1)
+		}
+	}
+	return out
+}
+
+// Resizing and sharpening as rows come, holding only the frame made and a
+// few rows, is doing so of the whole held, to the bit -- and so is
+// sharpening as it is encoded.
+func TestStreamedIsWhole(t *testing.T) {
+	f := fromImage(marked(301, 199), srgb, 6)
+	for _, size := range [][2]int{{70, 101}, {70, 301}, {199, 101}, {1, 1}, {2, 3}} {
+		got, want := f.resize(size[0], size[1]), wholeResize(f, size[0], size[1])
+		if !slices.Equal(got.px, want.px) {
+			t.Errorf("%v: resized as rows come, otherwise than whole", size)
+		}
+		s, ws := got.sharpen(0.3), wholeSharpen(got, 0.3)
+		if !slices.Equal(s.px, ws.px) {
+			t.Errorf("%v: sharpened as rows come, otherwise than whole", size)
+		}
+		img := got.sharpenedImage(0.3, srgb, false).(*image.RGBA)
+		if !slices.Equal(img.Pix, ws.toRGBA(srgb).Pix) {
+			t.Errorf("%v: sharpened as it is encoded, otherwise", size)
 		}
 	}
 }

@@ -184,26 +184,51 @@ func shownSize(o, w, h int) (int, int) {
 // channel, if grey -- a photo all of whose channels are alike, which a JPEG
 // then holds as one component, not three -- or as RGB.
 func (f *frame) toImage(t *transfer, grey bool) image.Image {
-	if !grey {
-		return f.toRGBA(t)
+	return encodeRows(f.w, f.h, t, grey, f.rows)
+}
+
+// sharpenedImage is f sharpened (sharpen) and encoded (toImage), in one
+// pass: the sharpened frame is never held, only three rows of its sums.
+func (f *frame) sharpenedImage(amount float32, t *transfer, grey bool) image.Image {
+	return encodeRows(f.w, f.h, t, grey, func(fn func(y int, row []float32)) { f.sharpenRows(amount, fn) })
+}
+
+// rows hands fn each row of f, top to bottom.
+func (f *frame) rows(fn func(y int, row []float32)) {
+	for y := range f.h {
+		fn(y, f.px[y*f.w*3:][:f.w*3])
 	}
-	img := image.NewGray(image.Rect(0, 0, f.w, f.h))
-	for i := range f.w * f.h {
-		img.Pix[i] = t.encode(0, f.px[i*3])
+}
+
+// encodeRows encodes the rows of a w by h image in linear light, as each
+// gives them, through t, to 8 bits a channel (toImage).
+func encodeRows(w, h int, t *transfer, grey bool, each func(fn func(y int, row []float32))) image.Image {
+	if grey {
+		img := image.NewGray(image.Rect(0, 0, w, h))
+		each(func(y int, row []float32) {
+			pix := img.Pix[y*img.Stride:][:w]
+			for x := range w {
+				pix[x] = t.encode(0, row[x*3])
+			}
+		})
+		return img
 	}
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	each(func(y int, row []float32) {
+		pix := img.Pix[y*img.Stride:][:w*4]
+		for x := range w {
+			for c := range 3 {
+				pix[x*4+c] = t.encode(c, row[x*3+c])
+			}
+			pix[x*4+3] = 255
+		}
+	})
 	return img
 }
 
 // toRGBA encodes f back through t, to 8 bits a channel.
 func (f *frame) toRGBA(t *transfer) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, f.w, f.h))
-	for i := range f.w * f.h {
-		for c := range 3 {
-			img.Pix[i*4+c] = t.encode(c, f.px[i*3+c])
-		}
-		img.Pix[i*4+3] = 255
-	}
-	return img
+	return f.toImage(t, false).(*image.RGBA)
 }
 
 // toSRGB is f, in a profile of the given primaries (D50 XYZ, by

@@ -61,10 +61,66 @@ func clampIndex(i, n int) int {
 	return min(max(i, 0), n-1)
 }
 
-// resize returns f at w by h pixels, by Lanczos-3 in linear light: across,
-// then down.
+// resize returns f at w by h pixels, by Lanczos-3 in linear light: each
+// row across, then added into the rows it is part of down (taps), as it
+// comes. Only the frame made is held, and a row; it is the same to the
+// bit as resizing across, all of it, and then down, since each output row
+// is added up in the same order either way.
 func (f *frame) resize(w, h int) *frame {
-	return f.across(w).down(h)
+	if h == f.h {
+		return f.across(w)
+	}
+	out := newFrame(w, h)
+	taps := tapsOf(f.h, h)
+	var ws weights
+	var row []float32
+	if w != f.w {
+		ws, row = newWeights(f.w, w), make([]float32, w*3)
+	}
+	for y := range f.h {
+		if len(taps[y]) == 0 {
+			continue
+		}
+		src := f.px[y*f.w*3:][:f.w*3]
+		if row != nil {
+			acrossRow(src, row, ws)
+			src = row
+		}
+		addInto(out, taps[y], src)
+	}
+	return out
+}
+
+// tap is one source row's part in an output row: which, and by how much.
+type tap struct {
+	y  int
+	wt float32
+}
+
+// tapsOf is, for each of n rows resized to m, the rows it is part of, and
+// by how much: newWeights, the other way about. Each output row's taps
+// come in the order of its source rows, as newWeights gives them.
+func tapsOf(n, m int) [][]tap {
+	ws := newWeights(n, m)
+	taps := make([][]tap, n)
+	for y := range m {
+		for k, wt := range ws.w[y] {
+			j := ws.first[y] + k
+			taps[j] = append(taps[j], tap{y, wt})
+		}
+	}
+	return taps
+}
+
+// addInto adds a source row, row, into the rows of out it is part of.
+func addInto(out *frame, taps []tap, row []float32) {
+	w := out.w
+	for _, tp := range taps {
+		o := out.px[tp.y*w*3:][:w*3]
+		for i, v := range row {
+			o[i] += tp.wt * v
+		}
+	}
 }
 
 // across returns f at w pixels wide.
@@ -94,50 +150,50 @@ func acrossRow(row, out []float32, ws weights) {
 	}
 }
 
-// down returns f at h pixels high.
-func (f *frame) down(h int) *frame {
-	if h == f.h {
-		return f
-	}
-	w := f.w
-	out := newFrame(w, h)
-	ws := newWeights(f.h, h)
-	for y := range h {
-		for k, wt := range ws.w[y] {
-			src := f.px[(ws.first[y]+k)*w*3:][:w*3]
-			dst := out.px[y*w*3:][:w*3]
-			for i, v := range src {
-				dst[i] += wt * v
-			}
-		}
-	}
+// sharpen lightly undoes the softening a resize leaves: f, plus amount of
+// how much each pixel stands out from its neighbours' 3x3 average,
+// clamped (sharpenRows).
+func (f *frame) sharpen(amount float32) *frame {
+	out := newFrame(f.w, f.h)
+	f.sharpenRows(amount, func(y int, row []float32) { copy(out.px[y*f.w*3:], row) })
 	return out
 }
 
-// sharpen lightly undoes the softening a resize leaves: f, plus amount of
-// how much each pixel stands out from its neighbours' 3x3 average,
-// clamped. Flat areas are left as they are. The 3x3 sums are made across,
-// then down, so a pixel costs six additions, not nine of each channel.
-func (f *frame) sharpen(amount float32) *frame {
-	row := 3 * f.w
-	across := make([]float32, len(f.px))
-	for y := range f.h {
-		src, dst := f.px[y*row:][:row], across[y*row:][:row]
-		for x := range f.w {
-			l, r := clampIndex(x-1, f.w)*3, clampIndex(x+1, f.w)*3
-			for c := range 3 {
-				dst[x*3+c] = src[l+c] + src[x*3+c] + src[r+c]
-			}
-		}
+// sharpenRows hands fn each row of f sharpened, top to bottom, in a buffer
+// it uses again: f, plus amount of how much each pixel stands out from its
+// neighbours' 3x3 average, clamped. Flat areas are left as they are. The
+// 3x3 sums are made across, then down, so a pixel costs six additions,
+// not nine of each channel; and only three rows of the sums across are
+// held, the one above, its own and the one below.
+func (f *frame) sharpenRows(amount float32, fn func(y int, row []float32)) {
+	n := 3 * f.w
+	var sums [3][]float32
+	held := [3]int{-1, -1, -1}
+	for i := range sums {
+		sums[i] = make([]float32, n)
 	}
-	out := newFrame(f.w, f.h)
+	sumOf := func(y int) []float32 {
+		slot := y % 3
+		if held[slot] != y {
+			src, dst := f.px[y*n:][:n], sums[slot]
+			for x := range f.w {
+				l, r := clampIndex(x-1, f.w)*3, clampIndex(x+1, f.w)*3
+				for c := range 3 {
+					dst[x*3+c] = src[l+c] + src[x*3+c] + src[r+c]
+				}
+			}
+			held[slot] = y
+		}
+		return sums[slot]
+	}
+	out := make([]float32, n)
 	for y := range f.h {
-		up, down := across[clampIndex(y-1, f.h)*row:][:row], across[clampIndex(y+1, f.h)*row:][:row]
-		mid, src, dst := across[y*row:][:row], f.px[y*row:][:row], out.px[y*row:][:row]
+		up, mid, down := sumOf(clampIndex(y-1, f.h)), sumOf(y), sumOf(clampIndex(y+1, f.h))
+		src := f.px[y*n:][:n]
 		for i, v := range src {
 			avg := (up[i] + mid[i] + down[i]) / 9
-			dst[i] = min(max(v+amount*(v-avg), 0), 1)
+			out[i] = min(max(v+amount*(v-avg), 0), 1)
 		}
+		fn(y, out)
 	}
-	return out
 }

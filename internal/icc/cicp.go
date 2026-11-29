@@ -36,21 +36,26 @@ func (linear) Linear(v float64) float64 { return clamp(v) }
 // colorants and a curve; false for one Shoebox does not know.
 func CICP(primaries, transfer byte) ([3][3]float64, Curve, bool) {
 	ch, ok := chromaticities[primaries]
-	if !ok {
-		return [3][3]float64{}, nil, false
-	}
-	var curve Curve
-	switch transfer {
-	case 13:
-		curve = SRGBCurve{}
-	case 1, 6, 14, 15:
-		curve = bt709{}
-	case 8:
-		curve = linear{}
-	default:
+	curve, known := CICPTransfer(transfer)
+	if !ok || !known {
 		return [3][3]float64{}, nil, false
 	}
 	return colorantsOf(ch), curve, true
+}
+
+// CICPTransfer is the curve of a cICP chunk's transfer, alone, as a grey
+// photo, which has no primaries, takes it; false for one Shoebox does not
+// know (PQ, HLG).
+func CICPTransfer(transfer byte) (Curve, bool) {
+	switch transfer {
+	case 13:
+		return SRGBCurve{}, true
+	case 1, 6, 14, 15:
+		return bt709{}, true
+	case 8:
+		return linear{}, true
+	}
+	return nil, false
 }
 
 // Same reports whether two spaces' primaries and curves are the same, as
@@ -135,7 +140,7 @@ func colorantsOf(ch [4][2]float64) [3][3]float64 {
 			prim[j][i] = c[j]
 		}
 	}
-	w := xyz(ch[3])
+	w := whiteXYZ(ch[3])
 	s := apply(inv(prim), w)
 	var rgb2xyz [3][3]float64
 	for i := range 3 {
@@ -143,15 +148,7 @@ func colorantsOf(ch [4][2]float64) [3][3]float64 {
 			rgb2xyz[i][j] = prim[i][j] * s[j]
 		}
 	}
-	bradford := [3][3]float64{{0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296}}
-	d50 := [3]float64{0.9642, 1, 0.8249}
-	src, dst := apply(bradford, w), apply(bradford, d50)
-	var scale [3][3]float64
-	for i := range 3 {
-		scale[i][i] = dst[i] / src[i]
-	}
-	adapt := mul(inv(bradford), mul(scale, bradford))
-	m := mul(adapt, rgb2xyz)
+	m := mul(adaptation(w), rgb2xyz)
 	var out [3][3]float64 // by channel: its XYZ
 	for i := range 3 {
 		for j := range 3 {
@@ -159,6 +156,24 @@ func colorantsOf(ch [4][2]float64) [3][3]float64 {
 		}
 	}
 	return out
+}
+
+// adaptation is the matrix that takes XYZ under the white w to XYZ under
+// D50, by Bradford, as ICC profiles adapt colours and give it (chad).
+func adaptation(w [3]float64) [3][3]float64 {
+	bradford := [3][3]float64{{0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296}}
+	d50 := [3]float64{0.9642, 1, 0.8249}
+	src, dst := apply(bradford, w), apply(bradford, d50)
+	var scale [3][3]float64
+	for i := range 3 {
+		scale[i][i] = dst[i] / src[i]
+	}
+	return mul(inv(bradford), mul(scale, bradford))
+}
+
+// whiteXYZ is a white point's XYZ, of Y 1, from its xy.
+func whiteXYZ(p [2]float64) [3]float64 {
+	return [3]float64{p[0] / p[1], 1, (1 - p[0] - p[1]) / p[1]}
 }
 
 func apply(m [3][3]float64, v [3]float64) [3]float64 {

@@ -149,3 +149,16 @@ func FuzzPNG(f *testing.F) {
 		p.Colour()
 	})
 }
+
+// A colour chunk after the palette is out of place too, and passed over:
+// the format puts them all before it.
+func TestColourAfterThePaletteIsPassedOver(t *testing.T) {
+	p := encoded(t)
+	at := 8 + 12 + 13
+	late := append(append([]byte{}, p[:at]...), chunk("PLTE", []byte{0, 0, 0})...)
+	late = append(late, chunk("gAMA", []byte{0, 1, 0x86, 0xa0})...)
+	late = append(late, p[at:]...)
+	if g := read(t, late).Colour().Gamma; g != 0 {
+		t.Errorf("a gAMA after the palette taken: %d", g)
+	}
+}

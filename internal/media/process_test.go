@@ -388,13 +388,13 @@ func TestPNGColourChunksThatAgree(t *testing.T) {
 	if a.PixelHash != b.PixelHash || b.Space != "Display P3" {
 		t.Error("a P3 PNG with an agreeing cICP not read as one without it")
 	}
-	srgbSaid := pngStated(pngchunk.Colour{CICP: &[4]byte{1, 13, 0, 1}}, true)
+	srgbSaid := pngStated(pngchunk.Colour{CICP: &[4]byte{1, 13, 0, 1}}, true, false)
 	if !srgbSaid.set || srgbSaid.unknown {
 		t.Errorf("an sRGB cICP: %+v", srgbSaid)
 	}
 	// BT.2100 PQ, or limited range: the system's.
 	for _, c := range [][4]byte{{9, 16, 0, 1}, {1, 13, 0, 0}} {
-		if s := pngStated(pngchunk.Colour{CICP: &c}, false); !s.unknown {
+		if s := pngStated(pngchunk.Colour{CICP: &c}, false, false); !s.unknown {
 			t.Errorf("a cICP of %v: %+v, want the system's to read", c, s)
 		}
 	}
@@ -704,7 +704,7 @@ func TestGAMAAndCHRMMakeASpace(t *testing.T) {
 		"a gAMA of 1e-5":  {Gamma: 1},
 		"no space":        {Gamma: 45455, Chromaticities: make([]uint32, 8)},
 	} {
-		if s := pngStated(c, false); !s.unknown {
+		if s := pngStated(c, false, false); !s.unknown {
 			t.Errorf("%s: %+v, want the system's to read", name, s)
 		}
 	}
@@ -749,6 +749,11 @@ func TestJPEGsGoCannotDecode(t *testing.T) {
 	img, err := jpeg.Decode(bytes.NewReader(plain.Renditions[0].JPEG))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Grey, though sips writes it as RGB: of one component, as the same
+	// grey Go decodes is.
+	if _, ok := img.(*image.Gray); !ok {
+		t.Errorf("a grey JPEG through sips made into a %T", img)
 	}
 	for _, at := range [][2]int{{0, 0}, {3, 1}, {5, 3}} {
 		c := color.GrayModel.Convert(img.At(at[0]*8+4, at[1]*8+4)).(color.Gray)
@@ -1676,5 +1681,99 @@ func TestAPhotoOfOneRenditionIsNotHeldInLinearLight(t *testing.T) {
 	}
 	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 60 {
 		t.Errorf("%d MiB allocated, as if it were held whole in linear light", got)
+	}
+}
+
+// A grey photo's primaries mean nothing: a cHRM alone, or beside a gAMA,
+// and a cICP of any primaries, leave it as its curve says -- read by Go,
+// never sent to sips for them.
+func TestAGreysPrimariesSayNothing(t *testing.T) {
+	runs := watchSips(t)
+	dir := t.TempDir()
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	for i := range grey.Pix {
+		grey.Pix[i] = uint8(i)
+	}
+	var p3 []byte
+	for _, v := range []uint32{31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000} {
+		p3 = binary.BigEndian.AppendUint32(p3, v)
+	}
+	gamma := binary.BigEndian.AppendUint32(nil, 45455)
+	process := func(name string, chunks ...[2]any) *Result {
+		t.Helper()
+		path := writePNG(t, dir, name, grey, 0)
+		for _, c := range chunks {
+			withChunk(t, path, c[0].(string), c[1].([]byte))
+		}
+		r, err := Process(t.Context(), path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return r
+	}
+	plain := process("plain.png", [2]any{"gAMA", gamma})
+	for name, chunks := range map[string][][2]any{
+		"cHRM alone":                     {{"cHRM", p3}},
+		"cHRM beside gAMA":               {{"cHRM", p3}, {"gAMA", gamma}},
+		"cICP of BT.470 M, sRGB's curve": {{"cICP", []byte{6, 13, 0, 1}}},
+	} {
+		if r := process(fmt.Sprintf("c%d.png", len(name)), chunks...); r.PixelHash != plain.PixelHash || !r.AsStored {
+			t.Errorf("%s: read otherwise than the same grey without them", name)
+		}
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+}
+
+// A tall photo costs memory in proportion to its renditions, with nothing
+// held whole besides the frame each is made of: 3900 by 5000 pixels came
+// to about 1630 MiB in all, written, with every step's intermediates held,
+// and comes to about 570.
+func TestATallPhotoHoldsNoIntermediates(t *testing.T) {
+	path := writeJPEG(t, t.TempDir(), "tall.jpg", marked(3900, 5000), 0, nil)
+	if _, err := Process(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, err := Process(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 800 {
+		t.Errorf("%d MiB allocated, as if each step's intermediates were held", got)
+	}
+}
+
+// A rendition made smaller is that size of the photo, sharpened, to the
+// byte: made of the next wider, as it is read, then resized and sharpened
+// as it is encoded.
+func TestARenditionMadeSmallerIsSharpened(t *testing.T) {
+	path := writeJPEG(t, t.TempDir(), "p.jpg", marked(1000, 700), 0, nil)
+	r, err := Process(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	img, err := jpeg.Decode(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 320, 640, and the photo's own 1000: the 640 is made as it is read.
+	if len(r.Renditions) != 3 || r.Renditions[1].Width != 640 {
+		t.Fatalf("renditions %d wide", len(r.Renditions))
+	}
+	mid := r.Renditions[1]
+	f, _, _, err := decode(t.Context(), img, reading{in: srgb, o: 1, w: mid.Width, h: mid.Height})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want bytes.Buffer
+	if err := jpeg.Encode(&want, f.sharpenedImage(sharpness, srgb, false), &jpeg.Options{Quality: quality}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(mid.JPEG, want.Bytes()) {
+		t.Error("the 640 rendition is not the photo at 640, sharpened")
 	}
 }

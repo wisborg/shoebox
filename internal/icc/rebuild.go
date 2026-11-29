@@ -51,16 +51,18 @@ var (
 )
 
 // knownSpaces are the primaries a photo is commonly in, D50, as their
-// profiles give them: what a cICP names, and the common working spaces.
+// profiles give them, with the white their own is (xy): what a cICP names,
+// and the common working spaces.
 var knownSpaces = []struct {
-	name string
-	xyz  [3][3]float64
+	name  string
+	xyz   [3][3]float64
+	white [2]float64
 }{
-	{"BT.709", SRGBColorants}, // sRGB's
-	{"Display P3", colorantsOf(chromaticities[12])},
-	{"Adobe RGB (1998)", colorantsOf(adobeRGB)},
-	{"BT.2020", colorantsOf(chromaticities[9])},
-	{"ROMM", colorantsOf(romm)},
+	{"BT.709", SRGBColorants, chromaticities[1][3]}, // sRGB's
+	{"Display P3", colorantsOf(chromaticities[12]), chromaticities[12][3]},
+	{"Adobe RGB (1998)", colorantsOf(adobeRGB), adobeRGB[3]},
+	{"BT.2020", colorantsOf(chromaticities[9]), chromaticities[9][3]},
+	{"ROMM", colorantsOf(romm), romm[3]},
 }
 
 // knownCurves are the tone curves a photo is commonly in: what a cICP
@@ -135,9 +137,10 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 	var s Space
 	key := []byte("RGB ")
 	primaries := ""
+	white := chromaticities[9][3] // BT.2020's, of a space converted into it
 	for _, k := range knownSpaces {
 		if SamePrimaries(colorants, k.xyz) {
-			s.Colorants, primaries = k.xyz, k.name
+			s.Colorants, primaries, white = k.xyz, k.name, k.white
 			key = append(append(key, 'n'), k.name...)
 			key = append(key, 0)
 			break
@@ -196,11 +199,25 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 		}
 		return b
 	}
-	s.Profile = write([]tag{
+	tags := []tag{
 		{"wtpt", d50}, {"rXYZ", xyz(s.Colorants[0])}, {"gXYZ", xyz(s.Colorants[1])}, {"bXYZ", xyz(s.Colorants[2])},
 		{"rTRC", trc[0]}, {"gTRC", trc[1]}, {"bTRC", trc[2]},
-		{"desc", mluc(s.Name)}, {"cprt", mluc("No copyright, use freely")},
-	})
+	}
+	// A version 4 display profile's white point is D50's; where the space's
+	// own white is another (D65, for all but ROMM), its colorants are
+	// adapted from it, and the adaptation is given (chad), as the format
+	// requires.
+	if w := whiteXYZ(white); math.Abs(w[0]-0.9642) > 1e-3 || math.Abs(w[2]-0.8249) > 1e-3 {
+		chad := append([]byte("sf32"), 0, 0, 0, 0)
+		for _, row := range adaptation(w) {
+			for _, v := range row {
+				chad = binary.BigEndian.AppendUint32(chad, uint32(int32(math.Round(v*65536))))
+			}
+		}
+		tags = append(tags, tag{"chad", chad})
+	}
+	tags = append(tags, tag{"desc", mluc(s.Name)}, tag{"cprt", mluc("No copyright, use freely")})
+	s.Profile = write(tags)
 	return s, nil
 }
 

@@ -77,6 +77,13 @@ type Result struct {
 	Profile []byte
 	// Space is what that profile is called: "sRGB" for none.
 	Space string
+	// Renditions and ThumbHash are not promised to be the same bytes on
+	// every machine: their arithmetic in float32, which one architecture
+	// fuses (arm64) and another does not (amd64), and the system's own
+	// math, may differ in a last bit, and a value on an 8-bit rounding's
+	// edge go either way. PixelHash, of the values as decoded, is the same
+	// everywhere.
+	//
 	// AsStored is whether the photo's own values, as its file stores them,
 	// are what Profile describes (nil: sRGB), so that its file may be served
 	// with Profile in place of its own (the stripper, docs/plan.md, step 6).
@@ -161,12 +168,15 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		// leaves the smallest further from a resize of the whole photo
 		// straight to it (measured: 0.010 of the light at a hard edge,
 		// against 0.003 unclamped). Each is clamped as it is encoded.
-		f := from.resize(w, h)
-		from = f
+		from = from.resize(w, h)
+		var img image.Image
 		if w != pw {
-			f = f.sharpen(sharpness)
+			// Sharpened as it is encoded: the sharpened frame is not held.
+			img = from.sharpenedImage(sharpness, p.out, p.grey)
+		} else {
+			img = from.toImage(p.out, p.grey)
 		}
-		if err := add(f.toImage(p.out, p.grey)); err != nil {
+		if err := add(img); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}

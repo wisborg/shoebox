@@ -83,11 +83,11 @@ func (p *PNG) chunk(typ string) []byte {
 }
 
 // colourChunk is a chunk that says what the PNG's colour is, which the
-// format places before its image data: one after it is out of place, and
-// passed over, as libpng and browsers pass over it.
+// format places before its palette and its image data: one after either
+// is out of place, and passed over, as libpng and browsers pass over it.
 func (p *PNG) colourChunk(typ string) []byte {
 	for _, c := range p.chunks {
-		if c.Type == "IDAT" {
+		if c.Type == "IDAT" || c.Type == "PLTE" {
 			return nil
 		}
 		if c.Type == typ {

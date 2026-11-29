@@ -103,7 +103,7 @@ func TestServed(t *testing.T) {
 		}
 		for sig := range p.Tags {
 			switch sig {
-			case "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "desc", "cprt":
+			case "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "chad", "desc", "cprt":
 			default:
 				t.Errorf("%s: tag %q kept", c.file, sig)
 			}
@@ -509,5 +509,31 @@ func needSystemProfiles(t *testing.T) {
 	t.Helper()
 	if _, err := os.Stat(systemProfiles); err != nil {
 		t.Skip("no macOS profiles here")
+	}
+}
+
+// A served profile of a space whose own white is D65 gives the adaptation
+// its colorants were made by, from D65 to D50 (chad), as ICC version 4
+// requires; one of D50's own, ROMM's, has none to give.
+func TestServedGivesItsAdaptation(t *testing.T) {
+	sr := [3]Curve{SRGBCurve{}, SRGBCurve{}, SRGBCurve{}}
+	p3, _ := Served(colorantsOf(chromaticities[12]), sr)
+	p, _ := Parse(p3.Profile)
+	chad := p.Tags["chad"]
+	if len(chad) != 8+36 || string(chad[:4]) != "sf32" {
+		t.Fatalf("Display P3's chad: %q", chad)
+	}
+	var m [3][3]float64
+	for i := range 9 {
+		m[i/3][i%3] = float64(int32(binary.BigEndian.Uint32(chad[8+4*i:]))) / 65536
+	}
+	if got := apply(m, whiteXYZ(chromaticities[12][3])); math.Abs(got[0]-0.9642) > 1e-3 || math.Abs(got[1]-1) > 1e-3 || math.Abs(got[2]-0.8249) > 1e-3 {
+		t.Errorf("Display P3's chad takes D65 to %v, not D50", got)
+	}
+	g := [3]Curve{gamma(1.8), gamma(1.8), gamma(1.8)}
+	romm, _ := Served(colorantsOf(romm), g)
+	q, _ := Parse(romm.Profile)
+	if _, ok := q.Tags["chad"]; ok || romm.Name != "ROMM RGB" {
+		t.Errorf("ROMM's profile, of D50's own white, given a chad (%q)", romm.Name)
 	}
 }
