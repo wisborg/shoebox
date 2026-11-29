@@ -654,7 +654,8 @@ func watchSips(t *testing.T) func() int {
 // A PNG's gAMA and cHRM make its space, as browsers make it, read by Go
 // on any system: a gAMA of 1 alone is linear light in sRGB's primaries,
 // the space of a cICP of BT.709's primaries and a linear curve; a gAMA of
-// 1/2.2 with Display P3's chromaticities is a space of its own. Primaries
+// 1/2.2 with Display P3's chromaticities is P3's primaries with a curve of
+// their own, served as Display P3, encoded anew. Primaries
 // with no gAMA, a power out of all reason, and primaries that make no
 // space are the system's.
 func TestGAMAAndCHRMMakeASpace(t *testing.T) {
@@ -690,7 +691,9 @@ func TestGAMAAndCHRMMakeASpace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Space != "RGB" || r.Profile == nil {
+	// P3's primaries, with a curve that makes no named space with them:
+	// served as Display P3, encoded anew by its curve.
+	if r.Space != "Display P3" || r.Profile == nil || r.AsStored {
 		t.Errorf("gamma 2.2 in P3's primaries came out in %q", r.Space)
 	}
 	if n := runs(); n != 0 {
@@ -1539,8 +1542,12 @@ func TestADamagedPhotoIsTheSystemsToRead(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || runs() == 0 || r.Width != 400 || r.Height != 300 {
+		if err != nil {
 			t.Errorf("%s: not read by sips: %v", filepath.Base(path), err)
+			continue
+		}
+		if runs() == 0 || r.Width != 400 || r.Height != 300 {
+			t.Errorf("%s: %dx%d, sips run %d times", filepath.Base(path), r.Width, r.Height, runs())
 		}
 	}
 }
@@ -1791,7 +1798,7 @@ func TestAGreyKnownByItsFrameHeader(t *testing.T) {
 	if _, err := jpegseg.Segments(odd); err == nil {
 		t.Fatal("the stray marker not refused")
 	}
-	if !jpegGrey(odd) || jpegGrey(writtenJPEG(t, marked(16, 16))) {
+	if jpegComponents(odd) != 1 || jpegComponents(writtenJPEG(t, marked(16, 16))) != 3 {
 		t.Error("grey not known by the frame header, or colour taken for it")
 	}
 }
@@ -1897,9 +1904,23 @@ func TestThroughSipsAPhotoKeepsItsOwnColour(t *testing.T) {
 	b[text+4] ^= 1 // its data, after its CRC was made
 	must(t, os.WriteFile(png, b, 0o644))
 	r, err := Process(t.Context(), png)
-	if err != nil || r.Space != "BT.2020" {
-		t.Errorf("a damaged BT.2020 PNG served in %q: %v", r.Space, err)
+	if err != nil {
+		t.Fatalf("a damaged BT.2020 PNG: %v", err)
 	}
+	if r.Space != "BT.2020" {
+		t.Errorf("a damaged BT.2020 PNG served in %q", r.Space)
+	}
+	// Cut short, refused: sips would give it back black.
+	whole := writePNG(t, dir, "bt2020w.png", marked(400, 300), 0)
+	withChunk(t, whole, "cICP", []byte{9, 1, 0, 1})
+	if _, err = Process(t.Context(), cut(t, whole)); err == nil || !strings.Contains(err.Error(), "cut short") {
+		t.Errorf("a cut PNG: %v", err)
+	}
+}
+
+// absDiff is how far apart a and b are.
+func absDiff(a, b uint8) int {
+	return max(int(a)-int(b), int(b)-int(a))
 }
 
 // A grey JPEG with an RGB profile, applied (as Chrome and Firefox apply
@@ -1952,5 +1973,94 @@ func TestCancelledInSipsIsCancelled(t *testing.T) {
 	defer cancel()
 	if _, err := Process(ctx, heic); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("cancelled in sips: %v", err)
+	}
+}
+
+// A PNG's cICP Go does not read is the system's only if it is of high
+// dynamic range (PQ, HLG), which sips converts; any other -- limited
+// range, BT.470's gamma of 2.8 -- sips passes over too, and is refused on
+// every system alike.
+func TestACICPNeitherReadsIsRefused(t *testing.T) {
+	runs := watchSips(t)
+	dir := t.TempDir()
+	for name, c := range map[string][]byte{
+		"limited range": {1, 13, 0, 0},
+		"gamma 2.8":     {1, 5, 0, 1},
+		"unspecified":   {2, 13, 0, 1},
+	} {
+		path := writePNG(t, dir, "c.png", marked(64, 48), 0)
+		withChunk(t, path, "cICP", c)
+		if _, err := Process(t.Context(), path); err == nil || !strings.Contains(err.Error(), "neither Shoebox nor the system reads") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+	if !cicpForSystem([4]byte{9, 16, 0, 1}, false) || !cicpForSystem([4]byte{12, 18, 0, 1}, false) || cicpForSystem([4]byte{2, 16, 0, 1}, false) {
+		t.Error("PQ and HLG of known primaries not the system's, or of unknown ones")
+	}
+}
+
+// A CMYK JPEG Go cannot decode has no colour of its own for sips to read
+// its pixels in: the system converts it, as it converts one Go decodes.
+func TestADamagedCMYKJPEGHasNoOwnColour(t *testing.T) {
+	// Go writes no CMYK JPEG: one of its own, its frame header saying four
+	// components (and so not one Go decodes, its header not as it says).
+	data := writtenJPEG(t, marked(16, 16))
+	sof := bytes.Index(data, []byte{0xff, 0xc0})
+	data[sof+4+5] = 4
+	if jpegComponents(data) != 4 {
+		t.Fatalf("a CMYK JPEG of %d components", jpegComponents(data))
+	}
+	seen := false
+	var own *colour
+	sipsJobSeen = func(j sipsJob) { seen, own = true, j.own }
+	t.Cleanup(func() { sipsJobSeen = nil })
+	Process(t.Context(), writeRaw(t, data))
+	if !seen || own != nil {
+		t.Error("a CMYK JPEG Go cannot decode sent to sips with a colour of its own")
+	}
+}
+
+// writeRaw writes bytes to a file of their own.
+func writeRaw(t *testing.T, b []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "raw.jpg")
+	must(t, os.WriteFile(path, b, 0o644))
+	return path
+}
+
+// A file larger than the limit already is refused at once, unread.
+func TestAFileTooLargeIsNotRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "big.jpg")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, f.Truncate(MaxBytes+1<<20))
+	f.Close()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = readUpTo(path, MaxBytes)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("taken")
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Errorf("refusing it allocated %d bytes", got)
+	}
+}
+
+// A PNG cut short is refused, on every system: sips gives one back black,
+// every pixel of it, as if it were the photo.
+func TestAPNGCutShortIsRefused(t *testing.T) {
+	runs := watchSips(t)
+	path := cut(t, writePNG(t, t.TempDir(), "p.png", marked(400, 300), 0))
+	if _, err := Process(t.Context(), path); err == nil || !strings.Contains(err.Error(), "cut short") {
+		t.Errorf("a cut PNG: %v", err)
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
 	}
 }

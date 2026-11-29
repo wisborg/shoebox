@@ -339,12 +339,13 @@ func TestKeyHoldsAKnownSpaceWhateverItsRounding(t *testing.T) {
 	if bytes.Equal(Key(odd, s), Key(SRGBColorants, s)) || bytes.Equal(Key(odd, s), Key(apple, s)) {
 		t.Error("unknown primaries keyed as a known space's")
 	}
-	// Of a curve that makes no named space, the known primaries are still
-	// served as the known space's: one key, one profile.
+	// Of a curve that makes no named space with them, the known primaries
+	// are still served as the known space's, with sRGB's curve: one key,
+	// one profile.
 	g := [3]Curve{Gamma(2.2), Gamma(2.2), Gamma(2.2)}
 	sa, _ := Served(apple, g)
 	so, _ := Served(other, g)
-	if !bytes.Equal(sa.Key, so.Key) || !bytes.Equal(sa.Profile, so.Profile) || sa.Name != "RGB" {
+	if !bytes.Equal(sa.Key, so.Key) || !bytes.Equal(sa.Profile, so.Profile) || sa.Name != "Display P3" || sa.AsStored {
 		t.Error("Display P3's primaries with gamma 2.2, written two ways, served apart")
 	}
 }
@@ -395,14 +396,20 @@ func TestFromChromaticities(t *testing.T) {
 	}
 }
 
-// A PNG's gAMA of 1/2.2 is served as Adobe RGB's gamma, which it is; one
-// of 1/2.4, of no known form, as sRGB's curve -- in a profile of a dozen
-// bytes a channel, not a table -- and keyed by its own.
+// A PNG's gAMA of 1/2.2 is served as Adobe RGB's gamma, which it is, in
+// Adobe RGB's primaries; one of 1/2.4, of no known form, as sRGB's curve
+// -- in a profile of a dozen bytes a channel, not a table -- and keyed by
+// its own.
 func TestServedGamma(t *testing.T) {
 	g := Gamma(100000 / 45455.0)
-	s, _ := Served(SRGBColorants, [3]Curve{g, g, g})
-	if s.Curves[0] != gamma(563.0/256) {
-		t.Errorf("a gamma of 1/2.2 served as %v", s.Curves[0])
+	s, _ := Served(colorantsOf(adobeRGB), [3]Curve{g, g, g})
+	if s.Curves[0] != gamma(563.0/256) || s.Name != "Adobe RGB (1998)" || !s.AsStored {
+		t.Errorf("a gamma of 1/2.2 in Adobe RGB's primaries served as %v", s.Curves[0])
+	}
+	// In BT.709's, which with it make no named space: as sRGB, keyed apart.
+	s, _ = Served(SRGBColorants, [3]Curve{g, g, g})
+	if s.Curves[0] != (SRGBCurve{}) || s.Key == nil || s.AsStored {
+		t.Errorf("a gamma of 1/2.2 in BT.709's primaries served as %v", s.Curves[0])
 	}
 	g = Gamma(2.4)
 	s, _ = Served(SRGBColorants, [3]Curve{g, g, g})
@@ -554,5 +561,15 @@ func TestAConvertedPhotoIsServedOneWay(t *testing.T) {
 	}
 	if bytes.Equal(a.Key, b.Key) {
 		t.Error("converted photos of two curves keyed alike")
+	}
+}
+
+// Known primaries with a mix of known curves that is no named space's --
+// BT.709's with gamma 1.8 on two channels and sRGB's on the third -- are
+// served with sRGB's curve: the mix would tell its writer apart.
+func TestARareMixIsNotServed(t *testing.T) {
+	s, _ := Served(SRGBColorants, [3]Curve{gamma(1.8), gamma(1.8), SRGBCurve{}})
+	if s.Curves != [3]Curve{SRGBCurve{}, SRGBCurve{}, SRGBCurve{}} || s.AsStored || s.Key == nil {
+		t.Errorf("a rare mix served as %v", s.Curves)
 	}
 }

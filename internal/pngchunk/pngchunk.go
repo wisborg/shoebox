@@ -18,6 +18,9 @@ import (
 
 var signature = []byte("\x89PNG\r\n\x1a\n")
 
+// ErrCutShort is a PNG that ends before its IEND, or in a chunk.
+var ErrCutShort = errors.New("pngchunk: cut short")
+
 // MaxProfile is the most an iCCP chunk's profile may come to, inflated:
 // far past any real profile, and short of letting a small chunk inflate
 // into a large allocation.
@@ -34,8 +37,9 @@ type Chunk struct {
 // decoder, which reads them, checks them as it reads.
 func Chunks(png []byte) ([]Chunk, error) {
 	var chunks []Chunk
-	err := walk(png, func([]byte) bool { return true }, func(typ, data []byte) {
+	err := walk(png, func([]byte) bool { return true }, func(typ, data []byte) bool {
 		chunks = append(chunks, Chunk{string(typ), data})
+		return true
 	})
 	if err != nil {
 		return nil, err
@@ -44,19 +48,23 @@ func Chunks(png []byte) ([]Chunk, error) {
 }
 
 // walk hands fn each of a PNG's chunks, its type and its data, in their
-// order, up to and including IEND, and keeps none of them. The CRC of each
-// chunk checked says it is wanted is checked, but for IDAT's (Chunks).
-func walk(png []byte, checked func(typ []byte) bool, fn func(typ, data []byte)) error {
+// order, up to and including IEND, and keeps none of them; fn returning
+// false stops it there, with no error. The CRC of each chunk checked says
+// it is wanted is checked, but for IDAT's (Chunks).
+func walk(png []byte, checked func(typ []byte) bool, fn func(typ, data []byte) bool) error {
 	if !bytes.HasPrefix(png, signature) {
 		return errors.New("pngchunk: not a PNG (no signature)")
 	}
 	for at := len(signature); ; {
 		if at+12 > len(png) {
-			return errors.New("pngchunk: ends before IEND")
+			return fmt.Errorf("%w: it ends before IEND", ErrCutShort)
 		}
 		n := uint64(binary.BigEndian.Uint32(png[at:]))
-		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
-			return fmt.Errorf("pngchunk: a chunk of %d bytes runs past the end", n)
+		if n > 1<<31-1 {
+			return fmt.Errorf("pngchunk: a chunk of %d bytes, more than a chunk may be", n)
+		}
+		if uint64(at)+12+n > uint64(len(png)) {
+			return fmt.Errorf("%w: a chunk of %d bytes runs past the end", ErrCutShort, n)
 		}
 		typ := png[at+4 : at+8]
 		data := png[at+8 : at+8+int(n)]
@@ -64,7 +72,9 @@ func walk(png []byte, checked func(typ []byte) bool, fn func(typ, data []byte)) 
 		if string(typ) != "IDAT" && checked(typ) && crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != crc {
 			return fmt.Errorf("pngchunk: chunk %q fails its CRC", typ)
 		}
-		fn(typ, data)
+		if !fn(typ, data) {
+			return nil
+		}
 		at += 12 + int(n)
 		if string(typ) == "IEND" {
 			return nil
@@ -96,28 +106,63 @@ type PNG struct {
 func Read(png []byte) (*PNG, error) {
 	var chunks []Chunk
 	plte, idat := false, false
-	err := walk(png, kept, func(typ, data []byte) {
+	err := walk(png, kept, func(typ, data []byte) bool {
 		switch string(typ) {
 		case "iCCP", "cICP", "gAMA", "cHRM", "sRGB", "eXIf":
 		case "PLTE":
 			if plte {
-				return
+				return true
 			}
 			plte = true
 		case "IDAT":
 			if idat {
-				return
+				return true
 			}
 			idat = true
 		default:
-			return
+			return true
 		}
 		chunks = append(chunks, Chunk{string(typ), data})
+		return true
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &PNG{chunks}, nil
+}
+
+// ReadColour reads a damaged PNG's colour chunks: those before its first
+// PLTE or IDAT, which the format puts them before, as far as the header
+// of that, and no further -- what is past it, cut short or failing its
+// CRC, does not change what they say. Their CRCs are checked. False if it
+// cannot be read as far as its palette or its image data.
+func ReadColour(png []byte) (*PNG, bool) {
+	if !bytes.HasPrefix(png, signature) {
+		return nil, false
+	}
+	var chunks []Chunk
+	for at := len(signature); at+8 <= len(png); {
+		n := uint64(binary.BigEndian.Uint32(png[at:]))
+		typ := string(png[at+4 : at+8])
+		if typ == "PLTE" || typ == "IDAT" {
+			// Reached: what it holds, there or not, is not read.
+			return &PNG{append(chunks, Chunk{typ, nil})}, true
+		}
+		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
+			return nil, false
+		}
+		data := png[at+8 : at+8+int(n)]
+		switch typ {
+		case "iCCP", "cICP", "gAMA", "cHRM", "sRGB":
+			crc := binary.BigEndian.Uint32(png[at+8+int(n):])
+			if crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, data) != crc {
+				return nil, false
+			}
+			chunks = append(chunks, Chunk{typ, data})
+		}
+		at += 12 + int(n)
+	}
+	return nil, false
 }
 
 func (p *PNG) chunk(typ string) []byte {

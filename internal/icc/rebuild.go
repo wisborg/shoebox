@@ -121,9 +121,11 @@ type Space struct {
 // linear light, so the space it is served in need not be the photo's:
 // primaries that are a known space's (SamePrimaries) are served as that
 // space's, and others are converted into BT.2020's, which hold nearly
-// every colour there is (Converted), with sRGB's curve; each curve that is
-// a known one (SameCurve) is served as that, but for linear light, which 8
-// bits hold badly, and any other, which are served as sRGB's.
+// every colour there is (Converted), with sRGB's curve. The photo's own
+// curve is served where, with its primaries, it is a named space's, one
+// curve for all three: any other -- of no known form, linear light, which
+// 8 bits hold badly, or a rarer mix of known ones, which would tell its
+// writer apart -- is served as sRGB's.
 //
 // Its Key is what the space the photo is in is known by, so that its
 // pixels are hashed by what they mean: its primaries by their name, or
@@ -160,18 +162,26 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 		s.Colorants, primaries = colorantsOf(chromaticities[9]), "BT.2020"
 		s.Converted, exactly = true, false
 	}
-	var served [3]string
+	// The photo's own curves are served only where, with its primaries,
+	// they are a named space's, one curve for all three (or sRGB's, which
+	// any other is served as): a rarer mix of known values would tell its
+	// writer apart too, as a device's own primaries would. A converted
+	// photo is served with sRGB's curve whatever its own.
+	var own [3]string
 	for i, c := range curves {
 		key = curveKey(key, c)
-		served[i] = "sRGB"
-		// A converted photo is served with sRGB's curve whatever its own:
-		// which known curve a device's own space has would tell it apart
-		// too.
-		if name, known := knownCurve(c); known && servedAsItIs(name) && !s.Converted {
-			served[i] = name
-		} else {
-			exactly = false
+		if name, known := knownCurve(c); known && servedAsItIs(name) {
+			own[i] = name
 		}
+	}
+	keep := !s.Converted && own[0] != "" && own[0] == own[1] && own[1] == own[2] && (own[0] == "sRGB" || isNamed(primaries, own[0]))
+	served := [3]string{"sRGB", "sRGB", "sRGB"}
+	if keep {
+		served = own
+	} else {
+		exactly = false
+	}
+	for i := range served {
 		for _, k := range knownCurves {
 			if k.name == served[i] {
 				s.Curves[i] = k.curve
@@ -222,6 +232,17 @@ func Served(colorants [3][3]float64, curves [3]Curve) (Space, error) {
 	tags = append(tags, tag{"desc", mluc(s.Name)}, tag{"cprt", mluc("No copyright, use freely")})
 	s.Profile = write(tags)
 	return s, nil
+}
+
+// isNamed reports whether primaries and a curve, by their names, are a
+// named space's.
+func isNamed(primaries, curve string) bool {
+	for _, n := range named {
+		if n.primaries == primaries && n.curve == curve {
+			return true
+		}
+	}
+	return false
 }
 
 // servedAsItIs reports whether the known curve of this name is served as

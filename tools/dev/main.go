@@ -227,7 +227,9 @@ func cmdGates(ctx context.Context, args []string) error {
 		// not: so what is refused there, and why, is tested here too.
 		{"test off mac", func() error {
 			if runtime.GOOS != "darwin" {
-				return fmt.Errorf("%w: off macOS already, which go test ran", errSkipped)
+				// Not a check left undone: go test, just now, ran these
+				// tests off macOS, as they are.
+				return nil
 			}
 			return inModuleWith(ctx, ".", []string{"SHOEBOX_TEST_OFF_MAC=1"}, "go", "test", "-count=1", "./internal/media")
 		}},
