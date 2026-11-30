@@ -75,7 +75,8 @@ type Result struct {
 	// its colour alone (icc.Served); nil for sRGB -- a photo tagged sRGB
 	// as well as one not tagged, and a grey one read by its grey curve,
 	// whatever it is, and served as sRGB's grey -- which they carry none
-	// of. A grey JPEG in an RGB profile is read in that, and carries it.
+	// of. A grey JPEG in an RGB profile is read in that, and carries it
+	// unless it is served as sRGB.
 	Profile []byte
 	// Space is what that profile is called: "sRGB" for none.
 	Space string

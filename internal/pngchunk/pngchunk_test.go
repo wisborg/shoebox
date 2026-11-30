@@ -357,3 +357,27 @@ func FuzzImage(f *testing.F) {
 		}
 	})
 }
+
+// ColourType is of the IHDR wherever it is, a chunk before it or not; of
+// none, none. A chunk's length past what any may be is no PNG cut short,
+// and a second IHDR after the image data is refused.
+func TestColourTypeAndWhatFollows(t *testing.T) {
+	p := pngOf(4, 4, 8, 2, 0, make([]byte, 4*13), 0)
+	before := slices.Concat(p[:8], chunk("tEXt", []byte("Copyright\x00someone")), p[8:])
+	if ct, ok := ColourType(before); !ok || ct != 2 {
+		t.Errorf("an IHDR after a tEXt: colour type %d, %v", ct, ok)
+	}
+	if _, ok := ColourType(slices.Concat(p[:8], p[8+25:])); ok {
+		t.Error("a colour type of a PNG with no IHDR")
+	}
+	long := slices.Clone(p)
+	idat := bytes.Index(long, []byte("IDAT")) - 4
+	long[idat] |= 0x80
+	if _, err := ImageOf(long); err == nil || errors.Is(err, ErrCutShort) {
+		t.Errorf("an IDAT of a length past any chunk's: %v", err)
+	}
+	iend := len(p) - 12
+	if im, err := ImageOf(slices.Concat(p[:iend], p[8:8+25], p[iend:])); err != nil || im.Check() == nil {
+		t.Errorf("a second IHDR after the image data: %v", err)
+	}
+}

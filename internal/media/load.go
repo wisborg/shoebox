@@ -372,10 +372,11 @@ var errSipsColour = errors.New("sips gave colour Shoebox cannot read")
 // colour must be one Go reads by now, unless the photo's own is given
 // (own), which it is read in; greySource: that photo is grey.
 func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colour) (*photo, error) {
-	b = withIEND(b)
+	b, endless := withIEND(b)
 	// Grey by its header's colour type (grey, or grey and alpha), not by
-	// the model Go decodes it to.
-	grey := len(b) > 25 && (b[25] == 0 || b[25] == 4)
+	// the model Go decodes it to; by its IHDR, wherever that is.
+	ct, hasIHDR := pngchunk.ColourType(b)
+	grey := hasIHDR && (ct == 0 || ct == 4)
 	// A PNG Go cannot read -- damaged, a chunk failing its CRC -- is the
 	// system's to make sense of, as browsers' decoders do; sips's own
 	// must be read. Its colour is its own, if Go can read that.
@@ -393,7 +394,7 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 		// failing its CRC, or not as zlib makes it, too few pixels) sips
 		// fills with black, and says nothing: no one's to read whole. Its
 		// image chunks alone must decode.
-		if err := imageWhole(b); err != nil {
+		if err := imageWhole(b, endless); err != nil {
 			return nil, err
 		}
 		// A cICP neither reads is refused, damaged or not; one of high
@@ -468,14 +469,15 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 }
 
 // withIEND is a PNG that ends without its IEND, and no more than that --
-// its chunks whole -- given its IEND: whole, as browsers take it. Others
-// are as they are. Appended where its file was read into, which readUpTo
-// leaves room for: a large file is not held twice.
-func withIEND(b []byte) []byte {
+// its chunks whole -- given its IEND: whole, as browsers take it, if its
+// image is (given, so). Others are as they are. Appended where its file
+// was read into, which readUpTo leaves room for: a large file is not held
+// twice.
+func withIEND(b []byte) ([]byte, bool) {
 	if !pngchunk.EndsWithoutIEND(b) {
-		return b
+		return b, false
 	}
-	return append(b, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82)
+	return append(b, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82), true
 }
 
 // imageWhole refuses a PNG whose image data is not whole, by its image
@@ -483,7 +485,9 @@ func withIEND(b []byte) []byte {
 // them: without decoding it, so that no more than a row of it is held
 // while the system is asked to. Its size, by its IHDR, is held to the
 // limits first (checkPixels), and refused as too large, not as damaged.
-func imageWhole(b []byte) error {
+// One that ended without its IEND (endless), given one, whose image is not
+// whole, was cut short at the end of a chunk.
+func imageWhole(b []byte, endless bool) error {
 	im, err := pngchunk.ImageOf(b)
 	if err == nil {
 		if err := checkPixels(im.Width, im.Height); err != nil {
@@ -494,7 +498,7 @@ func imageWhole(b []byte) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, pngchunk.ErrCutShort):
+	case errors.Is(err, pngchunk.ErrCutShort) || endless:
 		return fmt.Errorf("a PNG cut short, which neither Go nor the system reads (%w)", err)
 	}
 	return fmt.Errorf("a PNG whose image data is damaged, which neither Go nor the system reads whole (%w)", err)
