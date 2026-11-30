@@ -412,7 +412,7 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 	// damaged, if Go reads by it.
 	ownOf := func() *colour {
 		f, failed, ok := pngchunk.ReadColour(b)
-		if !ok || !colourStands(f, failed) {
+		if !ok || !colourStands(f, failed, grey) {
 			return nil
 		}
 		if c, ok := pngColour(f, grey); ok {
@@ -478,38 +478,39 @@ func withIEND(b []byte) []byte {
 	return append(b, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82)
 }
 
-// imageWhole decodes a PNG's image chunks alone (pngchunk.ImageOnly), and
-// refuses it if they are damaged. Its size, by its IHDR, is held to the
-// limits first (checkPixels): a small file claiming to be of a great many
-// pixels is not decoded to be refused.
+// imageWhole refuses a PNG whose image data is not whole, by its image
+// chunks alone (pngchunk.ImageOf, Check), whatever is damaged outside
+// them: without decoding it, so that no more than a row of it is held
+// while the system is asked to. Its size, by its IHDR, is held to the
+// limits first (checkPixels), and refused as too large, not as damaged.
 func imageWhole(b []byte) error {
-	damaged := func(err error) error {
-		return fmt.Errorf("a PNG whose image data is damaged, which neither Go nor the system reads whole (%v)", err)
+	im, err := pngchunk.ImageOf(b)
+	if err == nil {
+		if err := checkPixels(im.Width, im.Height); err != nil {
+			return err
+		}
+		err = im.Check()
 	}
-	r, err := pngchunk.ImageOnly(b)
-	if err != nil {
-		return damaged(err)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, pngchunk.ErrCutShort):
+		return fmt.Errorf("a PNG cut short, which neither Go nor the system reads (%w)", err)
 	}
-	cfg, err := png.DecodeConfig(r)
-	if err != nil {
-		return damaged(err)
-	}
-	if err := checkPixels(cfg.Width, cfg.Height); err != nil {
-		return err
-	}
-	r, _ = pngchunk.ImageOnly(b)
-	if _, err := png.Decode(r); err != nil {
-		return damaged(err)
-	}
-	return nil
+	return fmt.Errorf("a PNG whose image data is damaged, which neither Go nor the system reads whole (%w)", err)
 }
 
 // colourStands reports whether what a damaged PNG's whole colour chunks
 // say of its colour stands, those that failed their CRC (failed) passed
 // over: a whole cICP comes before every other chunk; a whole iCCP before
-// gAMA, cHRM and sRGB; a whole sRGB before gAMA and cHRM; and where one
-// that would have spoken failed, its colour is not known.
-func colourStands(f *pngchunk.PNG, failed []string) bool {
+// gAMA, cHRM and sRGB; a whole sRGB before gAMA and cHRM; a grey photo's
+// cHRM says nothing; and where one that would have spoken failed, its
+// colour is not known.
+func colourStands(f *pngchunk.PNG, failed []string, grey bool) bool {
+	if grey {
+		// A grey photo's cHRM says nothing of it (pngStated).
+		failed = slices.DeleteFunc(slices.Clone(failed), func(typ string) bool { return typ == "cHRM" })
+	}
 	if len(failed) == 0 || f.Colour().CICP != nil {
 		return true
 	}

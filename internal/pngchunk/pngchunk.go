@@ -8,12 +8,14 @@ package pngchunk
 
 import (
 	"bytes"
+	"cmp"
 	"compress/zlib"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"strings"
 )
 
 var signature = []byte("\x89PNG\r\n\x1a\n")
@@ -259,56 +261,233 @@ func (p *PNG) Colour() Colour {
 	return c
 }
 
-// ErrIDATApart is a PNG whose IDAT chunks have another between them:
-// its image data, which the format has in consecutive IDATs, ends at the
-// first of them for a decoder, which fills the rows after it with black
-// (as sips does) or refuses it (as Go does).
-var ErrIDATApart = errors.New("pngchunk: its IDAT chunks have another chunk between them")
+// Image is what a PNG's image is made of, by its own chunks: its IHDR's
+// size and coding, and where its image data begins. It is read without
+// decoding the image (Check), so that whether a damaged PNG's image is
+// whole costs no more than a row of it held, whatever its size.
+type Image struct {
+	Width, Height                int
+	depth, colourType, interlace byte
+	png                          []byte
+	idat                         int // where its first IDAT chunk begins
+}
 
-// ImageOnly is a PNG with only the chunks its image is made of -- IHDR,
-// PLTE, IDAT and IEND -- for a decoder to read, and check: whether its
-// image is whole, whatever is damaged outside it. Of the PNG's own bytes,
-// not copied. Refused if its chunks are not whole up to its IEND, or its
-// IDATs are apart (ErrIDATApart): left out, a chunk between them would
-// join what a decoder of the PNG itself does not.
-func ImageOnly(png []byte) (io.Reader, error) {
+// ImageOf reads a PNG's IHDR, and finds its PLTE, if it has one, and its
+// first IDAT, as a decoder of it would; chunks other than those, whatever
+// is damaged in them, are passed over. Its IHDR's and PLTE's CRCs are
+// checked; a second IHDR or PLTE, a PLTE of more entries than its bit
+// depth can index, or one in a grey PNG, is refused, as Go's decoder
+// refuses it.
+func ImageOf(png []byte) (*Image, error) {
 	if !bytes.HasPrefix(png, signature) {
 		return nil, errors.New("pngchunk: not a PNG (no signature)")
 	}
-	var parts []io.Reader
-	run := 0                   // where the bytes kept since the last chunk left out begin
-	idat, past := false, false // an IDAT seen; a chunk past the IDATs seen
+	var im *Image
+	plte := false
 	for at := len(signature); ; {
-		if at+12 > len(png) {
-			return nil, fmt.Errorf("%w: it ends before IEND", ErrCutShort)
-		}
-		n := uint64(binary.BigEndian.Uint32(png[at:]))
-		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
-			return nil, fmt.Errorf("%w: a chunk of %d bytes runs past the end", ErrCutShort, n)
-		}
-		typ := string(png[at+4 : at+8])
-		end := at + 12 + int(n)
-		switch {
-		case typ == "IDAT" && past:
-			return nil, ErrIDATApart
-		case typ == "IDAT":
-			idat = true
-		case idat:
-			past = true
+		typ, data, end, err := chunkAt(png, at)
+		if err != nil {
+			return nil, err
 		}
 		switch typ {
-		case "IHDR", "PLTE", "IDAT", "IEND":
-		default:
-			if at > run {
-				parts = append(parts, bytes.NewReader(png[run:at]))
+		case "IHDR":
+			if im != nil {
+				return nil, errors.New("pngchunk: a second IHDR")
 			}
-			run = end
+			if len(data) != 13 {
+				return nil, errors.New("pngchunk: an IHDR not of 13 bytes")
+			}
+			if err := checked(png, at); err != nil {
+				return nil, err
+			}
+			w, h := binary.BigEndian.Uint32(data), binary.BigEndian.Uint32(data[4:])
+			if w > 1<<31-1 || h > 1<<31-1 {
+				return nil, errors.New("pngchunk: a size past what the format allows")
+			}
+			im = &Image{Width: int(w), Height: int(h), depth: data[8], colourType: data[9], interlace: data[12], png: png}
+			if data[10] != 0 || data[11] != 0 || data[12] > 1 || im.bitsPerPixel() == 0 {
+				return nil, fmt.Errorf("pngchunk: an IHDR of a coding the format has not (%d bits, colour type %d, methods %d/%d/%d)", data[8], data[9], data[10], data[11], data[12])
+			}
+		case "PLTE":
+			if im == nil || plte {
+				return nil, errors.New("pngchunk: a PLTE out of place")
+			}
+			if err := checked(png, at); err != nil {
+				return nil, err
+			}
+			// Of whole entries, and no more than its bit depth can index (as
+			// Go has it, of every colour type); a grey photo has none.
+			if len(data)%3 != 0 || len(data) == 0 || len(data) > 3*min(256, 1<<im.depth) {
+				return nil, fmt.Errorf("pngchunk: a PLTE of %d bytes", len(data))
+			}
+			if im.colourType == 0 || im.colourType == 4 {
+				return nil, errors.New("pngchunk: a PLTE in a grey PNG")
+			}
+			plte = true
+		case "IDAT":
+			if im == nil {
+				return nil, errors.New("pngchunk: an IDAT before IHDR")
+			}
+			if im.colourType == 3 && !plte {
+				return nil, errors.New("pngchunk: a paletted PNG with no PLTE before its IDAT")
+			}
+			im.idat = at
+			return im, nil
+		case "IEND":
+			return nil, errors.New("pngchunk: no IDAT")
 		}
 		at = end
-		if typ == "IEND" {
-			return io.MultiReader(append(parts, bytes.NewReader(png[run:at]))...), nil
+	}
+}
+
+// chunkAt is the chunk at at: its type, its data, and where it ends.
+func chunkAt(png []byte, at int) (string, []byte, int, error) {
+	if at+12 > len(png) {
+		return "", nil, 0, fmt.Errorf("%w: it ends before IEND", ErrCutShort)
+	}
+	n := uint64(binary.BigEndian.Uint32(png[at:]))
+	if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
+		return "", nil, 0, fmt.Errorf("%w: a chunk of %d bytes runs past the end", ErrCutShort, n)
+	}
+	return string(png[at+4 : at+8]), png[at+8 : at+8+int(n)], at + 12 + int(n), nil
+}
+
+// checked refuses the chunk at at, which is whole, if it fails its CRC.
+func checked(png []byte, at int) error {
+	n := int(binary.BigEndian.Uint32(png[at:]))
+	if crc32.ChecksumIEEE(png[at+4:at+8+n]) != binary.BigEndian.Uint32(png[at+8+n:]) {
+		return fmt.Errorf("pngchunk: chunk %q fails its CRC", png[at+4:at+8])
+	}
+	return nil
+}
+
+// bitsPerPixel is how many bits a pixel of the image is coded in; 0 for a
+// bit depth and colour type the format does not have together.
+func (im *Image) bitsPerPixel() int {
+	depths, channels := "", 0
+	switch im.colourType {
+	case 0:
+		depths, channels = "\x01\x02\x04\x08\x10", 1
+	case 2:
+		depths, channels = "\x08\x10", 3
+	case 3:
+		depths, channels = "\x01\x02\x04\x08", 1
+	case 4:
+		depths, channels = "\x08\x10", 2
+	case 6:
+		depths, channels = "\x08\x10", 4
+	}
+	if im.depth == 0 || !strings.ContainsRune(depths, rune(im.depth)) {
+		return 0
+	}
+	return int(im.depth) * channels
+}
+
+// Check reports whether the image's data is whole: its IDAT chunks, one
+// after another from the first, pass their CRCs, and inflate, as zlib
+// makes them, checksum and all, to exactly the rows its IHDR says it has
+// -- of each pass, if it is interlaced -- each of a filter the format has.
+// Whatever follows them must be whole chunks up to IEND; IDATs after
+// another chunk are passed over, as Go's decoder and sips pass over them.
+// No more than a row is held. The caller holds the size to its limits
+// first: a row is as long as the IHDR says.
+func (im *Image) Check() error {
+	r := &idatReader{png: im.png, next: im.idat}
+	z, err := zlib.NewReader(r)
+	if err != nil {
+		return fmt.Errorf("pngchunk: its image data: %w", err)
+	}
+	bpp := im.bitsPerPixel()
+	row := []byte(nil)
+	rows := func(w, h int) error {
+		if w == 0 || h == 0 {
+			return nil
+		}
+		n := 1 + (w*bpp+7)/8
+		if cap(row) < n {
+			row = make([]byte, n)
+		}
+		for range h {
+			if _, err := io.ReadFull(z, row[:n]); err != nil {
+				return fmt.Errorf("pngchunk: not enough image data: %w", err)
+			}
+			if row[0] > 4 {
+				return fmt.Errorf("pngchunk: a row of filter %d, which the format has not", row[0])
+			}
+		}
+		return nil
+	}
+	if im.interlace == 0 {
+		err = rows(im.Width, im.Height)
+	} else {
+		// Adam7's passes: where each begins, and how far apart its pixels are.
+		for _, p := range [7][4]int{{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}} {
+			if err = rows((im.Width-p[0]+p[2]-1)/p[2], (im.Height-p[1]+p[3]-1)/p[3]); err != nil {
+				break
+			}
 		}
 	}
+	if err != nil {
+		return err
+	}
+	// Its end: zlib's checksum read, and no more image data after it.
+	if n, err := z.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		if n != 0 {
+			return errors.New("pngchunk: more image data than its rows")
+		}
+		return fmt.Errorf("pngchunk: its image data: %w", err)
+	}
+	// Bytes past its zlib stream, in its last IDAT, are let be, as Go's
+	// decoder lets them be, having read ahead past them.
+	if r.err != nil {
+		return r.err
+	}
+	// What follows: whole chunks, up to IEND.
+	for at := r.next; ; {
+		typ, _, end, err := chunkAt(im.png, at)
+		if err != nil {
+			return err
+		}
+		if typ == "IEND" {
+			return nil
+		}
+		at = end
+	}
+}
+
+// idatReader reads the data of a run of IDAT chunks, one after another,
+// checking each one's CRC as it comes to it; past the run, next is where
+// the chunk after it begins.
+type idatReader struct {
+	png  []byte
+	next int    // the next chunk
+	data []byte // what is left of the current IDAT's data
+	err  error
+	done bool
+}
+
+func (r *idatReader) Read(p []byte) (int, error) {
+	for len(r.data) == 0 {
+		if r.done || r.err != nil {
+			return 0, cmp.Or(r.err, io.EOF)
+		}
+		typ, data, end, err := chunkAt(r.png, r.next)
+		if err == nil && typ == "IDAT" {
+			err = checked(r.png, r.next)
+		}
+		if err != nil {
+			r.err = err
+			return 0, err
+		}
+		if typ != "IDAT" {
+			r.done = true
+			continue
+		}
+		r.data, r.next = data, end
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
 }
 
 // EndsWithoutIEND reports whether a PNG's chunks are each whole, and end

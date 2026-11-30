@@ -2243,10 +2243,10 @@ func TestADamagedColourChunkIsPassedOver(t *testing.T) {
 	// before it; a damaged gAMA alone, which would have spoken, does not.
 	bt2020 := writePNG(t, dir, "b.png", marked(64, 48), 0)
 	withChunk(t, bt2020, "cICP", []byte{9, 1, 0, 1})
-	if f, failed, ok := pngchunk.ReadColour(badGamma(bt2020)); !ok || !colourStands(f, failed) {
+	if f, failed, ok := pngchunk.ReadColour(badGamma(bt2020)); !ok || !colourStands(f, failed, false) {
 		t.Error("a whole cICP, beside a damaged gAMA, not taken to stand")
 	}
-	if f, failed, ok := pngchunk.ReadColour(badGamma(writePNG(t, dir, "p.png", marked(64, 48), 0))); !ok || colourStands(f, failed) {
+	if f, failed, ok := pngchunk.ReadColour(badGamma(writePNG(t, dir, "p.png", marked(64, 48), 0))); !ok || colourStands(f, failed, false) {
 		t.Error("a damaged gAMA, alone, taken to say nothing")
 	}
 	grey := image.NewGray(image.Rect(0, 0, 40, 30))
@@ -2259,7 +2259,7 @@ func TestADamagedColourChunkIsPassedOver(t *testing.T) {
 	}
 	b := badGamma(writePNGWithProfile(t, dir, "gb.png", grey, greyProfile(256)))
 	f, failed, ok := pngchunk.ReadColour(b)
-	if !ok || !colourStands(f, failed) {
+	if !ok || !colourStands(f, failed, true) {
 		t.Fatal("a whole profile, beside a damaged gAMA, not taken to stand")
 	}
 	if !onMac {
@@ -2522,8 +2522,82 @@ func TestAWholeSRGBStandsBesideADamagedGAMA(t *testing.T) {
 		}
 		b[bytes.Index(b, []byte(c.broken))+4] ^= 1
 		f, failed, ok := pngchunk.ReadColour(b)
-		if !ok || colourStands(f, failed) != c.stands {
+		if !ok || colourStands(f, failed, false) != c.stands {
 			t.Errorf("%s failing its CRC: stands %v, not %v", c.broken, !c.stands, c.stands)
 		}
+	}
+}
+
+// A damaged PNG whose image is whole, with an empty IDAT after another
+// chunk -- which Go's decoder and sips pass over -- is whole; its image
+// is checked without being decoded, a row of it held; and one cut short
+// is refused as cut short.
+func TestADamagedPNGsImageIsCheckedAsItIs(t *testing.T) {
+	chunk := func(typ string, d []byte) []byte {
+		c := binary.BigEndian.AppendUint32(nil, uint32(len(d)))
+		c = append(append(c, typ...), d...)
+		return binary.BigEndian.AppendUint32(c, crc32.ChecksumIEEE(c[4:]))
+	}
+	bad := chunk("tEXt", []byte("a\x00b"))
+	bad[len(bad)-1] ^= 1
+	dir := t.TempDir()
+	img := marked(400, 300)
+	b, err := os.ReadFile(writePNG(t, dir, "p.png", img, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	iend := len(b) - 12
+	trailing := slices.Concat(b[:8+25], bad, b[8+25:iend], chunk("tEXt", []byte("a\x00b")), chunk("IDAT", nil), b[iend:])
+	if err := imageWhole(trailing); err != nil {
+		t.Errorf("an empty IDAT after another chunk: %v", err)
+	}
+	if err := imageWhole(slices.Concat(b[:8], bad, b[8:len(b)-1])); err == nil || !strings.HasPrefix(err.Error(), "a PNG cut short") {
+		t.Errorf("a damaged PNG cut short: %v", err)
+	}
+	// 2000 by 2000 RGB, of 12 MB decoded: checked in far less.
+	big := image.NewNRGBA(image.Rect(0, 0, 2000, 2000))
+	for i := range big.Pix {
+		big.Pix[i] = 255
+	}
+	var buf bytes.Buffer
+	must(t, png.Encode(&buf, big))
+	large := slices.Concat(buf.Bytes()[:8], bad, buf.Bytes()[8:])
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = imageWhole(large)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Errorf("checking a damaged PNG of 2000 by 2000 allocated %d bytes", got)
+	}
+	if !onMac {
+		return
+	}
+	whole, err := Process(t.Context(), writePNG(t, dir, "w.png", img, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := Process(t.Context(), writeRaw(t, trailing)); err != nil || r.PixelHash != whole.PixelHash {
+		t.Errorf("a damaged PNG of an empty IDAT after another chunk: %v", err)
+	}
+}
+
+// A grey PNG's cHRM says nothing of it, failing its CRC or not: its whole
+// gAMA stands beside it.
+func TestAGreysDamagedCHRMSaysNothing(t *testing.T) {
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	path := writePNG(t, t.TempDir(), "g.png", grey, 0)
+	withChunk(t, path, "gAMA", []byte{0, 1, 0x86, 0xa0})
+	withChunk(t, path, "cHRM", make([]byte, 32))
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[bytes.Index(b, []byte("cHRM"))+4] ^= 1
+	f, failed, ok := pngchunk.ReadColour(b)
+	if !ok || !colourStands(f, failed, true) || colourStands(f, failed, false) {
+		t.Errorf("a damaged cHRM: stands %v of grey, %v of colour", colourStands(f, failed, true), colourStands(f, failed, false))
 	}
 }

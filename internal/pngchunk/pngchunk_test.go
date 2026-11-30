@@ -8,7 +8,6 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
-	"io"
 	"runtime"
 	"slices"
 	"testing"
@@ -209,39 +208,152 @@ func TestOnlyWhatIsReadIsChecked(t *testing.T) {
 	}
 }
 
-// ImageOnly gives a decoder a PNG's image chunks alone, damaged chunks
-// besides them left out, without copying them; of one cut short, or
-// whose chunks do not end in IEND, nothing.
-func TestImageOnly(t *testing.T) {
+// ImageOf reads a damaged PNG's image chunks, passing over what is
+// damaged outside them, and Check finds its image whole; one cut short, or
+// lacking its IEND, is cut short (ErrCutShort); IDATs after another chunk
+// are passed over, as Go passes over them: an empty one is nothing, and
+// one the image needed leaves it short.
+func TestImageOf(t *testing.T) {
 	p := encoded(t)
 	bad := chunk("tEXt", []byte("Comment\x00hi"))
 	bad[len(bad)-1] ^= 1
-	damaged := with(p, bad, chunk("gAMA", []byte{0, 0, 0xb1, 0x8f}))
-	if _, err := png.Decode(bytes.NewReader(damaged)); err == nil {
-		t.Fatal("a tEXt failing its CRC not refused by the decoder")
-	}
-	// A chunk after the IDATs, too, left out.
-	iend := len(damaged) - 12
-	damaged = append(append(append([]byte{}, damaged[:iend]...), bad...), damaged[iend:]...)
-	r, err := ImageOnly(damaged)
+	iend := len(p) - 12
+	damaged := slices.Concat(p[:8], bad, p[8:iend], bad, chunk("IDAT", nil), p[iend:])
+	im, err := ImageOf(damaged)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := io.ReadAll(r)
-	if err != nil || !bytes.Equal(got, p) {
-		t.Errorf("not the image chunks alone, in their order: %v", err)
+	if im.Width != 4 || im.Height != 4 || im.Check() != nil {
+		t.Errorf("a damaged PNG of 4 by 4: %d by %d, %v", im.Width, im.Height, im.Check())
 	}
-	if _, err := ImageOnly(p[:len(p)-1]); !errors.Is(err, ErrCutShort) {
-		t.Errorf("a PNG cut short: %v", err)
+	for what, b := range map[string][]byte{
+		"cut short":                     p[:len(p)-1],
+		"lacking its IEND":              p[:iend],
+		"cut short, past a chunk after": slices.Concat(p[:iend], chunk("tEXt", []byte("a\x00b")), p[iend:len(p)-1]),
+	} {
+		im, err := ImageOf(b)
+		if err == nil {
+			err = im.Check()
+		}
+		if !errors.Is(err, ErrCutShort) {
+			t.Errorf("a PNG %s: %v", what, err)
+		}
 	}
-	if _, err := ImageOnly(p[:len(p)-12]); !errors.Is(err, ErrCutShort) {
-		t.Errorf("a PNG lacking its IEND: %v", err)
-	}
-	// Its IDATs apart, a chunk between them, which a decoder of the PNG
-	// itself stops at: not joined.
 	idat := bytes.Index(p, []byte("IDAT")) - 4
-	split := slices.Concat(p[:idat], chunk("IDAT", nil), chunk("tEXt", []byte("a\x00b")), p[idat:])
-	if _, err := ImageOnly(split); !errors.Is(err, ErrIDATApart) {
-		t.Errorf("IDATs apart: %v", err)
+	apart := slices.Concat(p[:idat], chunk("IDAT", nil), chunk("tEXt", []byte("a\x00b")), p[idat:])
+	if im, err := ImageOf(apart); err != nil || im.Check() == nil {
+		t.Errorf("IDATs apart, the image in the second: %v", err)
 	}
+	badIDAT := slices.Clone(p)
+	badIDAT[iend-1] ^= 1 // its CRC, its data as it was
+	if im, err := ImageOf(badIDAT); err != nil || im.Check() == nil {
+		t.Errorf("an IDAT failing its CRC: %v", err)
+	}
+	ihdrOf := func(at int, v byte) []byte {
+		d := slices.Clone(p[8+8 : 8+8+13])
+		d[at] = v
+		return slices.Concat(p[:8], chunk("IHDR", d), p[8+25:])
+	}
+	rgb := pngOf(4, 4, 8, 2, 0, make([]byte, 4*13), 0)
+	rgbIDAT := bytes.Index(rgb, []byte("IDAT")) - 4
+	for what, b := range map[string][]byte{
+		"a second IHDR":           slices.Concat(p[:idat], p[8:8+25], p[idat:]),
+		"a second PLTE":           slices.Concat(rgb[:rgbIDAT], chunk("PLTE", []byte{1, 2, 3}), rgb[rgbIDAT:]),
+		"a compression method 1":  ihdrOf(10, 1),
+		"a filter method 1":       ihdrOf(11, 1),
+		"an IHDR failing its CRC": slices.Concat(p[:8+24], []byte{p[8+24] ^ 1}, p[8+25:]),
+		"no IDAT":                 slices.Concat(p[:idat], p[iend:]),
+	} {
+		if _, err := ImageOf(b); err == nil {
+			t.Errorf("%s taken", what)
+		}
+	}
+}
+
+// Check takes the rows Go's decoder takes, of every colour type and bit
+// depth, interlaced or not, and refuses what it refuses: image data a
+// byte short, a byte long, or of a row filter the format has not.
+func TestCheckIsGos(t *testing.T) {
+	// Every bit depth of every colour type, those the format has not
+	// together too, and a colour type it has not (1).
+	channels := map[byte]int{0: 1, 1: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+	for ct := range channels {
+		for _, depth := range []byte{1, 2, 4, 8, 16} {
+			for interlace := range byte(2) {
+				for w := 1; w <= 17; w += 2 {
+					for h := 1; h <= 9; h++ {
+						size := 0
+						rows := func(w, h int) {
+							if w > 0 && h > 0 {
+								size += h * (1 + (w*int(depth)*channels[ct]+7)/8)
+							}
+						}
+						if interlace == 0 {
+							rows(w, h)
+						} else {
+							for _, p := range [7][4]int{{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}} {
+								rows((w-p[0]+p[2]-1)/p[2], (h-p[1]+p[3]-1)/p[3])
+							}
+						}
+						for i, raw := range [][]byte{make([]byte, size), make([]byte, size-1), make([]byte, size+1), append([]byte{5}, make([]byte, size-1)...), make([]byte, size), make([]byte, size), make([]byte, size)} {
+							b := pngOf(w, h, depth, ct, interlace, raw, i-3)
+							_, goErr := png.Decode(bytes.NewReader(b))
+							im, err := ImageOf(b)
+							if err == nil {
+								err = im.Check()
+							}
+							if (err == nil) != (goErr == nil) {
+								t.Fatalf("%dx%d, type %d, %d bits, interlace %d, %d bytes of %d: Check %v, Go %v", w, h, ct, depth, interlace, len(raw), size, err, goErr)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// pngOf is a PNG of the given IHDR and raw image data, and a PLTE of as
+// many entries as its bit depth can index if it is paletted, or of RGB in
+// 8 bits (which may have one, suggested); of whatever colour type, one of
+// as many if palette is 2, or one more if 1; none at all if it is 3.
+func pngOf(w, h int, depth, colourType, interlace byte, raw []byte, palette int) []byte {
+	ihdr := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(w)), uint32(h))
+	ihdr = append(ihdr, depth, colourType, 0, 0, interlace)
+	b := slices.Concat(signature, chunk("IHDR", ihdr))
+	n := 1 << min(depth, 8)
+	if palette == 1 {
+		n++
+	}
+	if palette != 3 && (colourType == 3 || palette > 0 || colourType == 2 && depth == 8) {
+		b = append(b, chunk("PLTE", make([]byte, 3*n))...)
+	}
+	var z bytes.Buffer
+	zw := zlib.NewWriter(&z)
+	zw.Write(raw)
+	zw.Close()
+	return slices.Concat(b, chunk("IDAT", z.Bytes()), chunk("IEND", nil))
+}
+
+// Check is no stricter than Go's decoder: a PNG Go decodes, Check finds
+// whole. (Not the other way round: Go refuses what is damaged outside its
+// image, which Check passes over.)
+func FuzzImage(f *testing.F) {
+	f.Add(encoded(f))
+	f.Add(pngOf(5, 3, 2, 3, 1, make([]byte, 30), 0))
+	f.Add(pngOf(9, 4, 16, 6, 1, make([]byte, 400), 0))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		im, err := ImageOf(b)
+		if err != nil || im.Width*im.Height > 1<<16 {
+			return
+		}
+		checkErr := im.Check()
+		cfg, err := png.DecodeConfig(bytes.NewReader(b))
+		if err != nil || cfg.Width*cfg.Height > 1<<16 {
+			return
+		}
+		if _, err := png.Decode(bytes.NewReader(b)); err == nil && checkErr != nil {
+			t.Errorf("Go decodes it, Check refuses it: %v", checkErr)
+		}
+	})
 }
