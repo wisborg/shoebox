@@ -134,11 +134,13 @@ func Read(png []byte) (*PNG, error) {
 // ReadColour reads a damaged PNG's colour chunks: those before its first
 // PLTE or IDAT, which the format puts them before, as far as the header
 // of that, and no further -- what is past it, cut short or failing its
-// CRC, does not change what they say. Their CRCs are checked. False if it
-// cannot be read as far as its palette or its image data.
-func ReadColour(png []byte) (*PNG, bool) {
+// CRC, does not change what they say. A colour chunk failing its CRC is
+// passed over, and named among those that did (failed), so that what the
+// others say is still read: whether it matters is the caller's to judge.
+// False if it cannot be read as far as its palette or its image data.
+func ReadColour(png []byte) (p *PNG, failed []string, ok bool) {
 	if !bytes.HasPrefix(png, signature) {
-		return nil, false
+		return nil, nil, false
 	}
 	var chunks []Chunk
 	for at := len(signature); at+8 <= len(png); {
@@ -146,23 +148,24 @@ func ReadColour(png []byte) (*PNG, bool) {
 		typ := string(png[at+4 : at+8])
 		if typ == "PLTE" || typ == "IDAT" {
 			// Reached: what it holds, there or not, is not read.
-			return &PNG{append(chunks, Chunk{typ, nil})}, true
+			return &PNG{append(chunks, Chunk{typ, nil})}, failed, true
 		}
 		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
-			return nil, false
+			return nil, nil, false
 		}
 		data := png[at+8 : at+8+int(n)]
 		switch typ {
 		case "iCCP", "cICP", "gAMA", "cHRM", "sRGB":
 			crc := binary.BigEndian.Uint32(png[at+8+int(n):])
 			if crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, data) != crc {
-				return nil, false
+				failed = append(failed, typ)
+			} else {
+				chunks = append(chunks, Chunk{typ, data})
 			}
-			chunks = append(chunks, Chunk{typ, data})
 		}
 		at += 12 + int(n)
 	}
-	return nil, false
+	return nil, nil, false
 }
 
 func (p *PNG) chunk(typ string) []byte {
@@ -283,4 +286,24 @@ func ImageIntact(png []byte) bool {
 			return true
 		}
 	}
+}
+
+// EndsWithoutIEND reports whether a PNG's chunks are each whole, and end
+// at the end of its bytes, with no IEND: a PNG lacking only that.
+func EndsWithoutIEND(png []byte) bool {
+	if !bytes.HasPrefix(png, signature) {
+		return false
+	}
+	at := len(signature)
+	for at+12 <= len(png) {
+		n := uint64(binary.BigEndian.Uint32(png[at:]))
+		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
+			return false
+		}
+		if string(png[at+4:at+8]) == "IEND" {
+			return false
+		}
+		at += 12 + int(n)
+	}
+	return at == len(png) && at > len(signature)
 }

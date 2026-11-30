@@ -391,7 +391,11 @@ func inModule(ctx context.Context, dir, name string, args ...string) error {
 func inModuleWith(ctx context.Context, dir string, env []string, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Env = append(append(os.Environ(), "GOWORK=off"), env...)
+	// Only as each gate sets it: SHOEBOX_TEST_OFF_MAC left in the caller's
+	// environment would have go test run the tests off macOS too, and the
+	// sips paths go untested.
+	base := slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "SHOEBOX_TEST_OFF_MAC=") })
+	cmd.Env = append(append(base, "GOWORK=off"), env...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s (in %s): %w", strings.Join(append([]string{name}, args...), " "), dir, err)

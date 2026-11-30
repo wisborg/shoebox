@@ -109,30 +109,38 @@ func kind(b []byte) string {
 	return ""
 }
 
-// boxesWhole reports whether an ISO-BMFF file's boxes (a HEIC's: ftyp,
-// meta, mdat and the rest) are all whole, at the top level: none runs
-// past the end of the file, as one cut short does.
+// boxesWhole reports whether the boxes an ISO-BMFF file's image is in (a
+// HEIC's ftyp and meta, and its mdat if it has one) are whole, at the top
+// level: none of them runs past the end of the file, as in one cut short.
+// What follows them -- a tail too short to be a box, a box of no use to
+// the image -- is let be: a photo with a few bytes more than it needs is
+// still the photo. (One whose image data is missing all the same, sips
+// gives back black, which is refused: errSipsBlack.)
 func boxesWhole(b []byte) bool {
+	seen := map[string]bool{}
 	for at := 0; at < len(b); {
 		if at+8 > len(b) {
-			return false
+			break // a tail too short to be a box
 		}
 		size, head := uint64(binary.BigEndian.Uint32(b[at:])), uint64(8)
+		typ := string(b[at+4 : at+8])
 		switch size {
 		case 0:
-			return true // to the end of the file
+			size = uint64(len(b) - at) // to the end of the file
 		case 1:
 			if at+16 > len(b) {
-				return false
+				return seen["ftyp"] && seen["meta"] && typ != "mdat" && typ != "meta"
 			}
 			size, head = binary.BigEndian.Uint64(b[at+8:]), 16
 		}
 		if size < head || size > uint64(len(b)-at) {
-			return false
+			// Running past the end: cut short, if it is one the image is in.
+			return seen["ftyp"] && seen["meta"] && typ != "mdat" && typ != "meta" && typ != "ftyp"
 		}
+		seen[typ] = true
 		at += int(size)
 	}
-	return true
+	return seen["ftyp"] && seen["meta"]
 }
 
 // readFile reads a regular file of at most MaxBytes (readUpTo).
@@ -240,6 +248,14 @@ func loadJPEG(ctx context.Context, b []byte) (*photo, error) {
 		return throughSips(ctx, b, sipsJob{"jpg", "a JPEG whose colour profile is of lookup tables, or cannot be read", grey, nil, false})
 	}
 	img, err := jpeg.Decode(bytes.NewReader(b))
+	if errors.Is(err, io.ErrUnexpectedEOF) && !bytes.HasSuffix(b, []byte{0xff, 0xd9}) {
+		// Ended without its end-of-image marker, and perhaps no more than
+		// that: every pixel there, as browsers show it. One truly cut
+		// short fails again, its scan short.
+		if whole, err2 := jpeg.Decode(io.MultiReader(bytes.NewReader(b), bytes.NewReader([]byte{0xff, 0xd9}))); err2 == nil {
+			img, err = whole, nil
+		}
+	}
 	if _, ok := errors.AsType[jpeg.UnsupportedError](err); ok {
 		// Coded as Go does not take, which shows only past its header (a
 		// DC coefficient past its range, a marker after the first scan):
@@ -298,6 +314,11 @@ var errSipsColour = errors.New("sips gave colour Shoebox cannot read")
 // colour must be one Go reads by now, unless the photo's own is given
 // (own), which it is read in; greySource: that photo is grey.
 func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colour) (*photo, error) {
+	// Ended without its IEND, and no more than that -- its chunks whole --
+	// it is whole: given its IEND, as browsers take it.
+	if pngchunk.EndsWithoutIEND(b) {
+		b = append(slices.Clip(b), 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82)
+	}
 	// Grey by its header's colour type (grey, or grey and alpha), not by
 	// the model Go decodes it to.
 	grey := len(b) > 25 && (b[25] == 0 || b[25] == 4)
@@ -315,7 +336,7 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 		}
 		// A cICP neither reads is refused, damaged or not; one of high
 		// dynamic range is the system's to convert.
-		if f, ok := pngchunk.ReadColour(b); ok {
+		if f, _, ok := pngchunk.ReadColour(b); ok {
 			if cc := f.Colour().CICP; cc != nil && pngStated(f.Colour(), false, grey).unknown {
 				if !cicpForSystem(*cc, grey) {
 					return nil, fmt.Errorf("a cICP of %d/%d/%d/%d, which names a space neither Shoebox nor the system reads", cc[0], cc[1], cc[2], cc[3])
@@ -328,10 +349,12 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 	// Its own colour, from its colour chunks, which come before what is
 	// damaged, if Go reads by it.
 	ownOf := func() *colour {
-		if f, ok := pngchunk.ReadColour(b); ok {
-			if c, ok := pngColour(f, grey); ok {
-				return &c
-			}
+		f, failed, ok := pngchunk.ReadColour(b)
+		if !ok || !colourStands(f, failed) {
+			return nil
+		}
+		if c, ok := pngColour(f, grey); ok {
+			return &c
 		}
 		return nil
 	}
@@ -385,6 +408,24 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 		return nil, errors.New("it has transparency, which a photo has not, and a JPEG cannot keep")
 	}
 	return newPhoto(img, orientation(f.Exif()), c, grey || greySource), nil
+}
+
+// colourStands reports whether what a damaged PNG's whole colour chunks
+// say of its colour stands, those that failed their CRC (failed) passed
+// over: a whole cICP comes before every other chunk; a whole iCCP before
+// gAMA, cHRM and sRGB; and where one that would have spoken failed, its
+// colour is not known.
+func colourStands(f *pngchunk.PNG, failed []string) bool {
+	if len(failed) == 0 || f.Colour().CICP != nil {
+		return true
+	}
+	if slices.Contains(failed, "cICP") {
+		return false
+	}
+	if raw, err := f.ICC(); err == nil && raw != nil {
+		return true
+	}
+	return false // an iCCP, gAMA, cHRM or sRGB that would have spoken
 }
 
 // pngColour is the colour a PNG's chunks say it is in, if Go reads by it.

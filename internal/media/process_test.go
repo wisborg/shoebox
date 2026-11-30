@@ -1967,7 +1967,7 @@ func TestCancelledInSipsIsCancelled(t *testing.T) {
 	sipsPath = slow
 	t.Cleanup(func() { sipsPath = old })
 	heic := filepath.Join(dir, "p.heic")
-	must(t, os.WriteFile(heic, append([]byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"), make([]byte, 64)...), 0o644))
+	must(t, os.WriteFile(heic, heicHeader(), 0o644))
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	if _, err := Process(ctx, heic); !errors.Is(err, context.DeadlineExceeded) {
@@ -2168,5 +2168,108 @@ func TestADamagedPNGIsRefusedAsItWouldBeWhole(t *testing.T) {
 	}
 	if n := runs(); n != 0 {
 		t.Errorf("sips run %d times", n)
+	}
+}
+
+// A photo whose file lacks only its end -- a JPEG its EOI, a PNG its IEND
+// -- has every pixel there, and is taken, the same photo as the whole; a
+// HEIC with a few bytes past its last box is too.
+func TestAPhotoLackingOnlyItsEndIsTaken(t *testing.T) {
+	dir := t.TempDir()
+	img := marked(400, 300)
+	for name, path := range map[string]string{"JPEG": writeJPEG(t, dir, "w.jpg", img, 0, nil), "PNG": writePNG(t, dir, "w.png", img, 0)} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := 2 // FF D9
+		if name == "PNG" {
+			end = 12 // IEND
+		}
+		whole, err1 := Process(t.Context(), path)
+		r, err2 := Process(t.Context(), writeRaw(t, b[:len(b)-end]))
+		if err1 != nil || err2 != nil {
+			t.Fatalf("a %s lacking only its end: %v, %v", name, err1, err2)
+		}
+		if r.PixelHash != whole.PixelHash {
+			t.Errorf("a %s lacking only its end, another photo than the whole", name)
+		}
+	}
+	if !boxesWhole(append(heicHeader(), 0, 0, 0, 1)) {
+		t.Error("a HEIC with four bytes past its last box taken for cut short")
+	}
+	if !onMac {
+		return
+	}
+	src := writePNG(t, dir, "src.png", img, 0)
+	heic := filepath.Join(dir, "p.heic")
+	if out, err := exec.Command("/usr/bin/sips", "-s", "format", "heic", src, "--out", heic).CombinedOutput(); err != nil {
+		t.Skipf("sips cannot write HEIC here: %v\n%s", err, out)
+	}
+	b, err := os.ReadFile(heic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Process(t.Context(), writeRaw(t, append(b, 0, 0, 0, 1))); err != nil {
+		t.Errorf("a HEIC with four bytes past its last box: %v", err)
+	}
+}
+
+// A damaged PNG's colour chunks are each judged on their own: a whole
+// cICP neither Go nor the system reads is refused, whatever other colour
+// chunk fails its CRC; a whole profile stands, a gAMA beside it failing
+// its CRC, and the photo is read in it.
+func TestADamagedColourChunkIsPassedOver(t *testing.T) {
+	runs := watchSips(t)
+	dir := t.TempDir()
+	badGamma := func(path string) []byte {
+		withChunk(t, path, "gAMA", []byte{0, 0, 0xb1, 0x8f})
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[bytes.Index(b, []byte("gAMA"))+4] ^= 1
+		return b
+	}
+	limited := writePNG(t, dir, "l.png", marked(64, 48), 0)
+	withChunk(t, limited, "cICP", []byte{1, 13, 0, 0})
+	if _, err := Process(t.Context(), writeRaw(t, badGamma(limited))); err == nil || !strings.Contains(err.Error(), "neither Shoebox nor the system reads") {
+		t.Errorf("a limited-range cICP beside a damaged gAMA: %v", err)
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+	// A whole cICP Go reads stands beside a damaged gAMA, as it comes
+	// before it; a damaged gAMA alone, which would have spoken, does not.
+	bt2020 := writePNG(t, dir, "b.png", marked(64, 48), 0)
+	withChunk(t, bt2020, "cICP", []byte{9, 1, 0, 1})
+	if f, failed, ok := pngchunk.ReadColour(badGamma(bt2020)); !ok || !colourStands(f, failed) {
+		t.Error("a whole cICP, beside a damaged gAMA, not taken to stand")
+	}
+	if f, failed, ok := pngchunk.ReadColour(badGamma(writePNG(t, dir, "p.png", marked(64, 48), 0))); !ok || colourStands(f, failed) {
+		t.Error("a damaged gAMA, alone, taken to say nothing")
+	}
+	grey := image.NewGray(image.Rect(0, 0, 40, 30))
+	for i := range grey.Pix {
+		grey.Pix[i] = uint8(i)
+	}
+	whole, err := Process(t.Context(), writePNGWithProfile(t, dir, "g.png", grey, greyProfile(256)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := badGamma(writePNGWithProfile(t, dir, "gb.png", grey, greyProfile(256)))
+	f, failed, ok := pngchunk.ReadColour(b)
+	if !ok || !colourStands(f, failed) {
+		t.Fatal("a whole profile, beside a damaged gAMA, not taken to stand")
+	}
+	if !onMac {
+		return
+	}
+	r, err := Process(t.Context(), writeRaw(t, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.PixelHash != whole.PixelHash {
+		t.Error("a grey of a linear profile, beside a damaged gAMA, read otherwise than it is")
 	}
 }
