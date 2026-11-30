@@ -7,14 +7,16 @@ import "encoding/binary"
 // 8 by 8 block flat, of the 12-bit value value(bx, by), coded by its DC
 // coefficient alone. w and h are multiples of 8.
 func twelveBitJPEG(w, h int, value func(bx, by int) int) []byte {
-	return greyJPEG(12, w, h, value, false)
+	return greyJPEG(12, w, h, value, false, false)
 }
 
 // greyJPEG is a grey JPEG of the given precision, 8 or 12 bits, as
 // twelveBitJPEG; past16, its first block's DC difference is coded in
 // category 17, past what the format allows: Go reads its header, and
-// refuses it only as it decodes.
-func greyJPEG(precision, w, h int, value func(bx, by int) int, past16 bool) []byte {
+// refuses it only as it decodes. progressive, it is a progressive JPEG
+// (SOF2) of its first scan alone, of the DC coefficients: whole, as each
+// block is flat, but for what a scan of its AC coefficients would add.
+func greyJPEG(precision, w, h int, value func(bx, by int) int, past16, progressive bool) []byte {
 	seg := func(marker byte, data []byte) []byte {
 		b := []byte{0xff, marker, byte((len(data) + 2) >> 8), byte(len(data) + 2)}
 		return append(b, data...)
@@ -27,7 +29,11 @@ func greyJPEG(precision, w, h int, value func(bx, by int) int, past16 bool) []by
 	}
 	out = append(out, seg(0xdb, dqt)...)
 	sof := []byte{byte(precision), byte(h >> 8), byte(h), byte(w >> 8), byte(w), 1, 1, 0x11, 0}
-	out = append(out, seg(0xc0+byte(precision/12), sof)...) // SOF0 for 8 bits, SOF1 for 12
+	marker := 0xc0 + byte(precision/12) // SOF0 for 8 bits, SOF1 for 12
+	if progressive {
+		marker = 0xc2
+	}
+	out = append(out, seg(marker, sof)...)
 	// DC: sixteen categories, 0 to 15 -- eighteen, to 17, if past16 --
 	// each a code of five bits, its own number. AC: the end of the block
 	// alone, the code 0.
@@ -42,7 +48,11 @@ func greyJPEG(precision, w, h int, value func(bx, by int) int, past16 bool) []by
 	ac := []byte{0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00}
 	out = append(out, seg(0xc4, dc)...)
 	out = append(out, seg(0xc4, ac)...)
-	out = append(out, seg(0xda, []byte{1, 1, 0x00, 0, 63, 0})...)
+	if progressive {
+		out = append(out, seg(0xda, []byte{1, 1, 0x00, 0, 0, 0})...) // DC alone
+	} else {
+		out = append(out, seg(0xda, []byte{1, 1, 0x00, 0, 63, 0})...)
+	}
 
 	var acc uint32
 	var n uint
@@ -82,7 +92,9 @@ func greyJPEG(precision, w, h int, value func(bx, by int) int, past16 bool) []by
 				diff += 1<<s - 1
 			}
 			put(uint32(diff), s)
-			put(0, 1) // the end of the block
+			if !progressive {
+				put(0, 1) // the end of the block
+			}
 		}
 	}
 	for n != 0 {

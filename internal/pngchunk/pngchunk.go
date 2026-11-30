@@ -259,31 +259,37 @@ func (p *PNG) Colour() Colour {
 	return c
 }
 
-// ImageIntact reports whether a PNG is whole and every IDAT chunk of it
-// passes its CRC: whether what fails in it, if anything does, is not its
-// image data.
-func ImageIntact(png []byte) bool {
+// ImageOnly is a PNG with only the chunks its image is made of -- IHDR,
+// PLTE, IDAT and IEND -- for a decoder to read, and check: whether its
+// image is whole, whatever is damaged outside it. Of the PNG's own bytes,
+// not copied. False if its chunks are not whole up to its IEND.
+func ImageOnly(png []byte) (io.Reader, bool) {
 	if !bytes.HasPrefix(png, signature) {
-		return false
+		return nil, false
 	}
+	var parts []io.Reader
+	run := 0 // where the bytes kept since the last chunk left out begin
 	for at := len(signature); ; {
 		if at+12 > len(png) {
-			return false
+			return nil, false
 		}
 		n := uint64(binary.BigEndian.Uint32(png[at:]))
 		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
-			return false
+			return nil, false
 		}
-		typ := png[at+4 : at+8]
-		if string(typ) == "IDAT" {
-			data := png[at+8 : at+8+int(n)]
-			if crc32.Update(crc32.ChecksumIEEE(typ), crc32.IEEETable, data) != binary.BigEndian.Uint32(png[at+8+int(n):]) {
-				return false
+		typ := string(png[at+4 : at+8])
+		end := at + 12 + int(n)
+		switch typ {
+		case "IHDR", "PLTE", "IDAT", "IEND":
+		default:
+			if at > run {
+				parts = append(parts, bytes.NewReader(png[run:at]))
 			}
+			run = end
 		}
-		at += 12 + int(n)
-		if string(typ) == "IEND" {
-			return true
+		at = end
+		if typ == "IEND" {
+			return io.MultiReader(append(parts, bytes.NewReader(png[run:at]))...), true
 		}
 	}
 }

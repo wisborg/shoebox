@@ -46,6 +46,23 @@ func Segments(jpeg []byte) ([]Segment, error) {
 // costs nothing held. fn returning false stops the walk there, with no
 // error, whatever comes after.
 func Walk(jpeg []byte, fn func(Segment) bool) error {
+	return walk(jpeg, func(s Segment, _ int) bool { return fn(s) })
+}
+
+// ImageData is where a JPEG's image data begins: just past its first
+// start-of-scan segment. What is before it is its header, which may hold
+// a JPEG of its own (an EXIF thumbnail, its markers and all).
+func ImageData(jpeg []byte) (int, error) {
+	start := 0
+	err := walk(jpeg, func(s Segment, end int) bool {
+		start = end
+		return true
+	})
+	return start, err
+}
+
+// walk is Walk's, handing fn too where each segment ends.
+func walk(jpeg []byte, fn func(Segment, int) bool) error {
 	if len(jpeg) < 2 || jpeg[0] != 0xff || jpeg[1] != soi {
 		return errors.New("jpegseg: not a JPEG (no start-of-image marker)")
 	}
@@ -82,7 +99,7 @@ func Walk(jpeg []byte, fn func(Segment) bool) error {
 		if n < 2 || at+n > len(jpeg) {
 			return fmt.Errorf("jpegseg: marker 0x%02x's %d bytes run past the end", marker, n)
 		}
-		if !fn(Segment{marker, jpeg[at+2 : at+n]}) {
+		if !fn(Segment{marker, jpeg[at+2 : at+n]}, at+n) {
 			return nil
 		}
 		at += n

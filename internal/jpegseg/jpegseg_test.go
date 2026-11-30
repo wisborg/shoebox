@@ -154,6 +154,9 @@ func FuzzJPEG(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		Segments(b)
 		Exif(b)
+		if at, err := ImageData(b); err == nil && (at < 4 || at > len(b)) {
+			t.Errorf("image data at %d of %d bytes", at, len(b))
+		}
 		if p, err := ICC(b); err == nil && p == nil {
 			// No profile: one can be written, and read back.
 			if w, err := WithICC(b, []byte("p")); err == nil {
@@ -185,5 +188,22 @@ func TestReadKeepsOnlyWhatItReads(t *testing.T) {
 	}
 	if j.Exif() != nil {
 		t.Error("EXIF where there is none")
+	}
+}
+
+// The image data begins past the first start-of-scan segment of the
+// header, not at a start-of-scan marker in a segment before it, as of an
+// EXIF thumbnail.
+func TestImageData(t *testing.T) {
+	thumb := []byte("Exif\x00\x00\xff\xd8\xff\xda\x00\x02\x00\xff\xd9")
+	b := []byte{0xff, 0xd8}
+	b = append(b, withSegment(b, app1, thumb)[2:]...)
+	b = append(b, 0xff, 0xda, 0, 3, 1)
+	at, err := ImageData(append(b, 0x12, 0x34))
+	if err != nil || at != len(b) {
+		t.Errorf("image data at %d (%v), not %d", at, err, len(b))
+	}
+	if _, err := ImageData(b[:len(b)-1]); err == nil {
+		t.Error("a start-of-scan segment cut short taken")
 	}
 }

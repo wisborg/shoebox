@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
+	"io"
 	"runtime"
 	"testing"
 )
@@ -203,5 +204,32 @@ func TestOnlyWhatIsReadIsChecked(t *testing.T) {
 	}
 	if _, err := Chunks(bad); err == nil {
 		t.Error("Chunks took a chunk failing its CRC")
+	}
+}
+
+// ImageOnly gives a decoder a PNG's image chunks alone, damaged chunks
+// besides them left out, without copying them; of one cut short, or
+// whose chunks do not end in IEND, nothing.
+func TestImageOnly(t *testing.T) {
+	p := encoded(t)
+	bad := chunk("tEXt", []byte("Comment\x00hi"))
+	bad[len(bad)-1] ^= 1
+	damaged := with(p, bad, chunk("gAMA", []byte{0, 0, 0xb1, 0x8f}))
+	if _, err := png.Decode(bytes.NewReader(damaged)); err == nil {
+		t.Fatal("a tEXt failing its CRC not refused by the decoder")
+	}
+	r, ok := ImageOnly(damaged)
+	if !ok {
+		t.Fatal("refused")
+	}
+	got, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(got, p) {
+		t.Errorf("not the image chunks alone, in their order: %v", err)
+	}
+	if _, ok := ImageOnly(p[:len(p)-1]); ok {
+		t.Error("a PNG cut short taken")
+	}
+	if _, ok := ImageOnly(p[:len(p)-12]); ok {
+		t.Error("a PNG lacking its IEND taken")
 	}
 }

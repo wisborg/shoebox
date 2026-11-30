@@ -1408,7 +1408,7 @@ func TestGreyRenditionsAreGrey(t *testing.T) {
 // decodes (a DC coefficient past its range), is the system's to read too:
 // sips is asked, on a Mac; elsewhere it is refused, saying why.
 func TestAJPEGGoRefusesAsItDecodes(t *testing.T) {
-	b := greyJPEG(8, 16, 16, func(bx, by int) int { return 100 }, true)
+	b := greyJPEG(8, 16, 16, func(bx, by int) int { return 100 }, true, false)
 	if _, err := jpeg.DecodeConfig(bytes.NewReader(b)); err != nil {
 		t.Fatalf("its header not read: %v", err)
 	}
@@ -2271,5 +2271,171 @@ func TestADamagedColourChunkIsPassedOver(t *testing.T) {
 	}
 	if r.PixelHash != whole.PixelHash {
 		t.Error("a grey of a linear profile, beside a damaged gAMA, read otherwise than it is")
+	}
+}
+
+// withCRC gives the chunk of a PNG at at (its length's first byte) the
+// CRC of what it now holds.
+func withCRC(b []byte, at int) {
+	n := int(binary.BigEndian.Uint32(b[at:]))
+	binary.BigEndian.PutUint32(b[at+8+n:], crc32.ChecksumIEEE(b[at+4:at+8+n]))
+}
+
+// A photo whose image data is damaged is refused whatever is to be done
+// with its colour, before sips is asked to make sense of that: sips fills
+// what it cannot read with grey or black, and says nothing. Of a PNG
+// damaged outside its image too, its image is decoded on its own: its
+// zlib stream, not only its CRCs.
+func TestDamagedImageDataIsRefusedWhateverItsColour(t *testing.T) {
+	runs := watchSips(t)
+	dir := t.TempDir()
+	img := marked(400, 300)
+	refused := func(what string, b []byte) {
+		t.Helper()
+		if _, err := Process(t.Context(), writeRaw(t, b)); err == nil || !strings.Contains(err.Error(), "image data is damaged") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	read := func(path string) []byte {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	b := read(writeJPEG(t, dir, "lut.jpg", img, 0, lutProfile(t)))
+	refused("a JPEG of a lookup-table profile, cut short", b[:len(b)*2/3])
+	idat := func(b []byte) int { return bytes.Index(b, []byte("IDAT")) - 4 }
+	b = read(writePNGWithProfile(t, dir, "lut.png", img, lutProfile(t)))
+	b[idat(b)+8+40] ^= 1
+	refused("a PNG of a lookup-table profile, its IDAT failing its CRC", b)
+	hdr := writePNG(t, dir, "hdr.png", img, 0)
+	withChunk(t, hdr, "cICP", []byte{9, 16, 0, 1})
+	b = read(hdr)
+	b[idat(b)+8+40] ^= 1
+	refused("a PNG of a PQ cICP, its IDAT failing its CRC", b)
+	// Its eXIf failing its CRC, and its IDAT: of its CRC, then of what it
+	// holds, its CRC made again.
+	b = read(writePNG(t, dir, "exif.png", img, 1))
+	b[bytes.Index(b, []byte("eXIf"))+4] ^= 1
+	b[idat(b)+8+40] ^= 1
+	refused("a PNG of a damaged eXIf, its IDAT failing its CRC", b)
+	at := idat(b)
+	clear(b[at+8+20 : at+8+220])
+	withCRC(b, at)
+	refused("a PNG of a damaged eXIf, its IDAT not as zlib makes it", b)
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+}
+
+// A JPEG of more than one scan lacking its end-of-image marker is
+// refused: Go takes its end after any scan, so what is missing of it
+// cannot be told from what is not. One of one scan is taken (as in
+// TestAPhotoLackingOnlyItsEndIsTaken).
+func TestAJPEGOfScansLackingItsEndIsRefused(t *testing.T) {
+	p := greyJPEG(8, 16, 16, func(bx, by int) int { return 60 + 100*bx }, false, true)
+	whole, err := Process(t.Context(), writeRaw(t, p))
+	if err != nil {
+		t.Fatalf("a progressive JPEG of its DC scan alone, whole: %v", err)
+	}
+	if _, err := Process(t.Context(), writeRaw(t, p[:len(p)-2])); err == nil || !strings.Contains(err.Error(), "image data is damaged") {
+		t.Errorf("a progressive JPEG lacking its end: %v", err)
+	}
+	s := greyJPEG(8, 16, 16, func(bx, by int) int { return 60 + 100*bx }, false, false)
+	if r, err := Process(t.Context(), writeRaw(t, s[:len(s)-2])); err != nil || r.PixelHash != whole.PixelHash {
+		t.Errorf("a sequential JPEG of the same, lacking its end: %v", err)
+	}
+	c := writtenJPEG(t, marked(16, 16))
+	if !oneScan(c) {
+		t.Error("a baseline JPEG of one scan not taken for one")
+	}
+	sos := bytes.Index(c, []byte{0xff, 0xda})
+	c[sos+4] = 1 // of one of its three components
+	if oneScan(c) {
+		t.Error("a first scan of one of three components taken for all of them")
+	}
+	if oneScan(p) {
+		t.Error("a progressive JPEG taken for one of one scan")
+	}
+}
+
+// A JPEG Go cannot decode is refused if it has no end-of-image marker
+// past its header -- cut short, which sips would fill in -- though an
+// EXIF thumbnail in its header has one of its own; sips is not asked.
+func TestAJPEGGoCannotDecodeCutShortIsRefused(t *testing.T) {
+	runs := watchSips(t)
+	twelve := twelveBitJPEG(48, 32, func(bx, by int) int { return 1000 + 300*bx })
+	past := greyJPEG(8, 16, 16, func(bx, by int) int { return 100 }, true, false)
+	thumb := []byte("\xff\xe1\x00\x12Exif\x00\x00\xff\xd8\xff\xda\x00\x02\x00\x00\xff\xd9")
+	withThumb := append(append(append([]byte{}, twelve[:2]...), thumb...), twelve[2:]...)
+	for what, b := range map[string][]byte{
+		"of 12 bits, lacking its end":                twelve[:len(twelve)-2],
+		"of 12 bits, cut short":                      twelve[:len(twelve)*2/3],
+		"of 12 bits and a thumbnail, cut short":      withThumb[:len(withThumb)-2],
+		"of a coefficient past its range, cut short": past[:len(past)-2],
+	} {
+		if _, err := Process(t.Context(), writeRaw(t, b)); err == nil || !strings.Contains(err.Error(), "cut short") {
+			t.Errorf("a JPEG %s: %v", what, err)
+		}
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+	if endsWhole(withThumb) != nil {
+		t.Error("a whole JPEG of a thumbnail taken for cut short")
+	}
+}
+
+// A HEIF image sequence, its images in its moov and no meta of the file's
+// own, is whole; its moov cut short is not, with a meta before it or not.
+func TestAHEIFSequenceIsWhole(t *testing.T) {
+	b := []byte("\x00\x00\x00\x14ftypmsf1\x00\x00\x00\x00hevc")
+	if kind(b) != "heic" {
+		t.Fatalf("a HEIF sequence's ftyp taken for %q", kind(b))
+	}
+	moov := []byte("\x00\x00\x00\x10moov\x00\x00\x00\x08mvhd")
+	mdat := []byte("\x00\x00\x00\x0cmdat\x01\x02\x03\x04")
+	seq := slices.Concat(b, moov, mdat)
+	if !boxesWhole(seq) {
+		t.Error("a whole HEIF sequence taken for cut short")
+	}
+	// Of images and a sequence of them both, its moov cut short after its
+	// meta: cut short still.
+	meta := []byte("\x00\x00\x00\x0cmeta\x00\x00\x00\x00")
+	for _, cut := range [][]byte{slices.Concat(b, moov[:12]), slices.Concat(b, meta, moov[:12])} {
+		if boxesWhole(cut) {
+			t.Errorf("a HEIF sequence, its moov cut short, taken for whole (% x)", cut[len(b):])
+		}
+	}
+}
+
+// Asking whether sips gave back nothing but black stops when cancelled.
+func TestAllBlackStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := allBlack(ctx, image.NewGray(image.Rect(0, 0, 8, 8))); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+	if black, err := allBlack(t.Context(), image.NewGray(image.Rect(0, 0, 8, 8))); err != nil || !black {
+		t.Errorf("black: %v, %v", black, err)
+	}
+}
+
+// A PNG lacking only its IEND is given one where its file was read into,
+// not copied: a large file is not held twice.
+func TestAPNGIsGivenItsIENDInPlace(t *testing.T) {
+	path := writePNG(t, t.TempDir(), "p.png", marked(40, 30), 0)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, os.WriteFile(path, b[:len(b)-12], 0o644))
+	b, err = readUpTo(path, MaxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := withIEND(b); len(got) != len(b)+12 || &got[0] != &b[0] {
+		t.Error("given its IEND in a copy")
 	}
 }
