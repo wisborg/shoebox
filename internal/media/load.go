@@ -380,20 +380,25 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 	// A PNG Go cannot read -- damaged, a chunk failing its CRC -- is the
 	// system's to make sense of, as browsers' decoders do; sips's own
 	// must be read. Its colour is its own, if Go can read that.
+	// One for the system to read begins with its IHDR, as the format has
+	// it: sips reads no other, and says only that it cannot (Go passes a
+	// chunk before it over).
+	toSips := func(job sipsJob) (*photo, error) {
+		if len(b) < 16 || string(b[12:16]) != "IHDR" {
+			return nil, errors.New("a PNG with a chunk before its IHDR, which the format does not allow, and the system does not read")
+		}
+		return throughSips(ctx, b, job)
+	}
 	damaged := func(err error, c *colour) (*photo, error) {
 		if fromSips {
 			return nil, fmt.Errorf("sips's PNG: %w", err)
 		}
-		// Cut short, it is no one's to read: sips gives a PNG cut short
-		// back as black, every pixel of it, with no error.
-		if errors.Is(err, pngchunk.ErrCutShort) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, fmt.Errorf("a PNG cut short, which neither Go nor the system reads (%v)", err)
-		}
-		// Damage to a chunk not of its image -- one failing its CRC -- the
-		// system reads truly past; damage to its image data (an IDAT
-		// failing its CRC, or not as zlib makes it, too few pixels) sips
-		// fills with black, and says nothing: no one's to read whole. Its
-		// image chunks alone must decode.
+		// Damage to a chunk not of its image -- one failing its CRC, one
+		// cut short after its image data -- the system reads truly past;
+		// damage to its image data (an IDAT failing its CRC, or not as
+		// zlib makes it, too few pixels, cut short) sips fills with black,
+		// and says nothing: no one's to read whole. Its image chunks alone
+		// must be whole (imageWhole), whatever Go stopped at.
 		if err := imageWhole(b, endless); err != nil {
 			return nil, err
 		}
@@ -404,10 +409,10 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 				if !cicpForSystem(*cc, grey) {
 					return nil, fmt.Errorf("a cICP of %d/%d/%d/%d, which names a space neither Shoebox nor the system reads", cc[0], cc[1], cc[2], cc[3])
 				}
-				return throughSips(ctx, b, sipsJob{"png", "a PNG whose cICP is of high dynamic range (PQ, HLG)", grey, nil, true})
+				return toSips(sipsJob{"png", "a PNG whose cICP is of high dynamic range (PQ, HLG)", grey, nil, true})
 			}
 		}
-		return throughSips(ctx, b, sipsJob{"png", fmt.Sprintf("a PNG Go cannot decode (%v)", err), grey, c, false})
+		return toSips(sipsJob{"png", fmt.Sprintf("a PNG Go cannot decode (%v)", err), grey, c, false})
 	}
 	// Its own colour, from its colour chunks, which come before what is
 	// damaged, if Go reads by it.
@@ -450,7 +455,7 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 		if !cicpForSystem(*cc, grey) {
 			return nil, fmt.Errorf("a cICP of %d/%d/%d/%d, which names a space neither Shoebox nor the system reads", cc[0], cc[1], cc[2], cc[3])
 		}
-		return throughSips(ctx, b, sipsJob{"png", "a PNG whose cICP is of high dynamic range (PQ, HLG)", grey, nil, true})
+		return toSips(sipsJob{"png", "a PNG whose cICP is of high dynamic range (PQ, HLG)", grey, nil, true})
 	}
 	var c colour
 	ok := true
@@ -463,7 +468,7 @@ func loadPNG(ctx context.Context, b []byte, fromSips, greySource bool, own *colo
 		if fromSips {
 			return nil, errSipsColour
 		}
-		return throughSips(ctx, b, sipsJob{"png", "a PNG whose colour profile is of lookup tables, or cannot be read, or whose gAMA or cHRM give a space Shoebox does not know (a gamma past all reason, primaries with no gamma)", grey, nil, false})
+		return toSips(sipsJob{"png", "a PNG whose colour profile is of lookup tables, or cannot be read, or whose gAMA or cHRM give a space Shoebox does not know (a gamma past all reason, primaries with no gamma)", grey, nil, false})
 	}
 	return newPhoto(img, orientation(f.Exif()), c, grey || greySource), nil
 }
@@ -485,8 +490,8 @@ func withIEND(b []byte) ([]byte, bool) {
 // them: without decoding it, so that no more than a row of it is held
 // while the system is asked to. Its size, by its IHDR, is held to the
 // limits first (checkPixels), and refused as too large, not as damaged.
-// One that ended without its IEND (endless), given one, whose image is not
-// whole, was cut short at the end of a chunk.
+// One that ended without its IEND (endless), given one, whose image data
+// then ran out, was cut short at the end of a chunk.
 func imageWhole(b []byte, endless bool) error {
 	im, err := pngchunk.ImageOf(b)
 	if err == nil {
@@ -498,7 +503,9 @@ func imageWhole(b []byte, endless bool) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, pngchunk.ErrCutShort) || endless:
+	case errors.Is(err, pngchunk.ErrSecondIHDR):
+		return fmt.Errorf("a PNG of a second IHDR, which the system does not read (%w)", err)
+	case errors.Is(err, pngchunk.ErrCutShort) || endless && errors.Is(err, io.ErrUnexpectedEOF):
 		return fmt.Errorf("a PNG cut short, which neither Go nor the system reads (%w)", err)
 	}
 	return fmt.Errorf("a PNG whose image data is damaged, which neither Go nor the system reads whole (%w)", err)

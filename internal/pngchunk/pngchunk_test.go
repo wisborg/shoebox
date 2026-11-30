@@ -209,8 +209,9 @@ func TestOnlyWhatIsReadIsChecked(t *testing.T) {
 }
 
 // ImageOf reads a damaged PNG's image chunks, passing over what is
-// damaged outside them, and Check finds its image whole; one cut short, or
-// lacking its IEND, is cut short (ErrCutShort); IDATs after another chunk
+// damaged outside them, and Check finds its image whole, whatever follows
+// it; one cut short in its image data is cut short (ErrCutShort); IDATs
+// after another chunk
 // are passed over, as Go passes over them: an empty one is nothing, and
 // one the image needed leaves it short.
 func TestImageOf(t *testing.T) {
@@ -226,16 +227,26 @@ func TestImageOf(t *testing.T) {
 	if im.Width != 4 || im.Height != 4 || im.Check() != nil {
 		t.Errorf("a damaged PNG of 4 by 4: %d by %d, %v", im.Width, im.Height, im.Check())
 	}
-	for what, b := range map[string][]byte{
-		"cut short":                     p[:len(p)-1],
-		"lacking its IEND":              p[:iend],
-		"cut short, past a chunk after": slices.Concat(p[:iend], chunk("tEXt", []byte("a\x00b")), p[iend:len(p)-1]),
+	// Its image whole, what follows it is let be, cut short or damaged;
+	// its image data cut short is cut short.
+	long := chunk("tEXt", []byte("a\x00b"))
+	long[0] |= 0x80
+	at := bytes.Index(p, []byte("IDAT")) - 4
+	for what, c := range map[string]struct {
+		b     []byte
+		whole bool
+	}{
+		"cut in its IEND":           {p[:len(p)-1], true},
+		"lacking its IEND":          {p[:iend], true},
+		"cut in a chunk after":      {slices.Concat(p[:iend], chunk("tEXt", []byte("a\x00b"))[:9]), true},
+		"of a chunk after too long": {slices.Concat(p[:iend], long, p[iend:]), true},
+		"cut in its image data":     {p[:at+12], false},
 	} {
-		im, err := ImageOf(b)
+		im, err := ImageOf(c.b)
 		if err == nil {
 			err = im.Check()
 		}
-		if !errors.Is(err, ErrCutShort) {
+		if c.whole && err != nil || !c.whole && !errors.Is(err, ErrCutShort) {
 			t.Errorf("a PNG %s: %v", what, err)
 		}
 	}

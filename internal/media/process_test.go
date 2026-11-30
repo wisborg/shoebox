@@ -2551,7 +2551,7 @@ func TestADamagedPNGsImageIsCheckedAsItIs(t *testing.T) {
 	if err := imageWhole(trailing, false); err != nil {
 		t.Errorf("an empty IDAT after another chunk: %v", err)
 	}
-	if err := imageWhole(slices.Concat(b[:8], bad, b[8:len(b)-1]), false); err == nil || !strings.HasPrefix(err.Error(), "a PNG cut short") {
+	if err := imageWhole(slices.Concat(b[:8], bad, b[8:len(b)/2]), false); err == nil || !strings.HasPrefix(err.Error(), "a PNG cut short") {
 		t.Errorf("a damaged PNG cut short: %v", err)
 	}
 	// 2000 by 2000 RGB, of 12 MB decoded: checked in far less.
@@ -2629,8 +2629,9 @@ func TestAChunkBeforeTheIHDRSaysNothingOfGrey(t *testing.T) {
 	}
 }
 
-// A PNG of IDATs one after another, cut short after one of them -- its
-// chunks whole, its IEND missing -- is refused as cut short.
+// A PNG of two IDATs one after the other, cut short after the first --
+// its chunks whole, its IEND missing -- is refused as cut short; whole,
+// it is taken.
 func TestAPNGCutBetweenIDATsIsCutShort(t *testing.T) {
 	b, err := os.ReadFile(writePNG(t, t.TempDir(), "p.png", marked(400, 300), 0))
 	if err != nil {
@@ -2644,10 +2645,104 @@ func TestAPNGCutBetweenIDATsIsCutShort(t *testing.T) {
 		c = append(append(c, "IDAT"...), d...)
 		return binary.BigEndian.AppendUint32(c, crc32.ChecksumIEEE(c[4:]))
 	}
-	// A tEXt failing its CRC too, so that it is damaged as well as cut.
-	bad := []byte("\x00\x00\x00\x03tEXta\x00b\x00\x00\x00\x00")
-	cut := slices.Concat(b[:8+25], bad, b[8+25:at], idat(data[:n/2]))
+	two := slices.Concat(b[:at], idat(data[:n/2]), idat(data[n/2:]), b[at+12+n:])
+	if _, err := Process(t.Context(), writeRaw(t, two)); err != nil {
+		t.Fatalf("a PNG of two IDATs, whole: %v", err)
+	}
+	cut := slices.Concat(b[:at], idat(data[:n/2]))
 	if _, err := Process(t.Context(), writeRaw(t, cut)); err == nil || !strings.Contains(err.Error(), ": a PNG cut short") {
 		t.Errorf("a PNG cut between its IDATs: %v", err)
+	}
+	// Lacking its IEND, its IDAT failing its CRC: damaged, not cut short.
+	crc := slices.Concat(b[:at], idat(data))
+	crc[len(crc)-1] ^= 1
+	if _, err := Process(t.Context(), writeRaw(t, crc)); err == nil || !strings.Contains(err.Error(), "image data is damaged") {
+		t.Errorf("a PNG lacking its IEND, its IDAT failing its CRC: %v", err)
+	}
+}
+
+// A damaged PNG whose image is whole is taken whatever follows its image
+// data -- a chunk cut short, or of a length past what any chunk may be --
+// as sips reads past it; one of a second IHDR is refused, as sips does
+// not; and one with a chunk before its IHDR, which sips does not read, is
+// refused saying so, sips not asked.
+func TestWhatFollowsAPNGsImage(t *testing.T) {
+	runs := watchSips(t)
+	dir := t.TempDir()
+	img := marked(64, 48)
+	b, err := os.ReadFile(writePNG(t, dir, "p.png", img, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := func(typ string, d []byte) []byte {
+		c := binary.BigEndian.AppendUint32(nil, uint32(len(d)))
+		c = append(append(c, typ...), d...)
+		return binary.BigEndian.AppendUint32(c, crc32.ChecksumIEEE(c[4:]))
+	}
+	bad := chunk("tEXt", []byte("a\x00b"))
+	bad[len(bad)-1] ^= 1
+	iend := len(b) - 12
+	damaged := slices.Concat(b[:8+25], bad, b[8+25:iend])
+	long := chunk("tEXt", []byte("a\x00b"))
+	long[0] |= 0x80
+	for what, f := range map[string][]byte{
+		"a chunk cut short":            slices.Concat(damaged, chunk("tEXt", []byte("a\x00b"))[:9]),
+		"a chunk of too long a length": slices.Concat(damaged, long, b[iend:]),
+	} {
+		if err := imageWhole(f, false); err != nil {
+			t.Errorf("a damaged PNG, its image whole, after it %s: %v", what, err)
+		}
+	}
+	second := slices.Concat(damaged, b[8:8+25], b[iend:])
+	if _, err := Process(t.Context(), writeRaw(t, second)); err == nil || !strings.Contains(err.Error(), "a PNG of a second IHDR") {
+		t.Errorf("a damaged PNG of a second IHDR: %v", err)
+	}
+	before := slices.Concat(b[:8], chunk("tEXt", []byte("a\x00b")), damaged[8:], b[iend:])
+	if _, err := Process(t.Context(), writeRaw(t, before)); err == nil || !strings.Contains(err.Error(), "a chunk before its IHDR") {
+		t.Errorf("a damaged PNG with a chunk before its IHDR: %v", err)
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+	if !onMac {
+		return
+	}
+	whole, err := Process(t.Context(), writeRaw(t, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Process(t.Context(), writeRaw(t, slices.Concat(damaged, chunk("tEXt", []byte("a\x00b"))[:9])))
+	if err != nil || r.PixelHash != whole.PixelHash {
+		t.Errorf("a damaged PNG, its image whole, a chunk after it cut short: %v", err)
+	}
+}
+
+// A grey PNG with a chunk before its IHDR is grey still, whatever byte
+// stands where an IHDR's colour type would.
+func TestAGreyWithAChunkBeforeItsIHDRIsGrey(t *testing.T) {
+	grey := image.NewGray(image.Rect(0, 0, 64, 48))
+	for i := range grey.Pix {
+		grey.Pix[i] = uint8(i)
+	}
+	b, err := os.ReadFile(writePNG(t, t.TempDir(), "g.png", grey, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := []byte("\x00\x00\x00\x0dtEXtComment\x00hello")
+	text = binary.BigEndian.AppendUint32(text, crc32.ChecksumIEEE(text[4:]))
+	before := slices.Concat(b[:8], text, b[8:])
+	if before[25] == 0 || before[25] == 4 {
+		t.Fatalf("byte 25 is %d, which says grey", before[25])
+	}
+	r, err := Process(t.Context(), writeRaw(t, before))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(r.Renditions[0].JPEG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := img.(*image.Gray); !ok {
+		t.Errorf("a grey PNG with a chunk before its IHDR made a %T", img)
 	}
 }

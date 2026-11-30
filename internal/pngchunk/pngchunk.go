@@ -5,7 +5,8 @@
 // decoding it. Only the bytes given are read. Read checks the CRC of each
 // chunk it keeps, and leaves the image data's to the image decoder; ImageOf
 // and Check check those of the image's own chunks, and pass over the
-// others, damaged or not. A file that is not as the format says is
+// others, damaged or not -- but a second IHDR, which the system does not
+// read past (ErrSecondIHDR). A file that is not as the format says is
 // refused.
 package pngchunk
 
@@ -23,7 +24,9 @@ import (
 
 var signature = []byte("\x89PNG\r\n\x1a\n")
 
-// ErrCutShort is a PNG that ends before its IEND, or in a chunk.
+// ErrCutShort is a PNG that ends before its IEND, or in a chunk -- or one
+// a chunk's length, damaged, runs past the end of (but for one past what
+// any chunk may be, which is damaged, not cut short).
 var ErrCutShort = errors.New("pngchunk: cut short")
 
 // MaxProfile is the most an iCCP chunk's profile may come to, inflated:
@@ -264,6 +267,10 @@ func (p *PNG) Colour() Colour {
 	return c
 }
 
+// ErrSecondIHDR is a PNG of two IHDRs: two images, or one damaged, which
+// neither Go nor the system reads.
+var ErrSecondIHDR = errors.New("pngchunk: a second IHDR")
+
 // Image is what a PNG's image is made of, by its own chunks: its IHDR's
 // size and coding, and where its image data begins. It is read without
 // decoding the image (Check), so that whether a damaged PNG's image is
@@ -295,7 +302,7 @@ func ImageOf(png []byte) (*Image, error) {
 		switch typ {
 		case "IHDR":
 			if im != nil {
-				return nil, errors.New("pngchunk: a second IHDR")
+				return nil, ErrSecondIHDR
 			}
 			if len(data) != 13 {
 				return nil, errors.New("pngchunk: an IHDR not of 13 bytes")
@@ -417,8 +424,10 @@ func (im *Image) bitsPerPixel() int {
 // all, to exactly the rows its IHDR says it has -- of each pass, if it is
 // interlaced -- each of a filter the format has; those its zlib stream is
 // read from pass their CRCs.
-// Whatever follows them must be whole chunks up to IEND; IDATs after
-// another chunk are passed over, as Go's decoder and sips pass over them.
+// IDATs after another chunk are passed over, as Go's decoder and sips
+// pass over them; what follows the image data is let be, damaged, cut
+// short or whole, as sips reads past it, but for a second IHDR
+// (ErrSecondIHDR), which it does not.
 // No more than a row is held. The caller holds the size to its limits
 // first: a row is as long as the IHDR says.
 func (im *Image) Check() error {
@@ -473,20 +482,16 @@ func (im *Image) Check() error {
 	if r.err != nil {
 		return r.err
 	}
-	// What follows: whole chunks, up to IEND, and no second IHDR, which
-	// sips does not read past. (What else Go refuses there -- a PLTE, an
-	// IDAT or IEND failing its CRC -- sips reads past, as it is not of the
-	// image.)
+	// What follows: no second IHDR, which sips does not read past. What
+	// else is there, damaged, cut short or whole, it reads past, as it is
+	// not of the image: so far as the chunks are whole, IEND or not.
 	for at := r.next; ; {
 		typ, _, end, err := chunkAt(im.png, at)
-		if err != nil {
-			return err
-		}
-		switch typ {
-		case "IHDR":
-			return errors.New("pngchunk: a second IHDR")
-		case "IEND":
+		switch {
+		case err != nil || typ == "IEND":
 			return nil
+		case typ == "IHDR":
+			return ErrSecondIHDR
 		}
 		at = end
 	}
