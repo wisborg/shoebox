@@ -259,26 +259,43 @@ func (p *PNG) Colour() Colour {
 	return c
 }
 
+// ErrIDATApart is a PNG whose IDAT chunks have another between them:
+// its image data, which the format has in consecutive IDATs, ends at the
+// first of them for a decoder, which fills the rows after it with black
+// (as sips does) or refuses it (as Go does).
+var ErrIDATApart = errors.New("pngchunk: its IDAT chunks have another chunk between them")
+
 // ImageOnly is a PNG with only the chunks its image is made of -- IHDR,
 // PLTE, IDAT and IEND -- for a decoder to read, and check: whether its
 // image is whole, whatever is damaged outside it. Of the PNG's own bytes,
-// not copied. False if its chunks are not whole up to its IEND.
-func ImageOnly(png []byte) (io.Reader, bool) {
+// not copied. Refused if its chunks are not whole up to its IEND, or its
+// IDATs are apart (ErrIDATApart): left out, a chunk between them would
+// join what a decoder of the PNG itself does not.
+func ImageOnly(png []byte) (io.Reader, error) {
 	if !bytes.HasPrefix(png, signature) {
-		return nil, false
+		return nil, errors.New("pngchunk: not a PNG (no signature)")
 	}
 	var parts []io.Reader
-	run := 0 // where the bytes kept since the last chunk left out begin
+	run := 0                   // where the bytes kept since the last chunk left out begin
+	idat, past := false, false // an IDAT seen; a chunk past the IDATs seen
 	for at := len(signature); ; {
 		if at+12 > len(png) {
-			return nil, false
+			return nil, fmt.Errorf("%w: it ends before IEND", ErrCutShort)
 		}
 		n := uint64(binary.BigEndian.Uint32(png[at:]))
 		if n > 1<<31-1 || uint64(at)+12+n > uint64(len(png)) {
-			return nil, false
+			return nil, fmt.Errorf("%w: a chunk of %d bytes runs past the end", ErrCutShort, n)
 		}
 		typ := string(png[at+4 : at+8])
 		end := at + 12 + int(n)
+		switch {
+		case typ == "IDAT" && past:
+			return nil, ErrIDATApart
+		case typ == "IDAT":
+			idat = true
+		case idat:
+			past = true
+		}
 		switch typ {
 		case "IHDR", "PLTE", "IDAT", "IEND":
 		default:
@@ -289,7 +306,7 @@ func ImageOnly(png []byte) (io.Reader, bool) {
 		}
 		at = end
 		if typ == "IEND" {
-			return io.MultiReader(append(parts, bytes.NewReader(png[run:at]))...), true
+			return io.MultiReader(append(parts, bytes.NewReader(png[run:at]))...), nil
 		}
 	}
 }

@@ -73,7 +73,8 @@ type Result struct {
 	PixelHash string
 	// Profile is the colour profile its renditions carry, written anew of
 	// its colour alone (icc.Served); nil for sRGB -- a photo tagged sRGB
-	// as well as one not tagged, or a grey one -- which they carry none of.
+	// as well as one not tagged, or a grey one in sRGB's curve -- which
+	// they carry none of.
 	Profile []byte
 	// Space is what that profile is called: "sRGB" for none.
 	Space string

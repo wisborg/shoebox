@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"image"
 	"image/png"
 	"io"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -218,18 +220,28 @@ func TestImageOnly(t *testing.T) {
 	if _, err := png.Decode(bytes.NewReader(damaged)); err == nil {
 		t.Fatal("a tEXt failing its CRC not refused by the decoder")
 	}
-	r, ok := ImageOnly(damaged)
-	if !ok {
-		t.Fatal("refused")
+	// A chunk after the IDATs, too, left out.
+	iend := len(damaged) - 12
+	damaged = append(append(append([]byte{}, damaged[:iend]...), bad...), damaged[iend:]...)
+	r, err := ImageOnly(damaged)
+	if err != nil {
+		t.Fatal(err)
 	}
 	got, err := io.ReadAll(r)
 	if err != nil || !bytes.Equal(got, p) {
 		t.Errorf("not the image chunks alone, in their order: %v", err)
 	}
-	if _, ok := ImageOnly(p[:len(p)-1]); ok {
-		t.Error("a PNG cut short taken")
+	if _, err := ImageOnly(p[:len(p)-1]); !errors.Is(err, ErrCutShort) {
+		t.Errorf("a PNG cut short: %v", err)
 	}
-	if _, ok := ImageOnly(p[:len(p)-12]); ok {
-		t.Error("a PNG lacking its IEND taken")
+	if _, err := ImageOnly(p[:len(p)-12]); !errors.Is(err, ErrCutShort) {
+		t.Errorf("a PNG lacking its IEND: %v", err)
+	}
+	// Its IDATs apart, a chunk between them, which a decoder of the PNG
+	// itself stops at: not joined.
+	idat := bytes.Index(p, []byte("IDAT")) - 4
+	split := slices.Concat(p[:idat], chunk("IDAT", nil), chunk("tEXt", []byte("a\x00b")), p[idat:])
+	if _, err := ImageOnly(split); !errors.Is(err, ErrIDATApart) {
+		t.Errorf("IDATs apart: %v", err)
 	}
 }

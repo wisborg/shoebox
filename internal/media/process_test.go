@@ -2439,3 +2439,91 @@ func TestAPNGIsGivenItsIENDInPlace(t *testing.T) {
 		t.Error("given its IEND in a copy")
 	}
 }
+
+// A damaged PNG, sent to sips, is held to the limits of its size before
+// its image is decoded: a small file claiming to be of a great many
+// pixels is refused at once, unallocated for.
+func TestADamagedPNGIsHeldToItsSizeFirst(t *testing.T) {
+	runs := watchSips(t)
+	chunk := func(typ string, d []byte) []byte {
+		c := binary.BigEndian.AppendUint32(nil, uint32(len(d)))
+		c = append(append(c, typ...), d...)
+		return binary.BigEndian.AppendUint32(c, crc32.Update(crc32.ChecksumIEEE([]byte(typ)), crc32.IEEETable, d))
+	}
+	ihdr := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 20000), 20000)
+	ihdr = append(ihdr, 8, 0, 0, 0, 0) // grey, 8 bits
+	var z bytes.Buffer
+	w := zlib.NewWriter(&z)
+	w.Write(make([]byte, 1000))
+	w.Close()
+	bad := chunk("tEXt", []byte("a\x00b"))
+	bad[len(bad)-1] ^= 1
+	b := slices.Concat([]byte("\x89PNG\r\n\x1a\n"), bad, chunk("IHDR", ihdr), chunk("IDAT", z.Bytes()), chunk("IEND", nil))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := Process(t.Context(), writeRaw(t, b))
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "a photo may be") {
+		t.Errorf("a damaged PNG of 20000 by 20000 pixels: %v", err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 16<<20 {
+		t.Errorf("refusing it allocated %d bytes", got)
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+}
+
+// A PNG whose IDATs have another chunk between them is refused: sips
+// stops at it, and fills the rows after with black.
+func TestAPNGOfIDATsApartIsRefused(t *testing.T) {
+	runs := watchSips(t)
+	b, err := os.ReadFile(writePNG(t, t.TempDir(), "p.png", marked(400, 300), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := bytes.Index(b, []byte("IDAT")) - 4
+	n := int(binary.BigEndian.Uint32(b[at:]))
+	data := b[at+8 : at+8+n]
+	idat := func(d []byte) []byte {
+		c := binary.BigEndian.AppendUint32(nil, uint32(len(d)))
+		c = append(append(c, "IDAT"...), d...)
+		return binary.BigEndian.AppendUint32(c, crc32.ChecksumIEEE(c[4:]))
+	}
+	text := []byte("\x00\x00\x00\x03tEXta\x00b")
+	text = binary.BigEndian.AppendUint32(text, crc32.ChecksumIEEE(text[4:]))
+	split := slices.Concat(b[:at], idat(data[:n/2]), text, idat(data[n/2:]), b[at+12+n:])
+	if _, err := Process(t.Context(), writeRaw(t, split)); err == nil || !strings.Contains(err.Error(), "image data is damaged") {
+		t.Errorf("a PNG of IDATs apart: %v", err)
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
+	}
+}
+
+// A damaged PNG's whole sRGB chunk stands beside a gAMA failing its CRC,
+// as it comes before it; a gAMA beside an sRGB failing its CRC does not,
+// nor an sRGB beside a profile failing its, which comes before it.
+func TestAWholeSRGBStandsBesideADamagedGAMA(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct {
+		broken string
+		stands bool
+	}{{"gAMA", true}, {"sRGB", false}, {"iCCP", false}} {
+		path := writePNG(t, dir, c.broken+".png", marked(64, 48), 0)
+		if c.broken == "iCCP" {
+			path = writePNGWithProfile(t, dir, c.broken+".png", marked(64, 48), simpleProfile(t))
+		}
+		withChunk(t, path, "gAMA", []byte{0, 0, 0xb1, 0x8f})
+		withChunk(t, path, "sRGB", []byte{0})
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[bytes.Index(b, []byte(c.broken))+4] ^= 1
+		f, failed, ok := pngchunk.ReadColour(b)
+		if !ok || colourStands(f, failed) != c.stands {
+			t.Errorf("%s failing its CRC: stands %v, not %v", c.broken, !c.stands, c.stands)
+		}
+	}
+}
