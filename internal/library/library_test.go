@@ -184,7 +184,7 @@ func TestOpenSweeps(t *testing.T) {
 	first.Close()
 	old, recent, ahead := left(t, dir, stale+time.Minute), left(t, dir, stale-time.Minute), left(t, dir, -time.Hour)
 	hours := left(t, dir, 2*time.Hour)               // far past a Put, but not a day: a clock hours out keeps it
-	farAhead := left(t, dir, -stale-time.Minute)     // dated a day ahead: a clock set wrong once
+	farAhead := left(t, dir, -stale-time.Minute)     // dated a day ahead: kept until its time has passed
 	claimed := filepath.Join(dir, tmp, gone+NewID()) // a sweep's, stopped part-way
 	os.MkdirAll(claimed, 0o700)
 	l, err := Open(dir)
@@ -192,11 +192,11 @@ func TestOpenSweeps(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
-	if there(t, old) || !there(t, recent) || !there(t, ahead) || !there(t, hours) || there(t, farAhead) || there(t, claimed) {
+	if there(t, old) || !there(t, recent) || !there(t, ahead) || !there(t, hours) || !there(t, farAhead) || there(t, claimed) {
 		t.Errorf("there: old %v, recent %v, ahead %v, hours %v, far ahead %v, claimed %v",
 			there(t, old), there(t, recent), there(t, ahead), there(t, hours), there(t, farAhead), there(t, claimed))
 	}
-	if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 3 {
+	if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 4 {
 		t.Errorf("left in %s: %v", tmp, entries)
 	}
 }
@@ -223,7 +223,7 @@ func TestOpenSweepsNoPhotosFiles(t *testing.T) {
 }
 
 // A sweep that judges a Put under way stale (clocks a day apart) makes the
-// Put fail, rather than put what is left of it in place.
+// Put fail, and say why, rather than put what is left of it in place.
 func TestPutSweptFromUnder(t *testing.T) {
 	defer func(f func(*os.Root, string) error) { syncDir = f }(syncDir)
 	l, dir := open(t)
@@ -236,11 +236,43 @@ func TestPutSweptFromUnder(t *testing.T) {
 		return nil
 	}
 	rs := []media.Rendition{{Width: 320, Height: 240, JPEG: []byte("a")}, {Width: 640, Height: 480, JPEG: []byte("b")}}
-	if err := l.Put(id, rs); err == nil {
-		t.Fatal("Put said it was done")
+	err := l.Put(id, rs)
+	if err == nil || !strings.Contains(err.Error(), "taken from media/.tmp/") {
+		t.Fatalf("Put: %v", err)
 	}
 	if there(t, filepath.Join(dir, id[:2], id[2:4], id)) {
 		t.Error("part of a photo put in place")
+	}
+}
+
+// The sweep claims before it removes: a Put that renames its directory into
+// place while the sweep is removing what is in it finds it gone, rather than
+// putting what is left in place. (A RemoveAll of the entry itself lists,
+// unlinks, then removes: the rename between would succeed.)
+func TestSweepClaimsFirst(t *testing.T) {
+	defer func(f func(*os.Root, string) error) { removeAll = f }(removeAll)
+	l, dir := open(t)
+	id := NewID()
+	part := filepath.Join(dir, tmp, id)
+	os.MkdirAll(part, 0o700)
+	for _, n := range []string{"320.jpg", "640.jpg"} {
+		os.WriteFile(filepath.Join(part, n), []byte("x"), 0o600)
+	}
+	final := filepath.Join(dir, id[:2], id[2:4], id)
+	os.MkdirAll(filepath.Dir(final), 0o700)
+	renamed := false
+	removeAll = func(root *os.Root, name string) error {
+		// Its files first, as RemoveAll does them; the Put's rename between.
+		entries, _ := fs.ReadDir(root.FS(), name)
+		for _, e := range entries {
+			root.Remove(path.Join(name, e.Name()))
+		}
+		renamed = os.Rename(part, final) == nil
+		return root.RemoveAll(name)
+	}
+	l.removeStale(time.Now().Add(2 * stale))
+	if renamed || there(t, final) {
+		t.Errorf("the Put's rename went through: %v, its directory there: %v", renamed, there(t, final))
 	}
 }
 
@@ -265,9 +297,9 @@ func TestOpenSweepsWhatItCan(t *testing.T) {
 	}
 	l.Close()
 	// Claimed, and what is in it left, under its claimed name.
-	left, _ := filepath.Glob(filepath.Join(dir, tmp, gone+"*", "320.jpg"))
-	if there(t, stuck) || len(left) != 1 {
-		t.Errorf("stuck there: %v, left claimed: %v", there(t, stuck), left)
+	kept, _ := filepath.Glob(filepath.Join(dir, tmp, gone+"*", "320.jpg"))
+	if there(t, stuck) || len(kept) != 1 {
+		t.Errorf("stuck there: %v, left claimed: %v", there(t, stuck), kept)
 	}
 }
 
@@ -288,4 +320,28 @@ func TestOpenMakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
+}
+
+// Whether a photo's directory of that name is there cannot be told: the
+// entry bearing its name is left, as it might be the photo's.
+func TestOpenSweepsNotWhatItCannotTell(t *testing.T) {
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("root looks anywhere; Windows's modes do not keep it out")
+	}
+	first, dir := open(t)
+	first.Close()
+	entry := left(t, dir, 2*stale)
+	id := filepath.Base(entry)
+	shut := filepath.Join(dir, id[:2])
+	os.MkdirAll(shut, 0o700)
+	os.Chmod(shut, 0)
+	t.Cleanup(func() { os.Chmod(shut, 0o700) })
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if !there(t, filepath.Join(entry, "320.jpg")) {
+		t.Error("removed what might be a photo's")
+	}
 }

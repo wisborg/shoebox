@@ -30,8 +30,7 @@ type Library struct {
 // into before they are put in place (Put). A dot begins it, as no id does.
 const tmp = ".tmp"
 
-// stale is how old what is left in media/.tmp/ is before Open removes it,
-// or how far ahead of now it is dated.
+// stale is how old what is left in media/.tmp/ is before Open removes it.
 const stale = 24 * time.Hour
 
 // gone begins the name an entry of media/.tmp/ is given as a sweep claims
@@ -44,14 +43,21 @@ const gone = ".gone-"
 // are into it (Put). What a Put stopped part-way left in media/.tmp/ a day
 // ago or more -- renditions of a photo no row names -- is removed.
 //
-// By its age alone: a day from now, either way. A Put is short -- the
-// renditions are made, in memory, before it begins, and it only writes them
-// -- so one under way is young, unless the clock that dated it and the one
-// that judges it are a day apart: a share's server and its client, or a
-// Pi's clock, restored at boot from when it last shut down, put right by
-// the network in the milliseconds the Put takes. Should that happen, the
-// sweep claims what it removes by renaming it first (removeStale), so the
-// Put fails, and is said to, rather than putting part of a photo in place.
+// By its age, with two exceptions (removeStale): what a sweep claimed is
+// removed whatever its age, and what bears the name of a photo whose
+// directory may be there is never touched. A Put is short -- the renditions
+// are made, in memory, before it begins, and it writes and syncs them, a
+// matter of seconds at most, on a card or a share -- so one under way is
+// young, unless the clock that judges it is a day ahead of the one that
+// dated it: a share's client of its server, or a Pi's clock, restored at
+// boot from when it last shut down, put right by the network during the
+// Put. Should that happen, the sweep claims what it removes by renaming it
+// first, so the Put fails, and says why, rather than putting part of a
+// photo in place. What is dated ahead of now (a clock once set wrong) is
+// kept until its time has passed by a day: sweeping it too would put a Put
+// at risk from clocks a day apart either way, for a directory nothing
+// serves.
+//
 // Rejected, after trying it: a lock each open library holds, swept only by
 // one that can have it alone. Locks are not shared by every Shoebox that
 // may open a library (Windows takes none; some mounts keep theirs to one
@@ -84,21 +90,23 @@ func Open(dir string) (l *Library, err error) {
 	return l, nil
 }
 
-// removeStale removes what is in media/.tmp/ dated a day or more from now,
-// either way: best effort, as what is left there is never served.
+// removeStale removes what is in media/.tmp/ from a day or more before
+// now: best effort, as what is left there is never served.
 //
 // Each is claimed before it is removed: renamed, in media/.tmp/, to a name
-// of its own (gone), and only then removed, as RemoveAll is not one step --
-// it lists, unlinks, then removes -- and a Put writing into what it removes
-// could rename what is left of it into place, and say it was done. Claimed,
-// it is no longer where the Put writes: the Put's next write, or its
-// rename, fails. One claimed and not all removed (a sweep stopped part-way)
-// is removed by the next, whatever its age.
+// of its own (gone), synced, and only then removed, as RemoveAll is not one
+// step -- it lists, unlinks, then removes -- and a Put writing into what it
+// removes could rename what is left of it into place, and say it was done.
+// Claimed, it is no longer where the Put writes: the Put's next write, or
+// its rename, fails. One claimed and not all removed (a sweep stopped
+// part-way) is removed by the next, whatever its age.
 //
-// An entry named as a photo whose directory is there is only unlinked,
-// never emptied: on a file system whose renames are not one step (FAT, on
-// a card or a stick), a power cut can leave both names on one directory,
-// and emptying it through the one would empty the photo's.
+// An entry named as a photo whose directory is there, or cannot be looked
+// at, is never touched: a power cut during a rename on a file system that
+// does not make it as one step (FAT, on a card or a stick) can leave both
+// names on one directory, and removing anything through the one would
+// remove the photo's. A file system left so is inconsistent, and fsck's to
+// mend; the sweep only keeps from making it worse.
 func (l *Library) removeStale(now time.Time) {
 	entries, err := fs.ReadDir(l.root.FS(), tmp)
 	if err != nil {
@@ -108,19 +116,15 @@ func (l *Library) removeStale(now time.Time) {
 		name := e.Name()
 		p := path.Join(tmp, name)
 		if strings.HasPrefix(name, gone) {
-			l.root.RemoveAll(p)
+			removeAll(l.root, p)
 			continue
 		}
 		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		if age := now.Sub(info.ModTime()); -stale < age && age < stale {
+		if err != nil || now.Sub(info.ModTime()) < stale {
 			continue
 		}
 		if checkID(name) == nil {
-			if _, err := l.root.Stat(dir(name)); err == nil {
-				l.root.Remove(p)
+			if _, err := l.root.Stat(dir(name)); !errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 		}
@@ -128,9 +132,14 @@ func (l *Library) removeStale(now time.Time) {
 		if l.root.Rename(p, claimed) != nil {
 			continue // another's, or put in place meanwhile
 		}
-		l.root.RemoveAll(claimed)
+		syncDir(l.root, tmp)
+		removeAll(l.root, claimed)
 	}
 }
+
+// removeAll is os.Root.RemoveAll, but in tests of what a Put does while
+// it runs.
+var removeAll = (*os.Root).RemoveAll
 
 // Close closes the directory.
 func (l *Library) Close() error { return l.root.Close() }
@@ -192,16 +201,24 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 			l.root.RemoveAll(part)
 		}
 	}()
+	// Its directory not there as it writes, or renames it, is another's
+	// sweep's claiming it (Open): said, as the bare error would not say.
+	taken := func(err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("its renditions were taken from media/.tmp/ as they were written, by another Shoebox clearing what is left there (are two clocks a day apart?); import it again: %w", err)
+		}
+		return err
+	}
 	for _, r := range rs {
 		if err := l.write(path.Join(part, Name(r.Width, r.Height)), r.JPEG); err != nil {
-			return err
+			return taken(err)
 		}
 	}
 	if err := syncDir(l.root, part); err != nil {
-		return err
+		return taken(err)
 	}
 	if err := l.root.Rename(part, final); err != nil {
-		return err
+		return taken(err)
 	}
 	renamed = true
 	// The rename takes the directory out of media/.tmp/ as well as putting
