@@ -313,15 +313,10 @@ func endsWhole(b []byte) error {
 // every component -- sequential, Huffman-coded (SOF0, SOF1), and its
 // first scan of as many components as its frame -- by its header.
 func oneScan(b []byte) bool {
-	var sof byte
-	frame, scan := 0, 0
+	sof, frame := frameHeader(b)
+	scan := 0
 	jpegseg.Walk(b, func(s jpegseg.Segment) bool {
-		switch {
-		case s.Marker >= 0xc0 && s.Marker <= 0xcf && s.Marker != 0xc4 && s.Marker != 0xc8 && s.Marker != 0xcc:
-			if sof == 0 && len(s.Data) > 5 {
-				sof, frame = s.Marker, int(s.Data[5])
-			}
-		case s.Marker == 0xda && len(s.Data) > 0:
+		if s.Marker == 0xda && len(s.Data) > 0 {
 			scan = int(s.Data[0])
 		}
 		return true
@@ -567,20 +562,27 @@ func pngColour(f *pngchunk.PNG, grey bool) (colour, bool) {
 // jpegComponents is how many components a JPEG is of, by its frame
 // header, which one Go cannot decode has too; 0 if it has none.
 func jpegComponents(b []byte) int {
-	n := 0
-	// Up to the frame header: what is past it, damaged or not, does not
-	// change what it says.
+	_, n := frameHeader(b)
+	return n
+}
+
+// frameHeader is a JPEG's first frame header's marker (SOF0 to SOF15, but
+// for DHT, JPG and DAC, which share their range), and how many components
+// it says the frame is of: 0 for none, or one too short to say -- not a
+// later one, which no decoder reads. Up to that header: what is past it,
+// damaged or not, does not change what it says.
+func frameHeader(b []byte) (marker byte, components int) {
 	jpegseg.Walk(b, func(s jpegseg.Segment) bool {
-		// The frame headers, SOF0 to SOF15, but for DHT, JPG and DAC.
 		if s.Marker >= 0xc0 && s.Marker <= 0xcf && s.Marker != 0xc4 && s.Marker != 0xc8 && s.Marker != 0xcc {
+			marker = s.Marker
 			if len(s.Data) > 5 {
-				n = int(s.Data[5])
+				components = int(s.Data[5])
 			}
 			return false
 		}
 		return true
 	})
-	return n
+	return marker, components
 }
 
 // profileOf is a photo's raw profile, parsed, and whether Go may go on to

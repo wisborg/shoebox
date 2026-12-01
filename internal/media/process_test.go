@@ -186,8 +186,8 @@ func TestProcessTurnsSizesAndKeepsTheProfileAlone(t *testing.T) {
 			t.Errorf("%d wide: the marked corner is not at the top right", rend.Width)
 		}
 	}
-	if want := []int{320, 640, 700}; !slices.Equal(widths, want) {
-		t.Errorf("widths %v, want %v: the ladder below it, and its own", widths, want)
+	if want := []int{224, 448, 700}; !slices.Equal(widths, want) {
+		t.Errorf("widths %v, want %v: the ladder's squares below it, and its own", widths, want)
 	}
 	if len(r.ThumbHash) < 5 || len(r.PixelHash) != 64 {
 		t.Errorf("thumbhash %x, pixel hash %q", r.ThumbHash, r.PixelHash)
@@ -1034,22 +1034,56 @@ func TestProcessHEICInBT709(t *testing.T) {
 	}
 }
 
-// A photo too tall for a JPEG at its own width is served narrower, and
-// its sizes only ever grow.
-func TestSizesKeepToWhatAJPEGHolds(t *testing.T) {
-	for _, wh := range [][2]int{{1500, 70000}, {700, 143358}, {330, 67583}, {320, 70000}} {
-		got := sizes(wh[0], wh[1])
+// A photo's sizes fit the ladder's squares, whichever way it is long, each
+// larger than the last; its own size is one only if it fits the largest.
+func TestSizesFitASquare(t *testing.T) {
+	for _, c := range []struct {
+		w, h int
+		last [2]int
+		n    int
+	}{
+		{4032, 3024, [2]int{3840, 2880}, 6},
+		{3024, 4032, [2]int{2880, 3840}, 6},
+		{3841, 31240, [2]int{472, 3840}, 6},
+		{1000, 700, [2]int{1000, 700}, 3},
+		{700, 1000, [2]int{700, 1000}, 3},
+		{3840, 100, [2]int{3840, 100}, 6},
+		{70000, 70, [2]int{3840, 4}, 6},
+	} {
+		got := sizes(c.w, c.h)
+		if len(got) != c.n || got[len(got)-1] != c.last {
+			t.Errorf("%d by %d: %v", c.w, c.h, got)
+			continue
+		}
 		for i, s := range got {
-			if s[1] > maxSide {
-				t.Errorf("%v: %d by %d, taller than a JPEG may be", wh, s[0], s[1])
-			}
-			if i > 0 && s[0] <= got[i-1][0] {
-				t.Errorf("%v: %v, not ever wider", wh, got)
+			if max(s[0], s[1]) > Ladder[len(Ladder)-1] || i > 0 && max(s[0], s[1]) <= max(got[i-1][0], got[i-1][1]) {
+				t.Errorf("%d by %d: %v, not each larger, within the largest square", c.w, c.h, got)
 			}
 		}
 	}
-	if got := sizes(1000, 700); len(got) != 3 || got[2] != [2]int{1000, 700} {
-		t.Errorf("1000 by 700: %v", got)
+}
+
+// A tall photo's renditions are no taller than the ladder's largest
+// square: its widest is narrower than the ladder's widest, not as tall as
+// its width would make it.
+func TestATallPhotosRenditionsFitTheSquare(t *testing.T) {
+	r, err := Process(t.Context(), writePNG(t, t.TempDir(), "tall.png", marked(500, 5000), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if widest := r.Renditions[len(r.Renditions)-1]; widest.Width != 384 || widest.Height != 3840 {
+		t.Errorf("widest %d by %d", widest.Width, widest.Height)
+	}
+}
+
+// A JPEG's frame header is its first: one too short to say what it is of
+// says nothing, and a later one is not read in its place -- by how many
+// components it is of, or whether it is of one scan, alike.
+func TestTheFirstFrameHeaderCounts(t *testing.T) {
+	c := writtenJPEG(t, marked(16, 16))
+	short := slices.Concat(c[:2], []byte{0xff, 0xc0, 0x00, 0x04, 0x08, 0x00}, c[2:])
+	if jpegComponents(short) != 0 || oneScan(short) {
+		t.Errorf("a short frame header before a whole one: %d components, one scan %v", jpegComponents(short), oneScan(short))
 	}
 }
 
@@ -1677,10 +1711,10 @@ func TestUnknownPrimariesAreConverted(t *testing.T) {
 	}
 }
 
-// A photo of one rendition, at its own size, is read straight into the
-// size its ThumbHash is made of: 320 by 20000 pixels would be 77 MB in
-// linear light.
-func TestAPhotoOfOneRenditionIsNotHeldInLinearLight(t *testing.T) {
+// A strip of 320 by 20000 pixels, 77 MB in linear light, is not held
+// whole: its renditions fit the ladder's squares, and the widest, 61 by
+// 3840, is made as it is read.
+func TestAStripIsNotHeldInLinearLight(t *testing.T) {
 	path := writeJPEG(t, t.TempDir(), "strip.jpg", marked(320, 20000), 0, nil)
 	if _, err := Process(t.Context(), path); err != nil {
 		t.Fatal(err)
@@ -1689,8 +1723,11 @@ func TestAPhotoOfOneRenditionIsNotHeldInLinearLight(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	r, err := Process(t.Context(), path)
 	runtime.ReadMemStats(&after)
-	if err != nil || len(r.Renditions) != 1 {
+	if err != nil {
 		t.Fatal(err)
+	}
+	if widest := r.Renditions[len(r.Renditions)-1]; widest.Width != 61 || widest.Height != 3840 {
+		t.Errorf("widest %d by %d", widest.Width, widest.Height)
 	}
 	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 60 {
 		t.Errorf("%d MiB allocated, as if it were held whole in linear light", got)

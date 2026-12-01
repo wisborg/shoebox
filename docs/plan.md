@@ -181,7 +181,7 @@ data/
   shoebox.db
   media/ab/cd/<id>/          # one photo
     full.jpg                 # the full-size image, metadata stripped (see below)
-    w320.jpg … w3840.jpg     # display renditions, never wider than full.jpg
+    320.jpg … 3840.jpg       # display renditions, each fitted to a square of that side; never larger than full.jpg
   maps/…                     # pre-rendered maps (later); protected like location metadata
   themes/*.json              # site-installed themes
 ```
@@ -279,7 +279,9 @@ For each photo:
    resampler both need the simple kind. Renditions carry the resulting profile; resizing is
    done in linear light using its tone curve (gamma-correct downscaling — the difference
    between crisp and muddy fine detail).
-5. **Make renditions** at a ladder of widths (320 … 3840) with a high-quality Lanczos filter we
+5. **Make renditions** at a ladder of sizes, each fitted to a square of 320 … 3840 (its longer
+   side that long, so that a tall photo's are no larger, and cost no more to make, than a wide
+   one's: a screen of 3840 shows no more of it), with a high-quality Lanczos filter we
    write, and a light post-resize sharpen. Every rendition is a newly encoded image, so it
    carries no metadata by construction.
 6. **Make the full-size file by stripping, not re-encoding**, where the photo's profile is

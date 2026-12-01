@@ -12,9 +12,14 @@ import (
 	"github.com/wisborg/shoebox/internal/thumbhash"
 )
 
-// Ladder is the widths renditions are made at. A photo gets those
-// narrower than itself, and one at its own width if that is narrower than
-// the widest: it is never made larger than it is.
+// Ladder is the sizes renditions are made at, smallest first: each fits a
+// square of that side, its longer side that long. A photo gets those
+// smaller than itself, and one at its own size if that fits the largest:
+// it is never made larger than it is. A square, not a width: a tall
+// photo's renditions are no larger than a wide one's -- a screen of 3840
+// shows no more of it -- and making them costs no more memory (a photo
+// 3841 by 31240 would otherwise have one of 3840 by 31232, and hold more
+// than 2 GB in linear light making it).
 var Ladder = []int{320, 640, 1280, 1920, 2560, 3840}
 
 // quality is the renditions' JPEG quality.
@@ -23,31 +28,22 @@ const quality = 90
 // sharpness is how much each rendition made smaller is sharpened.
 const sharpness = 0.2
 
-// maxSide is the most pixels a JPEG may be on a side.
-const maxSide = 65535
-
-// sizes are the sizes of a w by h photo's renditions, narrowest first:
-// the ladder's widths narrower than it, and its own width if that is
-// narrower than the widest; none taller than a JPEG may be. (A photo is
-// at most MaxAspect times longer than it is wide, so there is always one.)
+// sizes are the sizes of a w by h photo's renditions, smallest first: its
+// size fitted to each of the ladder's squares smaller than its longer
+// side, and its own size if that fits the largest. Each is larger than
+// the last on its longer side.
 func sizes(w, h int) [][2]int {
-	widths := slices.DeleteFunc(slices.Clone(Ladder), func(l int) bool { return l >= w })
-	if w <= Ladder[len(Ladder)-1] {
-		widths = append(widths, w)
-	}
+	long := max(w, h)
+	fit := func(n, l int) int { return max(1, int((int64(n)*int64(l)+int64(long)/2)/int64(long))) }
 	var out [][2]int
-	for _, rw := range widths {
-		rh := max(1, int((int64(h)*int64(rw)+int64(w)/2)/int64(w)))
-		if rh > maxSide {
-			rw = max(1, int(int64(maxSide)*int64(w)/int64(h)))
-			rh = max(1, int((int64(h)*int64(rw)+int64(w)/2)/int64(w)))
-		}
-		// Only ever wider: a width made smaller to fit may come to one no
-		// wider than the last, and every width after it would too.
-		if len(out) > 0 && rw <= out[len(out)-1][0] {
+	for _, l := range Ladder {
+		if l >= long {
 			break
 		}
-		out = append(out, [2]int{rw, rh})
+		out = append(out, [2]int{fit(w, l), fit(h, l)})
+	}
+	if long <= Ladder[len(Ladder)-1] {
+		out = append(out, [2]int{w, h})
 	}
 	return out
 }
@@ -173,15 +169,11 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		// leaves the smallest further from a resize of the whole photo
 		// straight to it (measured: 0.010 of the light at a hard edge,
 		// against 0.003 unclamped). Each is clamped as it is encoded.
+		// Every one here is made smaller -- one at the photo's own size is
+		// encoded as it is read, above -- and sharpened as it is encoded:
+		// the sharpened frame is not held.
 		from = from.resize(w, h)
-		var img image.Image
-		if w != pw {
-			// Sharpened as it is encoded: the sharpened frame is not held.
-			img = from.sharpenedImage(sharpness, p.out, p.grey)
-		} else {
-			img = from.toImage(p.out, p.grey)
-		}
-		if err := add(img); err != nil {
+		if err := add(from.sharpenedImage(sharpness, p.out, p.grey)); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
