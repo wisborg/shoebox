@@ -109,6 +109,15 @@ func TestFolder(t *testing.T) {
 	sparse(t, filepath.Join(dir, "h.jpg"), a[:100], media.MaxBytes+1)
 	write(t, filepath.Join(dir, ".DS_Store"), []byte("finder"))
 	write(t, filepath.Join(dir, "Day 1", "x.jpg"), photo(t, 3))
+	// A link to a folder is a folder, passed over; a link to a photo, the photo.
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(dir, "Day 2")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(elsewhere, "y.jpg"), photo(t, 7))
+	if err := os.Symlink(filepath.Join(elsewhere, "y.jpg"), filepath.Join(dir, "i.jpg")); err != nil {
+		t.Fatal(err)
+	}
 
 	var steps []Step
 	sum, err := Folder(ctx, st, lib, dir, func(s Step) { steps = append(steps, s) })
@@ -119,7 +128,7 @@ func TestFolder(t *testing.T) {
 	want := []struct {
 		name string
 		o    Outcome
-	}{{"a.jpg", New}, {"b.jpg", New}, {"c.jpg", Known}, {"d.jpg", Known}, {"e.jpg", Failed}, {"f.txt", NotPhoto}, {"g.mov", NotPhoto}, {"h.jpg", Failed}}
+	}{{"a.jpg", New}, {"b.jpg", New}, {"c.jpg", Known}, {"d.jpg", Known}, {"e.jpg", Failed}, {"f.txt", NotPhoto}, {"g.mov", NotPhoto}, {"h.jpg", Failed}, {"i.jpg", New}}
 	if len(steps) != len(want) {
 		t.Fatalf("%d steps, want %d: %+v", len(steps), len(want), steps)
 	}
@@ -136,13 +145,13 @@ func TestFolder(t *testing.T) {
 		t.Errorf("too large: %v", steps[7].Err)
 	}
 
-	if sum.Album.Title != "Trip to Rome" || sum.Album.Published || !sum.Made || sum.Added != 2 || sum.Folders != 1 || sum.Album.Photos != 2 ||
-		sum.Counts != [4]int{New: 2, Known: 2, Failed: 2, NotPhoto: 2} {
+	if sum.Album.Title != "Trip to Rome" || sum.Proposed != "Trip to Rome" || sum.Album.Published || !sum.Made || sum.Added != 3 || sum.Folders != 2 || sum.Album.Photos != 3 ||
+		sum.Counts != [4]int{New: 3, Known: 2, Failed: 2, NotPhoto: 2} {
 		t.Errorf("summary %+v", sum)
 	}
 
 	ids, err := st.AlbumPhotos(ctx, sum.Album.ID)
-	if err != nil || len(ids) != 2 {
+	if err != nil || len(ids) != 3 {
 		t.Fatalf("album: %v, %v", ids, err)
 	}
 	// Each recorded photo's files are there, as recorded; and no others.
@@ -192,16 +201,16 @@ func TestFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.Album.ID != sum.Album.ID || again.Made || again.Added != 1 || again.Album.Photos != 3 ||
-		again.Counts != [4]int{New: 1, Known: 4, Failed: 2, NotPhoto: 2} {
+	if again.Album.ID != sum.Album.ID || again.Made || again.Added != 1 || again.Album.Photos != 4 ||
+		again.Counts != [4]int{New: 1, Known: 5, Failed: 2, NotPhoto: 2} {
 		t.Errorf("again: %+v", again)
 	}
 	ids2, _ := st.AlbumPhotos(ctx, sum.Album.ID)
-	if len(ids2) != 3 || !slices.Equal(ids2[:2], ids) {
+	if len(ids2) != 4 || !slices.Equal(ids2[:3], ids) {
 		t.Errorf("album again: %v", ids2)
 	}
-	if n := len(photoDirs(t, mediaDir)); n != 3 {
-		t.Errorf("%d photo directories, want 3", n)
+	if n := len(photoDirs(t, mediaDir)); n != 4 {
+		t.Errorf("%d photo directories, want 4", n)
 	}
 }
 
@@ -266,12 +275,84 @@ func TestFolderStopsWhenCancelled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	n := 0
-	_, err := Folder(ctx, st, lib, dir, func(Step) {
+	sum, err := Folder(ctx, st, lib, dir, func(Step) {
 		n++
 		cancel()
 	})
 	if !errors.Is(err, context.Canceled) || n != 1 {
 		t.Errorf("err %v after %d steps", err, n)
+	}
+	// What was done is said, the album as it is now.
+	if sum.Album.Photos != 1 || sum.Added != 1 || sum.Counts[New] != 1 {
+		t.Errorf("summary %+v", sum)
+	}
+}
+
+// A folder of no photos makes no album.
+func TestFolderOfNoPhotos(t *testing.T) {
+	st, lib, _ := setUp(t)
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "notes.txt"), []byte("notes"))
+	write(t, filepath.Join(dir, "broken.jpg"), []byte{0xff, 0xd8, 0xff})
+	sum, err := Folder(t.Context(), st, lib, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Album.ID != "" || sum.Made || sum.Counts != [4]int{Failed: 1, NotPhoto: 1} {
+		t.Errorf("summary %+v", sum)
+	}
+	if albums, _ := st.Albums(t.Context()); len(albums) != 0 {
+		t.Errorf("albums %v", albums)
+	}
+}
+
+// The same folder, named in another letter case, on a file system that
+// takes the one for the other: the same album, its title as the folder's
+// name is, not as it was typed.
+func TestFolderInAnotherCase(t *testing.T) {
+	st, lib, _ := setUp(t)
+	root := t.TempDir()
+	dir := filepath.Join(root, "Rome")
+	os.Mkdir(dir, 0o700)
+	write(t, filepath.Join(dir, "p.jpg"), photo(t, 8))
+	if _, err := os.Stat(filepath.Join(root, "rOME")); err != nil {
+		t.Skip("a file system that tells letter cases apart:", err)
+	}
+	first, err := Folder(t.Context(), st, lib, filepath.Join(root, "rOME"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Folder(t.Context(), st, lib, filepath.Join(strings.ToUpper(root), "ROME"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Album.Title != "Rome" || second.Album.ID != first.Album.ID || second.Made {
+		t.Errorf("%+v, then %+v", first.Album, second.Album)
+	}
+}
+
+func TestCanonical(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "Caf\u00e9", "Rome")
+	os.MkdirAll(dir, 0o700)
+	if got := canonical(dir); got != dir {
+		t.Errorf("canonical(%s) = %s", dir, got)
+	}
+	// A name the directory does not list, nor any it lists, is kept.
+	gone := filepath.Join(root, "Caf\u00e9", "gone", "x")
+	if got := canonical(gone); got != gone {
+		t.Errorf("canonical(%s) = %s", gone, got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "CAF\u00c9")); err != nil {
+		t.Skip("a file system that tells letter cases apart:", err)
+	}
+	for _, typed := range []string{filepath.Join(root, "CAF\u00c9", "rome"), filepath.Join(root, "Cafe\u0301", "ROME")} {
+		if got := canonical(typed); got != dir {
+			t.Errorf("canonical(%q) = %q, want %q", typed, got, dir)
+		}
 	}
 }
 
@@ -291,7 +372,10 @@ func TestTitle(t *testing.T) {
 		"Italy 2019":                       "Italy 2019",
 		"  Trip \t to\n\nRome  ":           "Trip to Rome",
 		"a\x00b":                           "a b",
-		"a‮b":                              "a b",
+		"a\u202eb":                         "a b",
+		"a\u2028b":                         "a b",
+		"\u200b":                           "Untitled",
+		"\u2060\ufeff":                     "Untitled",
 		"\xffx":                            "�x",
 		"":                                 "Untitled",
 		" \t":                              "Untitled",
@@ -308,4 +392,40 @@ func TestTitle(t *testing.T) {
 			t.Errorf("Title(%q) = %q: %v", in, got, err)
 		}
 	}
+}
+
+// A name too long is cut where what is seen as one character ends.
+func TestTitleCutsBetweenCharacters(t *testing.T) {
+	pad := strings.Repeat("a", store.MaxTitle-1)
+	flag := "\U0001F1E9\U0001F1F0" // the Danish flag: two regional indicators
+	for name, want := range map[string]string{
+		pad + "bc":                             pad + "b",
+		pad + "e\u0301x":                       pad,            // e and its accent
+		pad + flag:                             pad,            // the flag's first half alone
+		pad[1:] + flag:                         pad[1:] + flag, // the flag whole
+		pad[2:] + flag + flag:                  pad[2:] + flag, // the second flag's first half alone
+		pad + "\U0001F44D\U0001F3FD":           pad,            // a thumb and its skin tone
+		pad[1:] + "\U0001F469\u200d\U0001F469": pad[1:],        // two joined
+		pad + "\u1100\u1161":                   pad,            // a Hangul syllable, decomposed
+		pad + "\u263a\ufe0f":                   pad,            // a symbol and its variation selector
+		pad + " x":                             pad,
+	} {
+		if got := Title(name); got != want {
+			t.Errorf("Title(%q) = %q, want %q", name[len(pad)-3:], got[min(len(got), len(pad)-3):], want[len(pad)-3:])
+		}
+	}
+}
+
+// Whatever a folder is named, its proposed title is one a title may be:
+// else a folder could fail to import for its name alone.
+func FuzzTitle(f *testing.F) {
+	for _, s := range []string{"Rome", "a‮b", "​", "é", "\U0001F1E9\U0001F1F0", "\xff", strings.Repeat("\U0001F469‍", 150)} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, name string) {
+		got := Title(name)
+		if err := store.CheckTitle(got); err != nil {
+			t.Fatalf("Title(%q) = %q: %v", name, got, err)
+		}
+	})
 }

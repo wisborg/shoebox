@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 
 	"github.com/wisborg/shoebox/internal/media"
@@ -69,7 +70,12 @@ func Name(w, h int) string { return fmt.Sprintf("%d.jpg", max(w, h)) }
 
 // Put writes the renditions of the photo id. They are written into a
 // directory of their own beside the photo's, and that renamed into place:
-// a photo's directory, if there, holds every rendition of it, whole.
+// a photo's directory, if there, holds every rendition of it, whole. Each
+// file, the directory it is in, and the rename, are put through to the
+// disk before Put returns, so that a photo recorded after it (store) has
+// its files even if the power is lost then: a file system need not write
+// a directory's entries when the files in it are synced, nor a rename when
+// the next file is.
 func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 	if err := checkID(id); err != nil {
 		return err
@@ -92,7 +98,32 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 			return err
 		}
 	}
-	return l.root.Rename(part, final)
+	if err := l.syncDir(part); err != nil {
+		return err
+	}
+	if err := l.root.Rename(part, final); err != nil {
+		return err
+	}
+	// And the directories above, up to media/, as either may have been made
+	// for this photo.
+	for d := path.Dir(final); ; d = path.Dir(d) {
+		if err := l.syncDir(d); err != nil || d == "." {
+			return err
+		}
+	}
+}
+
+// syncDir puts the directory name's entries through to the disk. Not on
+// Windows, which syncs no directory (and whose NTFS logs its entries).
+func (l *Library) syncDir(name string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := l.root.Open(name)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 // write writes data to a new file at name, through to the disk.

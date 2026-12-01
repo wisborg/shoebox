@@ -1319,7 +1319,7 @@ func TestReadUpToHoldsTheFileOnce(t *testing.T) {
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	b, err := readUpTo(path, MaxBytes)
+	b, err := readUpTo(path, MaxBytes, false)
 	runtime.ReadMemStats(&after)
 	if err != nil || len(b) != 8<<20 {
 		t.Fatal(err)
@@ -2082,7 +2082,7 @@ func TestAFileTooLargeIsNotRead(t *testing.T) {
 	f.Close()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err = readUpTo(path, MaxBytes)
+	_, err = readUpTo(path, MaxBytes, false)
 	runtime.ReadMemStats(&after)
 	if err == nil {
 		t.Fatal("taken")
@@ -2472,7 +2472,7 @@ func TestAPNGIsGivenItsIENDInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	must(t, os.WriteFile(path, b[:len(b)-12], 0o644))
-	b, err = readUpTo(path, MaxBytes)
+	b, err = readUpTo(path, MaxBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}

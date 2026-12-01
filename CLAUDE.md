@@ -32,7 +32,8 @@ status, so **never append your own `echo "$?"`**.
   file's SHA-256). It is never edited by hand: pin again. The gates check the hashes.
 - Session output goes in the gitignored `.scratch/`.
 - Shoebox itself is `go run ./cmd/shoebox` (`import`, `albums`, `album`; `-data`, `./data` by
-  default, gitignored: it holds what is made of real photos).
+  default: it holds what is made of real photos). `.gitignore` refuses its database and its
+  renditions wherever they are made, and `/data/` at the root whole.
 
 ## Photos and privacy
 

@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-// A file too large to be taken is refused before it is read, as not a
-// photo if its first bytes are not a photo's, and as too large if they are.
-func TestReadTooLarge(t *testing.T) {
+// A file is refused as not a photo by its first bytes, whatever its size,
+// and as too large if they are a photo's.
+func TestRead(t *testing.T) {
 	dir := t.TempDir()
 	for _, c := range []struct {
 		name string
@@ -22,7 +22,9 @@ func TestReadTooLarge(t *testing.T) {
 		{"zeros", nil, MaxBytes + 1, ""},
 		{"jpeg", []byte{0xff, 0xd8, 0xff, 0xe0}, MaxBytes + 1, "more than the 314572800 bytes"},
 		{"png", []byte("\x89PNG\r\n\x1a\n"), MaxBytes + 1, "more than the 314572800 bytes"},
-		{"small video", []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "), 1000, "ok"},
+		{"small video", []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "), 1000, ""},
+		{"empty", nil, 0, ""},
+		{"small jpeg", []byte{0xff, 0xd8, 0xff, 0xe0}, 1000, "ok"},
 	} {
 		path := filepath.Join(dir, c.name)
 		if err := os.WriteFile(path, c.head, 0o600); err != nil {

@@ -49,6 +49,9 @@ CREATE TABLE sources (
 	photo_id  TEXT NOT NULL REFERENCES photos (id) ON DELETE CASCADE
 );
 
+-- A photo's files, for deleting it.
+CREATE INDEX sources_photo ON sources (photo_id);
+
 -- Which photos an album holds, in order. A photo may be in several albums.
 CREATE TABLE album_photos (
 	album_id TEXT NOT NULL REFERENCES albums (id) ON DELETE CASCADE,

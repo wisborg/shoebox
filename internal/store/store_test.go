@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
+	"time"
 )
 
 func open(t *testing.T) (*Store, string) {
@@ -97,7 +100,7 @@ func TestOpenAgainKeepsWhatIsThere(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT COUNT(*), MAX(version) FROM schema_version`).Scan(&rows, &version); err != nil {
 		t.Fatal(err)
 	}
-	all, _ := steps()
+	all, _ := steps(migrations)
 	if rows != 1 || version != len(all) {
 		t.Errorf("schema_version: %d rows, at %d; want 1 at %d", rows, version, len(all))
 	}
@@ -105,22 +108,25 @@ func TestOpenAgainKeepsWhatIsThere(t *testing.T) {
 
 // Opened by several at once, as the server and an import may be: each
 // migration runs once.
+// Twenty times over: without wal's retries, about one in ten fails.
 func TestOpenTogether(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "shoebox.db")
-	var wg sync.WaitGroup
-	errs := make([]error, 8)
-	for i := range errs {
-		wg.Go(func() {
-			s, err := Open(context.Background(), path)
-			if err == nil {
-				err = s.Close()
-			}
-			errs[i] = err
-		})
-	}
-	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
-		t.Fatal(err)
+	for range 20 {
+		path := filepath.Join(t.TempDir(), "shoebox.db")
+		var wg sync.WaitGroup
+		errs := make([]error, 8)
+		for i := range errs {
+			wg.Go(func() {
+				s, err := Open(context.Background(), path)
+				if err == nil {
+					err = s.Close()
+				}
+				errs[i] = err
+			})
+		}
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -153,12 +159,12 @@ func TestOpenRefusesTwoVersions(t *testing.T) {
 }
 
 func TestCheckTitle(t *testing.T) {
-	for _, ok := range []string{"Italy 2019", "Æblegrød", "日本", "מסע", strings.Repeat("é", MaxTitle)} {
+	for _, ok := range []string{"Italy 2019", "👩\u200d👩\u200d👧", " x ", "Æblegrød", "日本", "מסע", strings.Repeat("é", MaxTitle)} {
 		if err := CheckTitle(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", " \t", "a\nb", "a\x00b", "a‮b", "a⁦b", "a‏b", "\xff", strings.Repeat("é", MaxTitle+1)} {
+	for _, bad := range []string{"", " \t", "   ", "\u200b", "\u2060 \ufeff", "a\u2028b", "a\u2029b", "a\nb", "a\x00b", "a\u202eb", "a\u2066b", "a\u200fb", "\xff", strings.Repeat("é", MaxTitle+1)} {
 		if err := CheckTitle(bad); err == nil {
 			t.Errorf("%q: taken", bad)
 		}
@@ -354,4 +360,70 @@ func TestAlbumsByTitle(t *testing.T) {
 	if !slices.Equal(titles, []string{"a", "b", "c"}) {
 		t.Errorf("titles %v", titles)
 	}
+}
+
+func TestURI(t *testing.T) {
+	q := url.Values{"_fk": {"1"}}
+	for abs, want := range map[string]string{
+		"/a/b c/d?#%.db": "file:///a/b%20c/d%3F%23%25.db?_fk=1",
+		// Windows: the drive is part of the path, not the host.
+		"C:/Users/x/shoebox.db": "file:///C:/Users/x/shoebox.db?_fk=1",
+	} {
+		if got := uri(abs, q); got != want {
+			t.Errorf("uri(%q) = %s, want %s", abs, got, want)
+		}
+	}
+}
+
+func TestSteps(t *testing.T) {
+	fsys := func(names ...string) fstest.MapFS {
+		m := fstest.MapFS{}
+		for _, n := range names {
+			m["migrations/sqlite/"+n] = &fstest.MapFile{}
+		}
+		return m
+	}
+	if got, err := steps(fsys("0002.sql", "0001.sql", "0003.sql")); err != nil || !slices.Equal(got, []int{1, 2, 3}) {
+		t.Errorf("%v, %v", got, err)
+	}
+	for _, bad := range [][]string{{"0001.sql", "0003.sql"}, {"0002.sql"}, {"0001.sql", "1.sql"}, {"0001.sql", "000a.sql"}, {"0000.sql"}} {
+		if got, err := steps(fsys(bad...)); err == nil {
+			t.Errorf("%v: %v", bad, got)
+		}
+	}
+}
+
+// A database another is writing as Open switches it to WAL: SQLite answers
+// the switch with SQLITE_BUSY at once, not waiting, so Open tries again
+// until the writer is done.
+func TestOpenWaitsToSwitchToWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shoebox.db")
+	other, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.Exec(`CREATE TABLE t (x INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	// Writing, so holding the lock a writer holds: SQLite, to switch,
+	// reads, then wants the database to itself, and as a reader wanting
+	// more of one that another is writing would wait on a writer that may be
+	// waiting on it, is answered SQLITE_BUSY at once.
+	tx, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		tx.Commit()
+	}()
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
 }

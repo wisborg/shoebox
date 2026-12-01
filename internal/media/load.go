@@ -154,25 +154,13 @@ func boxesWhole(b []byte) bool {
 var ErrNotPhoto = errors.New("not a photo Shoebox takes: JPEG, PNG or HEIC, by its contents")
 
 // Read reads the photo file at path, for Process: a regular file of at
-// most MaxBytes (readUpTo). A file larger is refused before it is read,
-// as ErrNotPhoto if its first bytes are not a photo's: a video, say, is
-// not a photo too large, whatever its size.
+// most MaxBytes (readUpTo). Its first bytes are looked at before the rest
+// is read: one whose first bytes are not a photo's is ErrNotPhoto, having
+// read no more of it -- a video, say, of whatever size, is not read whole
+// each time a folder is imported, nor called a photo too large.
 func Read(path string) ([]byte, error) {
-	b, err := readUpTo(path, MaxBytes)
-	if big := (*tooLarge)(nil); errors.As(err, &big) && kind(big.head) == "" {
-		return nil, ErrNotPhoto
-	}
-	return b, err
+	return readUpTo(path, MaxBytes, true)
 }
-
-// tooLarge is a file larger than it may be, and its first bytes: enough
-// of them for kind.
-type tooLarge struct {
-	limit int64
-	head  []byte
-}
-
-func (e *tooLarge) Error() string { return fmt.Sprintf("more than the %d bytes it may be", e.limit) }
 
 // readUpTo reads a regular file of at most limit bytes: opened without
 // blocking, since opening a FIFO waits for a writer, and refused if it is
@@ -181,7 +169,10 @@ func (e *tooLarge) Error() string { return fmt.Sprintf("more than the %d bytes i
 // of the size it says it is, so that it is held once, not grown into and
 // copied -- with room past it, which ReadFrom leaves, for a PNG lacking
 // only its IEND to be given one (withIEND).
-func readUpTo(path string, limit int64) ([]byte, error) {
+//
+// photo: refused as ErrNotPhoto, before it is read, if its first bytes are
+// not a photo's (kind).
+func readUpTo(path string, limit int64, photo bool) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -194,15 +185,20 @@ func readUpTo(path string, limit int64) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("not a regular file")
 	}
-	// Refused at once if it is larger than the limit already: a video, say,
-	// is not read through 300 MB of it to be refused.
-	if info.Size() > limit {
+	if photo {
 		head := make([]byte, maxFtyp)
-		n, err := io.ReadFull(f, head)
-		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		n, err := f.ReadAt(head, 0)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
-		return nil, &tooLarge{limit, head[:n]}
+		if kind(head[:n]) == "" {
+			return nil, ErrNotPhoto
+		}
+	}
+	// Refused at once if it is larger than the limit already: a photo too
+	// large is not read through 300 MB of it to be refused.
+	if info.Size() > limit {
+		return nil, fmt.Errorf("more than the %d bytes it may be", limit)
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, min(max(info.Size(), 0), limit)+bytes.MinRead))
 	if _, err := buf.ReadFrom(io.LimitReader(f, limit+1)); err != nil {
@@ -210,7 +206,7 @@ func readUpTo(path string, limit int64) ([]byte, error) {
 	}
 	b := buf.Bytes()
 	if int64(len(b)) > limit {
-		return nil, &tooLarge{limit, b[:min(len(b), maxFtyp)]}
+		return nil, fmt.Errorf("more than the %d bytes it may be", limit)
 	}
 	return b, nil
 }
@@ -895,7 +891,7 @@ func throughSips(ctx context.Context, b []byte, job sipsJob) (*photo, error) {
 	// sips is asked for its pixels alone, as they are, since what sips
 	// writes of the colour it does not keep (a profile ColorSync refuses,
 	// an RGB profile on grey, a cICP) is not the photo's.
-	raw, err := readUpTo(extracted, pngchunk.MaxProfile)
+	raw, err := readUpTo(extracted, pngchunk.MaxProfile, false)
 	found := err == nil
 	target := displayP3
 	if !job.convert && (job.own != nil || found && readable(raw)) {
@@ -945,7 +941,7 @@ func sipsDecode(ctx context.Context, in, out, to string, grey bool, own *colour)
 	if _, err := sips(ctx, append(args, in, "--out", out)...); err != nil {
 		return nil, err
 	}
-	decoded, err := readUpTo(out, maxSipsPNG)
+	decoded, err := readUpTo(out, maxSipsPNG, false)
 	if err != nil {
 		return nil, fmt.Errorf("sips's PNG: %w", err)
 	}

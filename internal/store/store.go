@@ -21,10 +21,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite" // the "sqlite" driver
+	"modernc.org/sqlite" // the "sqlite" driver
 )
 
 // ErrNotFound is an album or photo that is not there.
@@ -63,36 +64,89 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	// A file: URI, so that a ? or # in the path is escaped, not taken for
-	// the start of the options. busy_timeout before anything else, so a
+	// the start of the options. Not journal_mode, which is set once, below. busy_timeout before anything else, so a
 	// second process waits for the first rather than failing; immediate
 	// transactions, so a transaction that writes takes the write lock when
 	// it begins, not when it first writes (which, in WAL mode, fails at once
 	// if another wrote in between, busy_timeout or not).
 	q := url.Values{}
-	q.Set("_busy_timeout", "10000")
+	q.Set("_busy_timeout", strconv.Itoa(int(busyTimeout.Milliseconds())))
 	q.Set("_foreign_keys", "1")
-	q.Set("_journal_mode", "WAL")
 	q.Set("_synchronous", "NORMAL")
 	q.Set("_txlock", "immediate")
-	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: q.Encode()}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", uri(abs, q))
 	if err != nil {
 		return nil, err
 	}
 	s := &Store{db: db}
-	if err := s.migrate(ctx); err != nil {
+	err = s.wal(ctx)
+	if err == nil {
+		err = s.migrate(ctx)
+	}
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return s, nil
 }
 
+// uri is the file: URI of the file at the absolute path abs, with the
+// query q. Its path begins with a slash, as a URI's must when it has an
+// authority: on Windows, C:/x would otherwise be written file://C:/x, and C:
+// read as the name of a host.
+func uri(abs string, q url.Values) string {
+	p := filepath.ToSlash(abs)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return (&url.URL{Scheme: "file", Path: p, RawQuery: q.Encode()}).String()
+}
+
+// busyTimeout is how long a statement waits for another process's lock.
+const busyTimeout = 10 * time.Second
+
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// steps are the migrations, by number, in order.
-func steps() ([]int, error) {
-	names, err := fs.Glob(migrations, "migrations/sqlite/*.sql")
+// wal puts the database in WAL mode, so that the server's reads never wait
+// for an import's writes. The mode is kept in the file, so it is set once,
+// here, not as each connection opens (the driver's _journal_mode). To
+// switch, SQLite reads the database, then wants it to itself; if another is
+// writing it then, the switch is answered SQLITE_BUSY at once, busy_timeout
+// or not, as a reader waiting on a writer that may be waiting on it could
+// wait for ever (TestOpenWaitsToSwitchToWAL; seen too as several processes
+// open a new database together, the first of them creating its tables). So
+// it is tried until it is made, or a while has passed; once made, a switch
+// to it changes nothing and waits for no one.
+func (s *Store) wal(ctx context.Context) error {
+	deadline := time.Now().Add(busyTimeout)
+	for {
+		var mode string
+		err := s.db.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&mode)
+		var se *sqlite.Error
+		switch {
+		case err == nil && mode != "wal":
+			return fmt.Errorf("journal_mode is %s, not wal", mode)
+		case err == nil:
+			return nil
+		case !errors.As(err, &se) || se.Code()&0xff != sqliteBusy || time.Now().After(deadline):
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// sqliteBusy is SQLITE_BUSY, the primary result code of a database locked
+// by another connection.
+const sqliteBusy = 5
+
+// steps are the migrations in fsys, by number, in order.
+func steps(fsys fs.FS) ([]int, error) {
+	names, err := fs.Glob(fsys, "migrations/sqlite/*.sql")
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +170,7 @@ func steps() ([]int, error) {
 
 // migrate runs each migration the database has not run.
 func (s *Store) migrate(ctx context.Context) error {
-	all, err := steps()
+	all, err := steps(migrations)
 	if err != nil {
 		return err
 	}
@@ -178,22 +232,27 @@ const MaxTitle = 200
 
 // CheckTitle reports what is wrong with t as an album's title, if anything.
 // A title is shown to every visitor of the album, as text: one line of
-// valid UTF-8, of something besides spaces, with no control characters and
-// none of the marks that turn the direction text is shown in, which could
-// make it read as something it is not.
+// valid UTF-8, with something in it to see -- not only spaces, nor only
+// characters that are not drawn (U+200B and the like) -- and no control
+// characters, line or paragraph separators, or marks that turn the
+// direction text is shown in, which could make it read as something it is
+// not.
 func CheckTitle(t string) error {
 	switch {
 	case !utf8.ValidString(t):
 		return errors.New("a title must be valid UTF-8")
-	case strings.TrimSpace(t) == "":
-		return errors.New("a title must not be empty")
 	case utf8.RuneCountInString(t) > MaxTitle:
 		return fmt.Errorf("a title must be at most %d characters", MaxTitle)
 	}
+	seen := false
 	for _, r := range t {
-		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || unicode.In(r, unicode.Zl, unicode.Zp) {
 			return fmt.Errorf("a title must not hold the control character %U", r)
 		}
+		seen = seen || !unicode.IsSpace(r) && !unicode.Is(unicode.Cf, r)
+	}
+	if !seen {
+		return errors.New("a title must have something in it to see")
 	}
 	return nil
 }

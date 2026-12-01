@@ -47,6 +47,8 @@ func main() {
 	case errors.Is(err, errUsage):
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
+	case errors.Is(err, errFlags):
+		os.Exit(2)
 	case err != nil:
 		fmt.Fprintln(os.Stderr, "shoebox:", err)
 		os.Exit(1)
@@ -55,6 +57,10 @@ func main() {
 
 // errUsage is a command line that is not one of usage's.
 var errUsage = errors.New("usage")
+
+// errFlags is a command line whose flags are not its command's: the flag
+// package has said so already, and shown the usage.
+var errFlags = errors.New("flags")
 
 // run runs the command line args.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -100,8 +106,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 // parse parses args into fs, which must leave n arguments.
 func parse(fs *flag.FlagSet, args []string, n int) error {
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return err
+	} else if err != nil {
+		return errFlags
 	}
 	if fs.NArg() != n {
 		return errUsage
@@ -153,24 +161,39 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 		}
 		fmt.Fprintln(stderr, line)
 	})
-	if sum.Album.ID != "" {
-		report(stdout, sum)
-	}
+	report(stdout, sum, data)
 	return err
 }
 
-// report says what an import did, and what is next.
-func report(w io.Writer, sum importer.Summary) {
+// report says what an import did, whether or not it finished, and what is
+// next: the commands to run, with the data directory if it is not the
+// default, so that they can be run as they are.
+func report(w io.Writer, sum importer.Summary, data string) {
 	c := sum.Counts
-	fmt.Fprintf(w, "%q: %d new, %d already here, %d failed, %d not photos set aside; %d added to the album, which holds %d.\n",
-		sum.Album.Title, c[importer.New], c[importer.Known], c[importer.Failed], c[importer.NotPhoto], sum.Added, sum.Album.Photos)
+	fmt.Fprintf(w, "%d new, %d already here, %d failed, %d not photos set aside.\n",
+		c[importer.New], c[importer.Known], c[importer.Failed], c[importer.NotPhoto])
 	if sum.Folders > 0 {
 		fmt.Fprintf(w, "%d folders inside it were passed over: albums within albums come later.\n", sum.Folders)
 	}
-	if !sum.Album.Published {
-		fmt.Fprintf(w, "The album is unpublished. Its title is its folder's name: look at it before publishing it.\n"+
-			"  shoebox album -title %s %s\n  shoebox album -publish %s\n", shellQuote(sum.Album.Title), sum.Album.ID, sum.Album.ID)
+	if sum.Album.ID == "" {
+		fmt.Fprintln(w, "No photo was imported, so no album was made.")
+		return
 	}
+	fmt.Fprintf(w, "%d added to the album %s, which holds %d.\n", sum.Added, shellQuote(sum.Album.Title), sum.Album.Photos)
+	if sum.Album.Published {
+		return
+	}
+	cmd := "shoebox album"
+	if data != "data" {
+		cmd += " -data " + shellQuote(data)
+	}
+	if sum.Album.Title == sum.Proposed {
+		fmt.Fprintf(w, "The album is unpublished. Its title is its folder's name: look at it before publishing it.\n"+
+			"  %s -title %s %s\n", cmd, shellQuote(sum.Album.Title), sum.Album.ID)
+	} else {
+		fmt.Fprintln(w, "The album is unpublished.")
+	}
+	fmt.Fprintf(w, "  %s -publish %s\n", cmd, sum.Album.ID)
 }
 
 func runAlbums(ctx context.Context, data string, stdout io.Writer) error {

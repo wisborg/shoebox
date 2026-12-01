@@ -17,11 +17,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/media"
@@ -70,10 +70,16 @@ type Step struct {
 
 // Summary is what an import did.
 type Summary struct {
+	// Album is the folder's album, as it is after the import, or none (ID
+	// "") if no photo was found in it: no album is made of a folder with
+	// none.
 	Album store.Album
 	// Made is whether the album was made now, not found from an import of
 	// the folder before.
 	Made bool
+	// Proposed is the title proposed for the album (Title): its title if
+	// it was made now, and since unless it has been given another.
+	Proposed string
 	// Counts of each Outcome, by Outcome.
 	Counts [4]int
 	// Added is how many photos were put in the album now, new or known.
@@ -91,8 +97,13 @@ type Summary struct {
 // An error is returned only for what stops the import: the folder cannot
 // be read, or the database or library cannot be written, or ctx is done.
 // A photo that cannot be imported is reported, and the import goes on.
-func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir string, progress func(Step)) (Summary, error) {
-	var sum Summary
+// The summary is of what was done, whether or not the import finished.
+//
+// The folder is known again by its path, made the same however it was
+// named: its links followed, and each of its names as its directory has
+// it (canonical). A Mac's file system takes ~/pictures/rome for
+// ~/Pictures/Rome, and a name typed for one in another Unicode form.
+func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir string, progress func(Step)) (sum Summary, err error) {
 	abs, err := filepath.Abs(dir)
 	if err == nil {
 		abs, err = filepath.EvalSymlinks(abs)
@@ -100,6 +111,7 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 	if err != nil {
 		return sum, err
 	}
+	abs = canonical(abs)
 	entries, err := os.ReadDir(abs)
 	if err != nil {
 		return sum, err
@@ -110,68 +122,137 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		case strings.HasPrefix(e.Name(), "."):
 		case e.IsDir():
 			sum.Folders++
+		case e.Type()&fs.ModeSymlink != 0 && isDir(filepath.Join(abs, e.Name())):
+			sum.Folders++
 		default:
 			files = append(files, e.Name())
 		}
 	}
-	if sum.Album, sum.Made, err = st.AlbumFor(ctx, abs, library.NewID(), Title(filepath.Base(abs))); err != nil {
-		return sum, err
-	}
+	sum.Proposed = Title(filepath.Base(abs))
+	// However the import ends, the album as it is now: one stopped
+	// part-way has photos it had not.
+	defer func() {
+		if sum.Album.ID != "" {
+			if a, err := st.Album(context.WithoutCancel(ctx), sum.Album.ID); err == nil {
+				sum.Album = a
+			}
+		}
+	}()
 	for i, name := range files {
 		if err := ctx.Err(); err != nil {
 			return sum, err
 		}
-		o, added, perr, err := file(ctx, st, lib, sum.Album.ID, filepath.Join(abs, name))
+		o, id, perr, err := file(ctx, st, lib, filepath.Join(abs, name))
+		if err == nil && id != "" {
+			var added bool
+			if added, err = sum.put(ctx, st, abs, id); added {
+				sum.Added++
+			}
+		}
 		if err != nil {
 			return sum, fmt.Errorf("%s: %w", name, err)
 		}
 		sum.Counts[o]++
-		if added {
-			sum.Added++
-		}
 		if progress != nil {
 			progress(Step{Done: i + 1, Total: len(files), Name: name, Outcome: o, Err: perr})
 		}
 	}
-	sum.Album, err = st.Album(ctx, sum.Album.ID)
-	return sum, err
+	return sum, nil
 }
 
-// file imports the file at path into the album albumID. perr is why the
-// photo was not imported (Failed, NotPhoto); err is what stops the import.
-func file(ctx context.Context, st *store.Store, lib *library.Library, albumID, path string) (o Outcome, added bool, perr, err error) {
+// put puts the photo id in the album of the folder source, making the
+// album if this is its first photo.
+func (sum *Summary) put(ctx context.Context, st *store.Store, source, id string) (bool, error) {
+	if sum.Album.ID == "" {
+		var err error
+		if sum.Album, sum.Made, err = st.AlbumFor(ctx, source, library.NewID(), sum.Proposed); err != nil {
+			return false, err
+		}
+	}
+	return st.AddToAlbum(ctx, sum.Album.ID, id)
+}
+
+// isDir reports whether path is a directory, through a link.
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// canonical is the absolute path abs, with no links in it, each of its
+// names as the directory it is in has it. Each name is the one its
+// directory lists, if it lists it; otherwise the name it lists of the same
+// directory, found by its identity (os.SameFile), not by comparing names:
+// which names a file system takes for one another -- letter case, Unicode
+// forms -- is its own business. A name not found either way, in a directory
+// that cannot be listed, say, is kept as it is.
+func canonical(abs string) string {
+	vol := filepath.VolumeName(abs)
+	out := vol + string(filepath.Separator)
+	for _, name := range strings.Split(abs[len(vol):], string(filepath.Separator)) {
+		if name != "" {
+			out = filepath.Join(out, listed(out, name))
+		}
+	}
+	return out
+}
+
+// listed is the name the directory dir lists for its entry name (canonical).
+func listed(dir, name string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return name
+	}
+	for _, e := range entries {
+		if e.Name() == name {
+			return name
+		}
+	}
+	want, err := os.Stat(filepath.Join(dir, name))
+	if err != nil {
+		return name
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(dir, e.Name())); err == nil && os.SameFile(want, info) {
+			return e.Name()
+		}
+	}
+	return name
+}
+
+// file imports the file at path, returning the photo's id. perr is why it
+// was not imported (Failed, NotPhoto); err is what stops the import.
+func file(ctx context.Context, st *store.Store, lib *library.Library, path string) (o Outcome, id string, perr, err error) {
 	b, perr := media.Read(path)
 	switch {
 	case errors.Is(perr, media.ErrNotPhoto):
-		return NotPhoto, false, perr, nil
+		return NotPhoto, "", perr, nil
 	case perr != nil:
-		return Failed, false, perr, nil
+		return Failed, "", perr, nil
 	}
 	sum := sha256.Sum256(b)
 	fileHash := hex.EncodeToString(sum[:])
-	id, err := st.PhotoOfFile(ctx, fileHash)
+	id, err = st.PhotoOfFile(ctx, fileHash)
 	switch {
 	case err == nil:
-		o = Known
+		return Known, id, nil, nil
 	case !errors.Is(err, store.ErrNotFound):
-		return 0, false, nil, err
-	default:
-		r, perr := media.ProcessBytes(ctx, b)
-		b = nil
-		switch {
-		case ctx.Err() != nil:
-			return 0, false, nil, ctx.Err()
-		case errors.Is(perr, media.ErrNotPhoto):
-			return NotPhoto, false, perr, nil
-		case perr != nil:
-			return Failed, false, perr, nil
-		}
-		if id, o, err = keep(ctx, st, lib, r, fileHash); err != nil {
-			return 0, false, nil, err
-		}
+		return 0, "", nil, err
 	}
-	added, err = st.AddToAlbum(ctx, albumID, id)
-	return o, added, nil, err
+	r, perr := media.ProcessBytes(ctx, b)
+	b = nil
+	switch {
+	case ctx.Err() != nil:
+		return 0, "", nil, ctx.Err()
+	case errors.Is(perr, media.ErrNotPhoto):
+		return NotPhoto, "", perr, nil
+	case perr != nil:
+		return Failed, "", perr, nil
+	}
+	id, o, err = keep(ctx, st, lib, r, fileHash)
+	return o, id, nil, err
 }
 
 // keep writes r's renditions and records the photo, unless a photo of the
@@ -207,32 +288,77 @@ func keep(ctx context.Context, st *store.Store, lib *library.Library, r *media.R
 
 // Title is the title proposed for an album imported from a folder named
 // name: the name, as text a title may be (store.CheckTitle) -- each run of
-// spaces and control characters one space, and no more than a title may
-// hold -- or "Untitled" if nothing is left of it. It is only proposed: the
-// album is unpublished until its title has been looked at, since a folder's
-// name can say more than its owner meant to show.
+// spaces (line and paragraph separators among them), control characters
+// and direction marks one space, and no more than a
+// title may hold, cut where a character ends (cut) -- or "Untitled" if
+// nothing is left of it to see. It is only proposed: the album is
+// unpublished until its title has been looked at, since a folder's name can
+// say more than its owner meant to show.
 func Title(name string) string {
-	name = strings.ToValidUTF8(name, "�")
-	var b strings.Builder
+	name = strings.ToValidUTF8(name, "\uFFFD")
+	var rs []rune
 	space := false
 	for _, r := range name {
 		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
 			space = true
 			continue
 		}
-		if space && b.Len() > 0 {
-			b.WriteByte(' ')
+		if space && len(rs) > 0 {
+			rs = append(rs, ' ')
 		}
 		space = false
-		b.WriteRune(r)
+		rs = append(rs, r)
 	}
-	t := b.String()
-	if utf8.RuneCountInString(t) > store.MaxTitle {
-		t = string([]rune(t)[:store.MaxTitle])
-		t = strings.TrimRightFunc(t, unicode.IsSpace)
-	}
-	if t == "" || t == "." || t == string(filepath.Separator) {
+	t := strings.TrimRightFunc(string(cut(rs, store.MaxTitle)), unicode.IsSpace)
+	if t == "." || t == string(filepath.Separator) || store.CheckTitle(t) != nil {
 		return "Untitled"
 	}
 	return t
 }
+
+// zwj is the zero-width joiner, which joins emoji into one.
+const zwj = '\u200d'
+
+// cut is rs cut to at most n runes, and short of that where a cut would
+// split what is seen as one character: never before a combining mark, a
+// joiner, a variation selector, an emoji's skin tone or tag, or a Hangul
+// syllable's vowel or final (as a Mac's file names hold them, decomposed);
+// never after a joiner; never between the two halves of a flag. Not the
+// whole of Unicode's rules for where characters end (UAX #29), which the
+// standard library has not, but each way a folder's name is likely to be
+// cut badly.
+func cut(rs []rune, n int) []rune {
+	if len(rs) <= n {
+		return rs
+	}
+	i := n
+	for i > 0 && !boundary(rs[:i], rs[i]) {
+		i--
+	}
+	return rs[:i]
+}
+
+// boundary reports whether a character ends between before and next.
+func boundary(before []rune, next rune) bool {
+	last := before[len(before)-1]
+	switch {
+	case unicode.In(next, unicode.Mn, unicode.Me, unicode.Mc), next == zwj, last == zwj,
+		'\U0001F3FB' <= next && next <= '\U0001F3FF', // skin tones
+		'\U000E0020' <= next && next <= '\U000E007F', // tags
+		'\u1160' <= next && next <= '\u11FF',         // Hangul vowels and finals
+		'\uD7B0' <= next && next <= '\uD7FF':
+		return false
+	case regional(last) && regional(next):
+		// Flags are pairs: next is the second half of one if an odd number
+		// of halves run up to it.
+		k := 0
+		for j := len(before) - 1; j >= 0 && regional(before[j]); j-- {
+			k++
+		}
+		return k%2 == 0
+	}
+	return true
+}
+
+// regional reports whether r is a regional indicator, half of a flag.
+func regional(r rune) bool { return '\U0001F1E6' <= r && r <= '\U0001F1FF' }

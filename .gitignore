@@ -2,6 +2,12 @@
 # with the metadata of each. Real photos never enter a commit, a fixture or a
 # doc -- tests build synthetic images instead.
 /data/
+# And its database wherever it is made: -data is relative to where shoebox
+# is run, and the database holds the paths of the folders imported, and will
+# hold where and when each photo was taken. (Its renditions are refused
+# below, as photos.)
+shoebox.db
+shoebox.db-*
 example_files/
 
 # Real photos kept beside the code for checking things by hand: where and
