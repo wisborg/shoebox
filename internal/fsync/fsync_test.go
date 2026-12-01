@@ -68,6 +68,9 @@ func TestMkdirAll(t *testing.T) {
 	if err := MkdirAll(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := MkdirAll("", 0o700); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("an empty path: %v", err)
+	}
 	file := filepath.Join(root, "f")
 	os.WriteFile(file, nil, 0o600)
 	if err := MkdirAll(filepath.Join(file, "x"), 0o700); err == nil {

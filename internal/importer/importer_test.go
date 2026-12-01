@@ -232,18 +232,19 @@ func TestFolderCannotSayItsAlbum(t *testing.T) {
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "notes.txt"), []byte("notes"))
 	sum, err := Folder(t.Context(), st, lib, dir, func(Step) { st.Close() })
-	if err == nil || !strings.Contains(err.Error(), "the album") || sum.Album.ID != "" {
+	if err == nil || !strings.Contains(err.Error(), "the album") || sum.Album.ID != "" || !sum.Unread {
 		t.Errorf("%+v, %v", sum, err)
 	}
 }
 
-// The album made, and then not to be looked at: not said as it was.
+// The album made, and then not to be looked at: not said as it was, but
+// by its id, which is all that is known.
 func TestFolderCannotSayItsAlbumMade(t *testing.T) {
 	st, lib, _ := setUp(t)
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "p.jpg"), photo(t, 21))
 	sum, err := Folder(t.Context(), st, lib, dir, func(Step) { st.Close() })
-	if err == nil || !strings.Contains(err.Error(), "the album") || sum.Album.ID != "" || !sum.Made {
+	if err == nil || !strings.Contains(err.Error(), "the album") || sum.Album.ID == "" || sum.Album.Title != "" || !sum.Unread || !sum.Made {
 		t.Errorf("%+v, %v", sum, err)
 	}
 }

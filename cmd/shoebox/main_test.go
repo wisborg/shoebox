@@ -29,14 +29,15 @@ func shoebox(t *testing.T, args ...string) (string, string, error) {
 }
 
 // suggested are the commands an import's report suggests, each as the
-// arguments a shell gives shoebox when it is run as printed.
+// arguments a shell gives shoebox when it is run as printed; nil where
+// there is no POSIX shell to run them, or they are PowerShell's (Windows).
 func suggested(t *testing.T, out string) [][]string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		t.Skip("the commands suggested are PowerShell's here")
+		return nil
 	}
 	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no POSIX shell to run the commands suggested:", err)
+		return nil
 	}
 	var cmds [][]string
 	for line := range strings.Lines(out) {
@@ -84,23 +85,34 @@ func TestImportThenPublish(t *testing.T) {
 	if info, err := os.Stat(data); err != nil || info.Mode().Perm() != 0o700 {
 		t.Errorf("data directory: %v, %v", info, err)
 	}
+	// The photo's files where the plan says: data/media/ab/cd/<id>/.
+	if dirs, _ := filepath.Glob(filepath.Join(data, "media", "[a-z2-7][a-z2-7]", "[a-z2-7][a-z2-7]", "*")); len(dirs) != 1 {
+		t.Errorf("photo directories in media/: %v", dirs)
+	}
 	// The commands it suggests, run as printed, do what they say: with the
 	// title and the data directory as they are.
-	cmds := suggested(t, out)
-	if len(cmds) != 2 {
-		t.Fatalf("suggested %q", cmds)
+	m := regexp.MustCompile(`-publish ([a-z2-7]{26})\n`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no -publish command in %q", out)
 	}
-	id := cmds[1][len(cmds[1])-1]
-	if want := []string{"album", "-data", data, "-title", "Bob's $HOME", id}; !slices.Equal(cmds[0], want) {
-		t.Errorf("suggested %q, want %q", cmds[0], want)
-	}
-	if want := []string{"album", "-data", data, "-publish", id}; !slices.Equal(cmds[1], want) {
-		t.Errorf("suggested %q, want %q", cmds[1], want)
-	}
-	for _, cmd := range cmds {
-		if _, _, err := shoebox(t, cmd...); err != nil {
-			t.Fatalf("%q: %v", cmd, err)
+	id := m[1]
+	if cmds := suggested(t, out); cmds != nil {
+		if len(cmds) != 2 {
+			t.Fatalf("suggested %q", cmds)
 		}
+		if want := []string{"album", "-data", data, "-title", "Bob's $HOME", id}; !slices.Equal(cmds[0], want) {
+			t.Errorf("suggested %q, want %q", cmds[0], want)
+		}
+		if want := []string{"album", "-data", data, "-publish", id}; !slices.Equal(cmds[1], want) {
+			t.Errorf("suggested %q, want %q", cmds[1], want)
+		}
+		for _, cmd := range cmds {
+			if _, _, err := shoebox(t, cmd...); err != nil {
+				t.Fatalf("%q: %v", cmd, err)
+			}
+		}
+	} else if _, _, err := shoebox(t, "album", "-data", data, "-publish", id); err != nil {
+		t.Fatal(err)
 	}
 
 	if out, _, err = shoebox(t, "album", "-data", data, "-title", "Holiday", "-unpublish", id); err != nil {
@@ -262,6 +274,8 @@ func TestExit(t *testing.T) {
 		{errFlags, 2, ""},
 		// A file's name in an error is printed as the progress prints it.
 		{fmt.Errorf("x\x1b]0;owned\x07\r\u202e.jpg: %w", context.Canceled), 1, "shoebox: x\\x1b]0;owned\\a\\r\\u202e.jpg: context canceled\n"},
+		// Several errors, joined: a line each.
+		{errors.Join(errors.New("a.jpg: context canceled"), errors.New("the album: closed")), 1, "shoebox: a.jpg: context canceled\nshoebox: the album: closed\n"},
 	} {
 		var b bytes.Buffer
 		if got := exit(&b, c.err); got != c.status || b.String() != c.said {
@@ -294,5 +308,72 @@ func TestReportOnWindows(t *testing.T) {
 	report(&b, sum, "data", "darwin")
 	if !strings.Contains(b.String(), "The album is unpublished.\n  shoebox album -publish abc\n") {
 		t.Errorf("%q", b.String())
+	}
+}
+
+func TestPrintable(t *testing.T) {
+	for in, want := range map[string]string{
+		"Caf\u00e9.jpg": "Caf\u00e9.jpg",
+		"\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e":                    "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e",                    // joiners shown
+		"\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F": "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F", // England's flag
+		"IMG_\u200b1.jpg": `IMG_\u200b1.jpg`,
+		"a\u00adb":        `a\u00adb`,
+		"a\u2028b":        `a\u2028b`,
+		"a\x1b[2Jb\r":     `a\x1b[2Jb\r`,
+		"a\xffb\xfe":      `a\xffb\xfe`,
+		"a\ufffdb":        "a\ufffdb", // the character itself, which is shown
+	} {
+		if got := printable(in); got != want {
+			t.Errorf("printable(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// -data "" is no directory, not the current one.
+func TestNoDataDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	folder := t.TempDir()
+	for _, args := range [][]string{{"import", "-data", "", folder}, {"albums", "-data", ""}} {
+		if _, _, err := shoebox(t, args...); err == nil || !strings.Contains(err.Error(), "-data names no directory") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	if entries, _ := os.ReadDir("."); len(entries) != 0 {
+		t.Errorf("made here: %v", entries)
+	}
+}
+
+// The commands that read and change albums make nothing in media/.
+func TestAlbumsLeaveTheLibraryBe(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	folder := t.TempDir()
+	var b bytes.Buffer
+	jpeg.Encode(&b, image.NewGray(image.Rect(0, 0, 8, 8)), nil)
+	os.WriteFile(filepath.Join(folder, "p.jpg"), b.Bytes(), 0o600)
+	if _, _, err := shoebox(t, "import", "-data", data, folder); err != nil {
+		t.Fatal(err)
+	}
+	os.RemoveAll(filepath.Join(data, "media"))
+	if _, _, err := shoebox(t, "albums", "-data", data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(data, "media")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("media/: %v", err)
+	}
+}
+
+func TestReportUnread(t *testing.T) {
+	for _, c := range []struct {
+		sum  importer.Summary
+		want string
+	}{
+		{importer.Summary{Unread: true}, "Whether the folder has an album could not be read.\n"},
+		{importer.Summary{Unread: true, Album: store.Album{ID: "abc"}, Added: 2, Counts: [4]int{importer.New: 2}}, "2 added to the album abc, which could not be read since.\n"},
+	} {
+		var b bytes.Buffer
+		report(&b, c.sum, "data", "darwin")
+		if !strings.HasSuffix(b.String(), c.want) || strings.Contains(b.String(), "no album was made") {
+			t.Errorf("%q, want ...%q", b.String(), c.want)
+		}
 	}
 }

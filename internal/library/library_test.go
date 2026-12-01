@@ -7,9 +7,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wisborg/shoebox/internal/media"
 )
@@ -134,6 +134,7 @@ func TestPutFailsToSync(t *testing.T) {
 		func(id string) string { return path.Join(tmp, id) },
 		func(id string) string { return path.Join(id[:2], id[2:4]) },
 		func(id string) string { return id[:2] },
+		func(string) string { return tmp },
 		func(string) string { return "." },
 	} {
 		l, dir := open(t)
@@ -150,34 +151,53 @@ func TestPutFailsToSync(t *testing.T) {
 		if entries, _ := os.ReadDir(filepath.Join(dir, id[:2], id[2:4])); len(entries) != 0 {
 			t.Errorf("%s: left %v", failing(id), entries)
 		}
-		if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 0 {
+		if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) > 1 || len(entries) == 1 && entries[0].Name() != lockName {
 			t.Errorf("%s: left in %s: %v", failing(id), tmp, entries)
 		}
 	}
 }
 
-// What a Put stopped part-way left is removed by the next Open, once it is
-// old enough not to be another's Put under way.
+// What a Put stopped part-way left is removed by the next Open, but only
+// when no other has the library open: another's may be a Put under way.
 func TestOpenSweeps(t *testing.T) {
-	l, dir := open(t)
-	l.Close()
-	old, recent := filepath.Join(dir, tmp, NewID()), filepath.Join(dir, tmp, NewID())
-	for _, d := range []string{old, recent} {
-		os.MkdirAll(d, 0o700)
-		os.WriteFile(filepath.Join(d, "320.jpg"), []byte("x"), 0o600)
+	if runtime.GOOS == "windows" {
+		t.Skip("no locks, so nothing swept")
 	}
-	when := time.Now().Add(-stale - time.Minute)
-	os.Chtimes(old, when, when)
-	l, err := Open(dir)
+	first, dir := open(t)
+	underWay := filepath.Join(dir, tmp, NewID())
+	os.MkdirAll(underWay, 0o700)
+	os.WriteFile(filepath.Join(underWay, "320.jpg"), []byte("x"), 0o600)
+	second, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.Close()
-	if _, err := os.Stat(old); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("old: %v", err)
+	if _, err := os.Stat(underWay); err != nil {
+		t.Fatalf("another's Put under way was swept: %v", err)
 	}
-	if _, err := os.Stat(recent); err != nil {
-		t.Errorf("recent: %v", err)
+	second.Close()
+	first.Close()
+	// Now no one has it open: what is left is no one's.
+	third, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer third.Close()
+	if _, err := os.Stat(underWay); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("left: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 1 || entries[0].Name() != lockName {
+		t.Errorf("in %s: %v", tmp, entries)
+	}
+	// And the third, open, keeps a fourth from sweeping.
+	again := filepath.Join(dir, tmp, NewID())
+	os.MkdirAll(again, 0o700)
+	fourth, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fourth.Close()
+	if _, err := os.Stat(again); err != nil {
+		t.Errorf("swept while open: %v", err)
 	}
 }
 

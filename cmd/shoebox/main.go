@@ -69,8 +69,10 @@ func exit(stderr io.Writer, err error) int {
 		return 2
 	}
 	// An error can carry a file's name, or a title typed: printed as the
-	// progress is.
-	fmt.Fprintln(stderr, printable("shoebox: "+err.Error()))
+	// progress is, a line at a time (errors.Join's are several).
+	for line := range strings.Lines(err.Error()) {
+		fmt.Fprintln(stderr, printable("shoebox: "+strings.TrimSuffix(line, "\n")))
+	}
 	return 1
 }
 
@@ -136,30 +138,25 @@ func parse(fs *flag.FlagSet, args []string, n int) error {
 	return nil
 }
 
-// open opens the data directory dir's database and library. create: making
-// them if they are not there, the directory readable by its owner alone;
-// otherwise a directory that is not there is refused, so that a mistyped
-// -data is not taken for an empty Shoebox.
-func open(ctx context.Context, dir string, create bool) (*store.Store, *library.Library, error) {
+// openStore opens the data directory dir's database. create: making the
+// directory if it is not there, readable by its owner alone; otherwise one
+// that is not there is refused, so that a mistyped -data is not taken for
+// an empty Shoebox.
+func openStore(ctx context.Context, dir string, create bool) (*store.Store, error) {
+	if dir == "" {
+		// Else, filepath.Join's, the current directory.
+		return nil, errors.New("-data names no directory")
+	}
 	if create {
 		// Synced into what holds it, as the database and media/ are into it:
 		// else a power cut could lose the whole of a first import.
 		if err := fsync.MkdirAll(dir, 0o700); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	} else if _, err := os.Stat(filepath.Join(dir, "shoebox.db")); err != nil {
-		return nil, nil, fmt.Errorf("no Shoebox in %s (import a folder into it first): %w", dir, err)
+		return nil, fmt.Errorf("no Shoebox in %s (import a folder into it first): %w", dir, err)
 	}
-	st, err := store.Open(ctx, filepath.Join(dir, "shoebox.db"))
-	if err != nil {
-		return nil, nil, err
-	}
-	lib, err := library.Open(filepath.Join(dir, "media"))
-	if err != nil {
-		st.Close()
-		return nil, nil, err
-	}
-	return st, lib, nil
+	return store.Open(ctx, filepath.Join(dir, "shoebox.db"))
 }
 
 func runImport(ctx context.Context, data, folder string, stdout, stderr io.Writer) error {
@@ -168,11 +165,17 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 	if err := readable(folder); err != nil {
 		return err
 	}
-	st, lib, err := open(ctx, data, true)
+	st, err := openStore(ctx, data, true)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
+	// The library only here: the commands that read and change albums
+	// neither need it nor make it.
+	lib, err := library.Open(filepath.Join(data, "media"))
+	if err != nil {
+		return err
+	}
 	defer lib.Close()
 	start := time.Now()
 	sum, err := importer.Folder(ctx, st, lib, folder, func(s importer.Step) {
@@ -195,17 +198,18 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 // cannot: it is not there, is not a folder, or cannot be listed (opening it
 // to read is refused then).
 func readable(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if info, err := f.Stat(); err != nil {
+	// Looked at before it is opened: opening a named pipe waits for a
+	// writer, and a device's opening can do what the device does.
+	if info, err := os.Stat(dir); err != nil {
 		return err
 	} else if !info.IsDir() {
 		return fmt.Errorf("%s: not a folder", dir)
 	}
-	return nil
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // report says what an import did, whether or not it finished, and what is
@@ -219,11 +223,18 @@ func report(w io.Writer, sum importer.Summary, data, goos string) {
 	if sum.Folders > 0 {
 		fmt.Fprintf(w, "%d folders inside it were passed over: albums within albums come later.\n", sum.Folders)
 	}
-	if sum.Album.ID == "" {
+	quote := quoter(goos)
+	switch {
+	case sum.Unread && sum.Album.ID == "":
+		fmt.Fprintln(w, "Whether the folder has an album could not be read.")
+		return
+	case sum.Unread:
+		fmt.Fprintf(w, "%d added to the album %s, which could not be read since.\n", sum.Added, sum.Album.ID)
+		return
+	case sum.Album.ID == "":
 		fmt.Fprintln(w, "No photo was imported, so no album was made.")
 		return
 	}
-	quote := quoter(goos)
 	if sum.Album.Published {
 		// Its photos are shown as they are added: say so, as those added
 		// are seen by anyone now.
@@ -255,41 +266,49 @@ func report(w io.Writer, sum importer.Summary, data, goos string) {
 }
 
 // printable is s with each character a terminal would act on rather than
-// show -- escapes, carriage returns, a file name's newlines -- written as
-// Go writes it in a string (\x1b, \r, \n), so that a file's name cannot
-// move the cursor, retitle the window, or pass for other lines.
+// show, or shows as nothing (notShown) -- escapes, carriage returns, a file
+// name's newlines, U+200B -- written as Go writes it in a string (\x1b,
+// \r, \n, \u200b), and each byte that is not UTF-8 as \x and its value:
+// so that a file's name cannot move the cursor, retitle the window, pass
+// for other lines, or look like another's.
 func printable(s string) string {
-	if !strings.ContainsFunc(s, notShown) {
-		return s
-	}
 	var b strings.Builder
-	for _, r := range s {
-		if notShown(r) {
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && n == 1:
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+		case notShown(r):
 			q := strconv.QuoteRune(r)
 			b.WriteString(q[1 : len(q)-1])
-		} else {
-			b.WriteRune(r)
+		default:
+			b.WriteString(s[i : i+n])
 		}
+		i += n
 	}
 	return b.String()
 }
 
-// notShown reports whether a terminal would act on r rather than show it:
-// control characters, line and paragraph separators, the marks that turn
-// the direction text is shown in, and bytes that are not UTF-8. Not every
-// character of format: the joiners in an emoji, or in a Persian name, are
-// shown as what they join.
+// notShown reports whether a terminal would act on r rather than show it,
+// or show nothing of it: control characters, line and paragraph
+// separators, and characters of format (Cf), among them the marks that
+// turn the direction text is shown in. But not the joiners, which an
+// emoji's parts, or a Persian name's letters, are shown joined by, nor
+// the tags in a flag (that of England, say).
 func notShown(r rune) bool {
-	return r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Bidi_Control)
+	switch {
+	case r == '\u200c', r == '\u200d', '\U000E0020' <= r && r <= '\U000E007F':
+		return false
+	}
+	return unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf)
 }
 
 func runAlbums(ctx context.Context, data string, stdout io.Writer) error {
-	st, lib, err := open(ctx, data, false)
+	st, err := openStore(ctx, data, false)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	defer lib.Close()
 	albums, err := st.Albums(ctx)
 	if err != nil {
 		return err
@@ -307,12 +326,11 @@ func runAlbums(ctx context.Context, data string, stdout io.Writer) error {
 }
 
 func runAlbum(ctx context.Context, data, id string, titled bool, title string, publish, unpublish bool, stdout io.Writer) error {
-	st, lib, err := open(ctx, data, false)
+	st, err := openStore(ctx, data, false)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	defer lib.Close()
 	if titled {
 		if err := st.SetTitle(ctx, id, title); err != nil {
 			return fmt.Errorf("album %s: %w", id, err)

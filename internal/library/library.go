@@ -15,7 +15,6 @@ import (
 	"os"
 	"path"
 	"strings"
-	"time"
 
 	"github.com/wisborg/shoebox/internal/fsync"
 	"github.com/wisborg/shoebox/internal/media"
@@ -24,22 +23,24 @@ import (
 // Library is the media directory, open.
 type Library struct {
 	root *os.Root
+	// lock is media/.tmp/.lock, on which an open library holds a shared
+	// lock while it is open (sweep); nil where it cannot be had.
+	lock *os.File
 }
 
 // tmp is the directory, in media/, that a photo's renditions are written
 // into before they are put in place (Put). A dot begins it, as no id does.
 const tmp = ".tmp"
 
-// stale is how old what is left in tmp is before Open removes it: far
-// longer than any Put takes, so that it is never another import's that is
-// under way.
-const stale = time.Hour
+// lockName is the file in tmp each open library locks (sweep).
+const lockName = ".lock"
 
 // Open opens the media directory dir, making it if it is not there:
 // readable by its owner alone, as the photos in it are not all published,
 // and synced into the directory it is in, as the photos' own directories
-// are into it (Put). What a Put stopped part-way left in media/.tmp/ more
-// than an hour ago -- renditions of a photo no row names -- is removed.
+// are into it (Put). If no other Shoebox has it open, what a Put stopped
+// part-way left in media/.tmp/ -- renditions of a photo no row names -- is
+// removed (sweep).
 func Open(dir string) (*Library, error) {
 	if err := fsync.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -49,40 +50,57 @@ func Open(dir string) (*Library, error) {
 		return nil, err
 	}
 	l := &Library{root: root}
-	if err := l.sweep(time.Now().Add(-stale)); err != nil {
+	if err := root.MkdirAll(tmp, 0o700); err != nil {
 		root.Close()
 		return nil, err
 	}
+	l.sweep()
 	return l, nil
 }
 
-// sweep makes media/.tmp/, and removes what is in it from before cutoff.
-func (l *Library) sweep(cutoff time.Time) error {
-	if err := l.root.MkdirAll(tmp, 0o700); err != nil {
-		return err
-	}
-	entries, err := fs.ReadDir(l.root.FS(), tmp)
+// sweep removes what is in media/.tmp/ if no other Shoebox has the library
+// open, and leaves this one holding a shared lock on media/.tmp/.lock for
+// as long as it is open, so that no other's sweep removes what its Puts
+// are writing. Whether another has it open is known by the lock alone --
+// one that can be had exclusively is held by no one -- not by how old
+// what is there is: a clock can be wrong, or jump, and a network file
+// system's times are its server's. Rejected: sweeping only what is an hour
+// old, which a clock an hour wrong would sweep from under a Put.
+//
+// Best effort: where a lock cannot be had (Windows; a file system without
+// locks), nothing is swept; what cannot be removed is left. Neither stops
+// the library being used: what is left in media/.tmp/ is never served.
+func (l *Library) sweep() {
+	f, err := l.root.OpenFile(path.Join(tmp, lockName), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
-		return err
+		return
 	}
-	for _, e := range entries {
-		info, err := e.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			continue // removed meanwhile, by another
-		} else if err != nil {
-			return err
-		}
-		if info.ModTime().Before(cutoff) {
-			if err := l.root.RemoveAll(path.Join(tmp, e.Name())); err != nil {
-				return err
+	if lockFile(f, true, true) == nil {
+		if entries, err := fs.ReadDir(l.root.FS(), tmp); err == nil {
+			for _, e := range entries {
+				if e.Name() != lockName {
+					l.root.RemoveAll(path.Join(tmp, e.Name()))
+				}
 			}
 		}
 	}
-	return nil
+	// Shared, from exclusive or from nothing: it waits only on another's
+	// sweep.
+	if lockFile(f, false, false) != nil {
+		f.Close()
+		return
+	}
+	l.lock = f
 }
 
-// Close closes the directory.
-func (l *Library) Close() error { return l.root.Close() }
+// Close closes the directory, and lets go of its lock.
+func (l *Library) Close() error {
+	var err error
+	if l.lock != nil {
+		err = l.lock.Close()
+	}
+	return errors.Join(err, l.root.Close())
+}
 
 // NewID is a new photo's or album's id: 128 random bits, in lower-case
 // base32, 26 characters.
@@ -153,6 +171,13 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 		return err
 	}
 	renamed = true
+	// The rename takes the directory out of media/.tmp/ as well as putting
+	// it in place: else, after a power cut, a file system that does not
+	// write a rename as one could still list it there, for the next sweep
+	// to remove.
+	if err := syncDir(l.root, tmp); err != nil {
+		return err
+	}
 	// And the directories above, up to media/, as either may have been made
 	// for this photo.
 	for d := path.Dir(final); ; d = path.Dir(d) {

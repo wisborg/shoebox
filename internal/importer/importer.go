@@ -72,8 +72,12 @@ type Step struct {
 type Summary struct {
 	// Album is the folder's album, as it is after the import, or none (ID
 	// "") if it has none: no album is made of a folder until a photo is
-	// found in it.
+	// found in it. Unless Unread.
 	Album store.Album
+	// Unread is an album that could not be read as the import ended (the
+	// error says why): Album has only its ID, if this import put a photo in
+	// it, or nothing, if whether the folder has one is not known.
+	Unread bool
 	// Made is whether the album was made now, not found from an import of
 	// the folder before.
 	Made bool
@@ -145,7 +149,7 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		}
 		if aerr != nil {
 			// Unknown: not said to be none, nor as it was.
-			sum.Album = store.Album{}
+			sum.Album, sum.Unread = store.Album{ID: sum.Album.ID}, true
 			err = errors.Join(err, fmt.Errorf("the album: %w", aerr))
 			return
 		}

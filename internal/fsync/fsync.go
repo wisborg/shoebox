@@ -65,9 +65,18 @@ func Unsupported(err error) bool {
 // MkdirAll makes the directory path and any above it that are not there,
 // as os.MkdirAll does, and syncs each it makes into the directory that
 // holds it; and path into its parent even if it was there, as whatever
-// made it may have been stopped before it synced it.
+// made it may have been stopped before it synced it. Its parent is the
+// directory that holds it, found from its absolute path with its links
+// followed: not "." for ".", nor a link's directory for a link.
 func MkdirAll(path string, perm os.FileMode) error {
-	path = filepath.Clean(path)
+	if path == "" {
+		// As os.MkdirAll has it; filepath.Abs would take it for ".".
+		return &fs.PathError{Op: "mkdir", Path: path, Err: syscall.ENOENT}
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
 	// The levels that are not there, deepest first.
 	var missing []string
 	for p := path; ; p = filepath.Dir(p) {
@@ -83,7 +92,11 @@ func MkdirAll(path string, perm os.FileMode) error {
 		return err
 	}
 	if len(missing) == 0 {
-		missing = []string{path}
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		missing = []string{real}
 	}
 	for _, p := range missing {
 		if err := Dir(filepath.Dir(p)); err != nil {
