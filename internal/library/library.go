@@ -30,8 +30,13 @@ type Library struct {
 // into before they are put in place (Put). A dot begins it, as no id does.
 const tmp = ".tmp"
 
-// stale is how old what is left in media/.tmp/ is before Open removes it.
+// stale is how old what is left in media/.tmp/ is before Open removes it,
+// or how far ahead of now it is dated.
 const stale = 24 * time.Hour
+
+// gone begins the name an entry of media/.tmp/ is given as a sweep claims
+// it (removeStale).
+const gone = ".gone-"
 
 // Open opens the media directory dir, making it if it is not there:
 // readable by its owner alone, as the photos in it are not all published,
@@ -39,18 +44,22 @@ const stale = 24 * time.Hour
 // are into it (Put). What a Put stopped part-way left in media/.tmp/ a day
 // ago or more -- renditions of a photo no row names -- is removed.
 //
-// By its age alone. A Put takes seconds, so one under way, in this process
-// or another, is young, unless the clock that judges it is a day ahead of
-// the one that dated it (a file's time is its file system's: on a network
-// share, the server's); a clock behind finds what is left younger than it
-// is, and keeps it. Rejected, after trying it: a lock each open library
-// holds, swept only by one that can have it alone. Locks are not shared by
-// every Shoebox that may open a library (Windows takes none; some mounts
-// keep theirs to one machine), and on Linux NFS a lock is the process's, let
-// go of by closing any file of it: making them safe took a registry of the
-// process's locks, waits that must end, and a retry for each way a wait
-// could end, each bringing a way to fail of its own -- all to guard against
-// a clock a day wrong.
+// By its age alone: a day from now, either way. A Put is short -- the
+// renditions are made, in memory, before it begins, and it only writes them
+// -- so one under way is young, unless the clock that dated it and the one
+// that judges it are a day apart: a share's server and its client, or a
+// Pi's clock, restored at boot from when it last shut down, put right by
+// the network in the milliseconds the Put takes. Should that happen, the
+// sweep claims what it removes by renaming it first (removeStale), so the
+// Put fails, and is said to, rather than putting part of a photo in place.
+// Rejected, after trying it: a lock each open library holds, swept only by
+// one that can have it alone. Locks are not shared by every Shoebox that
+// may open a library (Windows takes none; some mounts keep theirs to one
+// machine), and on Linux NFS a lock is the process's, let go of by closing
+// any file of it: making them safe took a registry of the process's locks,
+// waits that must end, and a retry for each way a wait could end, each
+// bringing a way to fail of its own -- all to guard against clocks a day
+// apart.
 func Open(dir string) (l *Library, err error) {
 	if err := fsync.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -70,22 +79,56 @@ func Open(dir string) (l *Library, err error) {
 		return nil, err
 	}
 	l = &Library{root: root}
-	l.removeStale(time.Now().Add(-stale))
+	l.removeStale(time.Now())
 	done = true
 	return l, nil
 }
 
-// removeStale removes what is in media/.tmp/ from before cutoff: best
-// effort, as what is left there is never served.
-func (l *Library) removeStale(cutoff time.Time) {
+// removeStale removes what is in media/.tmp/ dated a day or more from now,
+// either way: best effort, as what is left there is never served.
+//
+// Each is claimed before it is removed: renamed, in media/.tmp/, to a name
+// of its own (gone), and only then removed, as RemoveAll is not one step --
+// it lists, unlinks, then removes -- and a Put writing into what it removes
+// could rename what is left of it into place, and say it was done. Claimed,
+// it is no longer where the Put writes: the Put's next write, or its
+// rename, fails. One claimed and not all removed (a sweep stopped part-way)
+// is removed by the next, whatever its age.
+//
+// An entry named as a photo whose directory is there is only unlinked,
+// never emptied: on a file system whose renames are not one step (FAT, on
+// a card or a stick), a power cut can leave both names on one directory,
+// and emptying it through the one would empty the photo's.
+func (l *Library) removeStale(now time.Time) {
 	entries, err := fs.ReadDir(l.root.FS(), tmp)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
-			l.root.RemoveAll(path.Join(tmp, e.Name()))
+		name := e.Name()
+		p := path.Join(tmp, name)
+		if strings.HasPrefix(name, gone) {
+			l.root.RemoveAll(p)
+			continue
 		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if age := now.Sub(info.ModTime()); -stale < age && age < stale {
+			continue
+		}
+		if checkID(name) == nil {
+			if _, err := l.root.Stat(dir(name)); err == nil {
+				l.root.Remove(p)
+				continue
+			}
+		}
+		claimed := path.Join(tmp, gone+NewID())
+		if l.root.Rename(p, claimed) != nil {
+			continue // another's, or put in place meanwhile
+		}
+		l.root.RemoveAll(claimed)
 	}
 }
 

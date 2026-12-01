@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -182,34 +183,91 @@ func TestOpenSweeps(t *testing.T) {
 	first, dir := open(t)
 	first.Close()
 	old, recent, ahead := left(t, dir, stale+time.Minute), left(t, dir, stale-time.Minute), left(t, dir, -time.Hour)
-	hours := left(t, dir, 2*time.Hour) // far past a Put, but not a day: a clock hours out keeps it
+	hours := left(t, dir, 2*time.Hour)               // far past a Put, but not a day: a clock hours out keeps it
+	farAhead := left(t, dir, -stale-time.Minute)     // dated a day ahead: a clock set wrong once
+	claimed := filepath.Join(dir, tmp, gone+NewID()) // a sweep's, stopped part-way
+	os.MkdirAll(claimed, 0o700)
 	l, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	l.Close()
-	if there(t, old) || !there(t, recent) || !there(t, ahead) || !there(t, hours) {
-		t.Errorf("old there: %v, recent there: %v, ahead there: %v", there(t, old), there(t, recent), there(t, ahead))
+	if there(t, old) || !there(t, recent) || !there(t, ahead) || !there(t, hours) || there(t, farAhead) || there(t, claimed) {
+		t.Errorf("there: old %v, recent %v, ahead %v, hours %v, far ahead %v, claimed %v",
+			there(t, old), there(t, recent), there(t, ahead), there(t, hours), there(t, farAhead), there(t, claimed))
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 3 {
+		t.Errorf("left in %s: %v", tmp, entries)
+	}
+}
+
+// An entry named as a photo whose directory is there -- as a rename not
+// made as one step can leave it, on FAT -- is only unlinked, never emptied:
+// what is in it is the photo's.
+func TestOpenSweepsNoPhotosFiles(t *testing.T) {
+	first, dir := open(t)
+	first.Close()
+	stale1 := left(t, dir, 2*stale)
+	id := filepath.Base(stale1)
+	photoDir := filepath.Join(dir, id[:2], id[2:4], id)
+	os.MkdirAll(photoDir, 0o700)
+	os.WriteFile(filepath.Join(photoDir, "320.jpg"), []byte("photo"), 0o600)
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if !there(t, filepath.Join(stale1, "320.jpg")) || !there(t, filepath.Join(photoDir, "320.jpg")) {
+		t.Error("emptied what bears a photo's name")
+	}
+}
+
+// A sweep that judges a Put under way stale (clocks a day apart) makes the
+// Put fail, rather than put what is left of it in place.
+func TestPutSweptFromUnder(t *testing.T) {
+	defer func(f func(*os.Root, string) error) { syncDir = f }(syncDir)
+	l, dir := open(t)
+	id := NewID()
+	syncDir = func(root *os.Root, name string) error {
+		if name == path.Join(tmp, id) {
+			// Before the rename: another's sweep, its clock two days on.
+			l.removeStale(time.Now().Add(2 * stale))
+		}
+		return nil
+	}
+	rs := []media.Rendition{{Width: 320, Height: 240, JPEG: []byte("a")}, {Width: 640, Height: 480, JPEG: []byte("b")}}
+	if err := l.Put(id, rs); err == nil {
+		t.Fatal("Put said it was done")
+	}
+	if there(t, filepath.Join(dir, id[:2], id[2:4], id)) {
+		t.Error("part of a photo put in place")
 	}
 }
 
 // What cannot be removed is left, and the library opens all the same.
 func TestOpenSweepsWhatItCan(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root removes anything")
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("root removes anything; Windows's modes do not keep a file in a directory")
 	}
 	first, dir := open(t)
 	first.Close()
 	stuck := left(t, dir, 2*stale)
 	os.Chmod(stuck, 0o500) // its file cannot be removed from it
-	t.Cleanup(func() { os.Chmod(stuck, 0o700) })
+	t.Cleanup(func() {
+		matches, _ := filepath.Glob(filepath.Join(dir, tmp, "*"))
+		for _, m := range matches {
+			os.Chmod(m, 0o700)
+		}
+	})
 	l, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	l.Close()
-	if !there(t, stuck) {
-		t.Error("removed what could not be")
+	// Claimed, and what is in it left, under its claimed name.
+	left, _ := filepath.Glob(filepath.Join(dir, tmp, gone+"*", "320.jpg"))
+	if there(t, stuck) || len(left) != 1 {
+		t.Errorf("stuck there: %v, left claimed: %v", there(t, stuck), left)
 	}
 }
 
@@ -231,5 +289,3 @@ func TestOpenMakes(t *testing.T) {
 	}
 	l.Close()
 }
-
-// Opened at once from several goroutines: one lock, shared, let go of with
