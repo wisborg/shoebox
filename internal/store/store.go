@@ -57,8 +57,6 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// Created by us, readable by its owner alone, as it will hold where and
 	// when each photo was taken: SQLite would create it by the umask, and
 	// gives its WAL and shared-memory files the database's own mode.
-	_, err = os.Stat(abs)
-	made := errors.Is(err, fs.ErrNotExist)
 	f, err := os.OpenFile(abs, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
@@ -66,13 +64,12 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	// Made, it is synced into its directory, so that it is there after a
-	// power cut: SQLite syncs what it writes to the file, not the file's
-	// name in its directory.
-	if made {
-		if err := fsync.Dir(filepath.Dir(abs)); err != nil {
-			return nil, err
-		}
+	// It is synced into its directory, so that it is there after a power
+	// cut: SQLite syncs what it writes to the file, not the file's name in
+	// its directory. On every open, not only the one that made it, which
+	// may have been stopped before it could.
+	if err := fsync.Dir(filepath.Dir(abs)); err != nil {
+		return nil, err
 	}
 	// A file: URI, so that a ? or # in the path is escaped, not taken for
 	// the start of the options. Not journal_mode, which is set once, below. busy_timeout before anything else, so a
@@ -290,23 +287,21 @@ type Album struct {
 // id id and the title title, unpublished; made reports whether it was made
 // now. All in one transaction, so that no album is made without a photo in
 // it. An album found keeps its own title: one given it since its first
-// import is not undone by the next. The album is returned as it is after.
-func (s *Store) AddToFolder(ctx context.Context, source, id, title, photoID string) (a Album, made, added bool, err error) {
+// import is not undone by the next. It returns the album's id: not the
+// album, whose count of photos (Album) costs a look at each, once a photo.
+func (s *Store) AddToFolder(ctx context.Context, source, id, title, photoID string) (albumID string, made, added bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return Album{}, false, false, err
+		return "", false, false, err
 	}
 	defer tx.Rollback()
-	if a, made, err = albumFor(ctx, tx, source, id, title); err != nil {
-		return Album{}, false, false, err
+	if albumID, made, err = albumFor(ctx, tx, source, id, title); err != nil {
+		return "", false, false, err
 	}
-	if added, err = addTo(ctx, tx, a.ID, photoID); err != nil {
-		return Album{}, false, false, err
+	if added, err = addTo(ctx, tx, albumID, photoID); err != nil {
+		return "", false, false, err
 	}
-	if a, err = album(ctx, tx, `a.id = ?`, a.ID); err != nil {
-		return Album{}, false, false, err
-	}
-	return a, made, added, tx.Commit()
+	return albumID, made, added, tx.Commit()
 }
 
 // AlbumOf returns the album imported from the folder source, or ErrNotFound.
@@ -314,23 +309,24 @@ func (s *Store) AlbumOf(ctx context.Context, source string) (Album, error) {
 	return album(ctx, s.db, `a.source = ?`, source)
 }
 
-// albumFor returns the album imported from the folder source, in the
-// transaction tx, making it if there is none (AddToFolder); made reports
+// albumFor returns the id of the album imported from the folder source, in
+// the transaction tx, making it if there is none (AddToFolder); made reports
 // whether it was made now.
-func albumFor(ctx context.Context, tx *sql.Tx, source, id, title string) (Album, bool, error) {
+func albumFor(ctx context.Context, tx *sql.Tx, source, id, title string) (string, bool, error) {
 	if err := CheckTitle(title); err != nil {
-		return Album{}, false, err
+		return "", false, err
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO albums (id, title, source) VALUES (?, ?, ?) ON CONFLICT (source) DO NOTHING`, id, title, source)
 	if err != nil {
-		return Album{}, false, err
+		return "", false, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return Album{}, false, err
+		return "", false, err
 	}
-	a, err := album(ctx, tx, `a.source = ?`, source)
-	return a, n == 1, err
+	var albumID string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM albums WHERE source = ?`, source).Scan(&albumID)
+	return albumID, n == 1, err
 }
 
 // querier is what a transaction and the database both do.

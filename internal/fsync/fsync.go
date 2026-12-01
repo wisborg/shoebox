@@ -5,7 +5,9 @@ package fsync
 
 import (
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 	"syscall"
 )
@@ -53,7 +55,40 @@ func tolerated(err error) error {
 }
 
 // Unsupported reports whether err is a file system's saying it cannot sync
-// a directory.
+// a directory: EINVAL or EBADF, or anything that says it is not supported
+// (errors.ErrUnsupported: ENOTSUP, EOPNOTSUPP -- not the same number on a
+// Mac -- and ENOSYS).
 func Unsupported(err error) bool {
-	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EBADF)
+	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EBADF) || errors.Is(err, errors.ErrUnsupported)
+}
+
+// MkdirAll makes the directory path and any above it that are not there,
+// as os.MkdirAll does, and syncs each it makes into the directory that
+// holds it; and path into its parent even if it was there, as whatever
+// made it may have been stopped before it synced it.
+func MkdirAll(path string, perm os.FileMode) error {
+	path = filepath.Clean(path)
+	// The levels that are not there, deepest first.
+	var missing []string
+	for p := path; ; p = filepath.Dir(p) {
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		missing = append(missing, p)
+		if filepath.Dir(p) == p {
+			break
+		}
+	}
+	if err := os.MkdirAll(path, perm); err != nil {
+		return err
+	}
+	if len(missing) == 0 {
+		missing = []string{path}
+	}
+	for _, p := range missing {
+		if err := Dir(filepath.Dir(p)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

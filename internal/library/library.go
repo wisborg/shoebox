@@ -14,8 +14,8 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/fsync"
 	"github.com/wisborg/shoebox/internal/media"
@@ -26,24 +26,59 @@ type Library struct {
 	root *os.Root
 }
 
+// tmp is the directory, in media/, that a photo's renditions are written
+// into before they are put in place (Put). A dot begins it, as no id does.
+const tmp = ".tmp"
+
+// stale is how old what is left in tmp is before Open removes it: far
+// longer than any Put takes, so that it is never another import's that is
+// under way.
+const stale = time.Hour
+
 // Open opens the media directory dir, making it if it is not there:
-// readable by its owner alone, as the photos in it are not all published.
-// Made, it is synced into the directory it is in, as the photos' own
-// directories are into it (Put).
+// readable by its owner alone, as the photos in it are not all published,
+// and synced into the directory it is in, as the photos' own directories
+// are into it (Put). What a Put stopped part-way left in media/.tmp/ more
+// than an hour ago -- renditions of a photo no row names -- is removed.
 func Open(dir string) (*Library, error) {
-	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
-		if err := fsync.Dir(filepath.Dir(dir)); err != nil {
-			return nil, err
-		}
+	if err := fsync.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
-	return &Library{root: root}, nil
+	l := &Library{root: root}
+	if err := l.sweep(time.Now().Add(-stale)); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// sweep makes media/.tmp/, and removes what is in it from before cutoff.
+func (l *Library) sweep(cutoff time.Time) error {
+	if err := l.root.MkdirAll(tmp, 0o700); err != nil {
+		return err
+	}
+	entries, err := fs.ReadDir(l.root.FS(), tmp)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // removed meanwhile, by another
+		} else if err != nil {
+			return err
+		}
+		if info.ModTime().Before(cutoff) {
+			if err := l.root.RemoveAll(path.Join(tmp, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Close closes the directory.
@@ -77,7 +112,7 @@ func dir(id string) string { return path.Join(id[:2], id[2:4], id) }
 func Name(w, h int) string { return fmt.Sprintf("%d.jpg", max(w, h)) }
 
 // Put writes the renditions of the photo id. They are written into a
-// directory of their own beside the photo's, and that renamed into place:
+// directory of their own in media/.tmp/, and that renamed into place:
 // a photo's directory, if there, holds every rendition of it, whole. Each
 // file, the directory it is in, and the rename, are put through to the
 // disk before Put returns, so that a photo recorded after it (store) has
@@ -92,7 +127,7 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 	if err := l.root.MkdirAll(path.Dir(final), 0o700); err != nil {
 		return err
 	}
-	part := final + ".part"
+	part := path.Join(tmp, id)
 	if err := l.root.Mkdir(part, 0o700); err != nil {
 		return err
 	}

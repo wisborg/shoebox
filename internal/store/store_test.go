@@ -38,11 +38,15 @@ func albumOf(t *testing.T, s *Store, source, id, title string) (Album, bool, err
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	a, made, err := albumFor(t.Context(), tx, source, id, title)
+	albumID, made, err := albumFor(t.Context(), tx, source, id, title)
 	if err != nil {
 		return Album{}, false, err
 	}
-	return a, made, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.Album(t.Context(), albumID)
+	return a, made, err
 }
 
 func photo(id, pixels string, sizes ...Size) Photo {
@@ -456,12 +460,19 @@ func TestAddToFolder(t *testing.T) {
 		t.Errorf("before: %v", err)
 	}
 	a, made, added, err := s.AddToFolder(ctx, "/f", "a1", "F", "p1")
-	if err != nil || !made || !added || a != (Album{ID: "a1", Title: "F", Photos: 1}) {
+	if err != nil || !made || !added || a != "a1" {
 		t.Fatalf("%+v, %v, %v, %v", a, made, added, err)
 	}
 	a, made, added, err = s.AddToFolder(ctx, "/f", "a2", "G", "p2")
-	if err != nil || made || !added || a != (Album{ID: "a1", Title: "F", Photos: 2}) {
+	if err != nil || made || !added || a != "a1" {
 		t.Fatalf("%+v, %v, %v, %v", a, made, added, err)
+	}
+	a, made, added, err = s.AddToFolder(ctx, "/f", "a3", "H", "p2")
+	if err != nil || made || added || a != "a1" {
+		t.Fatalf("again: %+v, %v, %v, %v", a, made, added, err)
+	}
+	if got, err := s.Album(ctx, "a1"); err != nil || got != (Album{ID: "a1", Title: "F", Photos: 2}) {
+		t.Errorf("%+v, %v", got, err)
 	}
 	if a, err := s.AlbumOf(ctx, "/f"); err != nil || a.ID != "a1" {
 		t.Errorf("AlbumOf: %+v, %v", a, err)

@@ -2,17 +2,23 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/wisborg/shoebox/internal/importer"
+	"github.com/wisborg/shoebox/internal/store"
 )
 
 func shoebox(t *testing.T, args ...string) (string, string, error) {
@@ -26,6 +32,9 @@ func shoebox(t *testing.T, args ...string) (string, string, error) {
 // arguments a shell gives shoebox when it is run as printed.
 func suggested(t *testing.T, out string) [][]string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the commands suggested are PowerShell's here")
+	}
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no POSIX shell to run the commands suggested:", err)
 	}
@@ -68,7 +77,7 @@ func TestImportThenPublish(t *testing.T) {
 		t.Errorf("progress: %q", progress)
 	}
 	if !strings.Contains(out, "1 new, 0 already here, 0 failed, 0 not photos set aside.\n") ||
-		!strings.Contains(out, "1 added to the album 'Bob'\\''s $HOME', which holds 1.\n") ||
+		!strings.Contains(out, "1 added to the album "+quoter(runtime.GOOS)("Bob's $HOME")+", which holds 1.\n") ||
 		!strings.Contains(out, "Its title is its folder's name") {
 		t.Fatalf("import said: %q", out)
 	}
@@ -156,12 +165,20 @@ func TestImportIntoTheDefault(t *testing.T) {
 	}
 }
 
-// A folder that is not there, or not a folder, makes no Shoebox.
+// A folder that is not there, not a folder, or that cannot be listed,
+// makes no Shoebox.
 func TestImportOfNoFolder(t *testing.T) {
 	data := filepath.Join(t.TempDir(), "data")
 	file := filepath.Join(t.TempDir(), "f.txt")
 	os.WriteFile(file, nil, 0o600)
-	for _, folder := range []string{filepath.Join(t.TempDir(), "nope"), file} {
+	folders := []string{filepath.Join(t.TempDir(), "nope"), file}
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		shut := filepath.Join(t.TempDir(), "shut")
+		os.Mkdir(shut, 0o300)
+		t.Cleanup(func() { os.Chmod(shut, 0o700) })
+		folders = append(folders, shut)
+	}
+	for _, folder := range folders {
 		if _, _, err := shoebox(t, "import", "-data", data, folder); err == nil {
 			t.Errorf("%s imported", folder)
 		}
@@ -176,15 +193,17 @@ func TestProgressIsPrintable(t *testing.T) {
 	data := filepath.Join(t.TempDir(), "data")
 	folder := t.TempDir()
 	name := "x\x1b]0;owned\x07\r\u202eDONE.txt"
+	joined := "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e.txt"
 	if err := os.WriteFile(filepath.Join(folder, name), []byte("notes"), 0o600); err != nil {
 		t.Skip(err)
 	}
 	os.WriteFile(filepath.Join(folder, "Caf\u00e9.txt"), []byte("notes"), 0o600)
+	os.WriteFile(filepath.Join(folder, joined), []byte("notes"), 0o600)
 	_, progress, err := shoebox(t, "import", "-data", data, folder)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") {
+	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") || !strings.Contains(progress, joined) {
 		t.Errorf("progress: %q", progress)
 	}
 }
@@ -228,5 +247,52 @@ func TestUsage(t *testing.T) {
 	}
 	if out, _, err := shoebox(t, "help"); err != nil || !strings.HasPrefix(out, "usage:") {
 		t.Errorf("help: %q, %v", out, err)
+	}
+}
+
+func TestExit(t *testing.T) {
+	for _, c := range []struct {
+		err    error
+		status int
+		said   string
+	}{
+		{nil, 0, ""},
+		{flag.ErrHelp, 0, ""},
+		{errUsage, 2, usage},
+		{errFlags, 2, ""},
+		// A file's name in an error is printed as the progress prints it.
+		{fmt.Errorf("x\x1b]0;owned\x07\r\u202e.jpg: %w", context.Canceled), 1, "shoebox: x\\x1b]0;owned\\a\\r\\u202e.jpg: context canceled\n"},
+	} {
+		var b bytes.Buffer
+		if got := exit(&b, c.err); got != c.status || b.String() != c.said {
+			t.Errorf("%v: %d, %q; want %d, %q", c.err, got, b.String(), c.status, c.said)
+		}
+	}
+}
+
+// On Windows, the commands are PowerShell's, and said to be.
+func TestReportOnWindows(t *testing.T) {
+	sum := importer.Summary{Album: store.Album{ID: "abc", Title: "Bob's", Photos: 1}, Proposed: "Bob's", Added: 1}
+	var b bytes.Buffer
+	report(&b, sum, `C:\Users\x\data`, "windows")
+	want := "0 new, 0 already here, 0 failed, 0 not photos set aside.\n" +
+		"1 added to the album 'Bob''s', which holds 1.\n" +
+		"The album is unpublished. Its title is its folder's name: look at it before publishing it. In PowerShell:\n" +
+		"  shoebox album -data 'C:\\Users\\x\\data' -title 'Bob''s' abc\n" +
+		"  shoebox album -data 'C:\\Users\\x\\data' -publish abc\n"
+	if b.String() != want {
+		t.Errorf("%q\nwant %q", b.String(), want)
+	}
+	b.Reset()
+	sum.Album.Title = "Holiday"
+	report(&b, sum, "data", "windows")
+	if !strings.Contains(b.String(), "The album is unpublished. In PowerShell:\n  shoebox album -publish abc\n") {
+		t.Errorf("%q", b.String())
+	}
+	// Elsewhere, a POSIX shell's, and nothing said of it.
+	b.Reset()
+	report(&b, sum, "data", "darwin")
+	if !strings.Contains(b.String(), "The album is unpublished.\n  shoebox album -publish abc\n") {
+		t.Errorf("%q", b.String())
 	}
 }

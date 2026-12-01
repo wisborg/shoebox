@@ -26,6 +26,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/wisborg/shoebox/internal/fsync"
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/store"
@@ -52,18 +53,25 @@ func main() {
 	}()
 	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
+	os.Exit(exit(os.Stderr, err))
+}
+
+// exit says what is wrong, if anything, and returns the status shoebox
+// exits with: 0, or 2 for a command line not as usage says, or 1.
+func exit(stderr io.Writer, err error) int {
 	switch {
-	case errors.Is(err, flag.ErrHelp):
-		os.Exit(0)
+	case err == nil, errors.Is(err, flag.ErrHelp):
+		return 0
 	case errors.Is(err, errUsage):
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+		fmt.Fprint(stderr, usage)
+		return 2
 	case errors.Is(err, errFlags):
-		os.Exit(2)
-	case err != nil:
-		fmt.Fprintln(os.Stderr, "shoebox:", err)
-		os.Exit(1)
+		return 2
 	}
+	// An error can carry a file's name, or a title typed: printed as the
+	// progress is.
+	fmt.Fprintln(stderr, printable("shoebox: "+err.Error()))
+	return 1
 }
 
 // errUsage is a command line that is not one of usage's.
@@ -134,7 +142,9 @@ func parse(fs *flag.FlagSet, args []string, n int) error {
 // -data is not taken for an empty Shoebox.
 func open(ctx context.Context, dir string, create bool) (*store.Store, *library.Library, error) {
 	if create {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		// Synced into what holds it, as the database and media/ are into it:
+		// else a power cut could lose the whole of a first import.
+		if err := fsync.MkdirAll(dir, 0o700); err != nil {
 			return nil, nil, err
 		}
 	} else if _, err := os.Stat(filepath.Join(dir, "shoebox.db")); err != nil {
@@ -153,11 +163,10 @@ func open(ctx context.Context, dir string, create bool) (*store.Store, *library.
 }
 
 func runImport(ctx context.Context, data, folder string, stdout, stderr io.Writer) error {
-	// The folder first: a mistyped one makes no Shoebox.
-	if info, err := os.Stat(folder); err != nil {
+	// The folder first, read as the import will read it: one mistyped, or
+	// that cannot be listed, makes no Shoebox.
+	if err := readable(folder); err != nil {
 		return err
-	} else if !info.IsDir() {
-		return fmt.Errorf("%s: not a folder", folder)
 	}
 	st, lib, err := open(ctx, data, true)
 	if err != nil {
@@ -178,14 +187,32 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 		}
 		fmt.Fprintln(stderr, printable(line))
 	})
-	report(stdout, sum, data)
+	report(stdout, sum, data, runtime.GOOS)
 	return err
+}
+
+// readable reports why the folder dir cannot be imported from, if it
+// cannot: it is not there, is not a folder, or cannot be listed (opening it
+// to read is refused then).
+func readable(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return fmt.Errorf("%s: not a folder", dir)
+	}
+	return nil
 }
 
 // report says what an import did, whether or not it finished, and what is
 // next: the commands to run, with the data directory if it is not the
-// default, so that they can be run as they are.
-func report(w io.Writer, sum importer.Summary, data string) {
+// default, so that they can be run as they are in the shell of the system
+// goos.
+func report(w io.Writer, sum importer.Summary, data, goos string) {
 	c := sum.Counts
 	fmt.Fprintf(w, "%d new, %d already here, %d failed, %d not photos set aside.\n",
 		c[importer.New], c[importer.Known], c[importer.Failed], c[importer.NotPhoto])
@@ -196,7 +223,7 @@ func report(w io.Writer, sum importer.Summary, data string) {
 		fmt.Fprintln(w, "No photo was imported, so no album was made.")
 		return
 	}
-	quote := quoter(runtime.GOOS)
+	quote := quoter(goos)
 	if sum.Album.Published {
 		// Its photos are shown as they are added: say so, as those added
 		// are seen by anyone now.
@@ -212,11 +239,17 @@ func report(w io.Writer, sum importer.Summary, data string) {
 	if data != "data" {
 		cmd += " -data " + quote(data)
 	}
+	// On Windows, the quoting is PowerShell's (quoter): said, as cmd.exe
+	// would take the quotes for part of the title.
+	shell := ""
+	if goos == "windows" {
+		shell = " In PowerShell:"
+	}
 	if sum.Album.Title == sum.Proposed {
-		fmt.Fprintf(w, "The album is unpublished. Its title is its folder's name: look at it before publishing it.\n"+
-			"  %s -title %s %s\n", cmd, quote(sum.Album.Title), sum.Album.ID)
+		fmt.Fprintf(w, "The album is unpublished. Its title is its folder's name: look at it before publishing it.%s\n"+
+			"  %s -title %s %s\n", shell, cmd, quote(sum.Album.Title), sum.Album.ID)
 	} else {
-		fmt.Fprintln(w, "The album is unpublished.")
+		fmt.Fprintf(w, "The album is unpublished.%s\n", shell)
 	}
 	fmt.Fprintf(w, "  %s -publish %s\n", cmd, sum.Album.ID)
 }
@@ -241,11 +274,13 @@ func printable(s string) string {
 	return b.String()
 }
 
-// notShown reports whether a terminal would act on r rather than show it,
-// or show nothing: control characters, and those of format, among them the
-// marks that turn the direction text is shown in.
+// notShown reports whether a terminal would act on r rather than show it:
+// control characters, line and paragraph separators, the marks that turn
+// the direction text is shown in, and bytes that are not UTF-8. Not every
+// character of format: the joiners in an emoji, or in a Persian name, are
+// shown as what they join.
 func notShown(r rune) bool {
-	return r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+	return r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Bidi_Control)
 }
 
 func runAlbums(ctx context.Context, data string, stdout io.Writer) error {

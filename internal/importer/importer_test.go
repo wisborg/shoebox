@@ -109,15 +109,6 @@ func TestFolder(t *testing.T) {
 	sparse(t, filepath.Join(dir, "h.jpg"), a[:100], media.MaxBytes+1)
 	write(t, filepath.Join(dir, ".DS_Store"), []byte("finder"))
 	write(t, filepath.Join(dir, "Day 1", "x.jpg"), photo(t, 3))
-	// A link to a folder is a folder, passed over; a link to a photo, the photo.
-	elsewhere := t.TempDir()
-	if err := os.Symlink(elsewhere, filepath.Join(dir, "Day 2")); err != nil {
-		t.Skip("links cannot be made here:", err)
-	}
-	write(t, filepath.Join(elsewhere, "y.jpg"), photo(t, 7))
-	if err := os.Symlink(filepath.Join(elsewhere, "y.jpg"), filepath.Join(dir, "i.jpg")); err != nil {
-		t.Fatal(err)
-	}
 
 	var steps []Step
 	sum, err := Folder(ctx, st, lib, dir, func(s Step) { steps = append(steps, s) })
@@ -128,7 +119,7 @@ func TestFolder(t *testing.T) {
 	want := []struct {
 		name string
 		o    Outcome
-	}{{"a.jpg", New}, {"b.jpg", New}, {"c.jpg", Known}, {"d.jpg", Known}, {"e.jpg", Failed}, {"f.txt", NotPhoto}, {"g.mov", NotPhoto}, {"h.jpg", Failed}, {"i.jpg", New}}
+	}{{"a.jpg", New}, {"b.jpg", New}, {"c.jpg", Known}, {"d.jpg", Known}, {"e.jpg", Failed}, {"f.txt", NotPhoto}, {"g.mov", NotPhoto}, {"h.jpg", Failed}}
 	if len(steps) != len(want) {
 		t.Fatalf("%d steps, want %d: %+v", len(steps), len(want), steps)
 	}
@@ -145,13 +136,13 @@ func TestFolder(t *testing.T) {
 		t.Errorf("too large: %v", steps[7].Err)
 	}
 
-	if sum.Album.Title != "Trip to Rome" || sum.Proposed != "Trip to Rome" || sum.Album.Published || !sum.Made || sum.Added != 3 || sum.Folders != 2 || sum.Album.Photos != 3 ||
-		sum.Counts != [4]int{New: 3, Known: 2, Failed: 2, NotPhoto: 2} {
+	if sum.Album.Title != "Trip to Rome" || sum.Proposed != "Trip to Rome" || sum.Album.Published || !sum.Made || sum.Added != 2 || sum.Folders != 1 || sum.Album.Photos != 2 ||
+		sum.Counts != [4]int{New: 2, Known: 2, Failed: 2, NotPhoto: 2} {
 		t.Errorf("summary %+v", sum)
 	}
 
 	ids, err := st.AlbumPhotos(ctx, sum.Album.ID)
-	if err != nil || len(ids) != 3 {
+	if err != nil || len(ids) != 2 {
 		t.Fatalf("album: %v, %v", ids, err)
 	}
 	// Each recorded photo's files are there, as recorded; and no others.
@@ -201,16 +192,59 @@ func TestFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.Album.ID != sum.Album.ID || again.Made || again.Added != 1 || again.Album.Photos != 4 ||
-		again.Counts != [4]int{New: 1, Known: 5, Failed: 2, NotPhoto: 2} {
+	if again.Album.ID != sum.Album.ID || again.Made || again.Added != 1 || again.Album.Photos != 3 ||
+		again.Counts != [4]int{New: 1, Known: 4, Failed: 2, NotPhoto: 2} {
 		t.Errorf("again: %+v", again)
 	}
 	ids2, _ := st.AlbumPhotos(ctx, sum.Album.ID)
-	if len(ids2) != 4 || !slices.Equal(ids2[:3], ids) {
+	if len(ids2) != 3 || !slices.Equal(ids2[:2], ids) {
 		t.Errorf("album again: %v", ids2)
 	}
-	if n := len(photoDirs(t, mediaDir)); n != 4 {
-		t.Errorf("%d photo directories, want 4", n)
+	if n := len(photoDirs(t, mediaDir)); n != 3 {
+		t.Errorf("%d photo directories, want 3", n)
+	}
+}
+
+// A link to a folder is a folder, passed over; a link to a photo, the photo.
+func TestFolderWithLinks(t *testing.T) {
+	st, lib, _ := setUp(t)
+	dir, elsewhere := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(elsewhere, "y.jpg"), photo(t, 7))
+	if err := os.Symlink(elsewhere, filepath.Join(dir, "Day 2")); err != nil {
+		t.Skip("links cannot be made here:", err)
+	}
+	if err := os.Symlink(filepath.Join(elsewhere, "y.jpg"), filepath.Join(dir, "i.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := Folder(t.Context(), st, lib, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Folders != 1 || sum.Counts != [4]int{New: 1} || sum.Album.Photos != 1 {
+		t.Errorf("summary %+v", sum)
+	}
+}
+
+// The album cannot be looked at as the import ends: said, not taken for
+// none.
+func TestFolderCannotSayItsAlbum(t *testing.T) {
+	st, lib, _ := setUp(t)
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "notes.txt"), []byte("notes"))
+	sum, err := Folder(t.Context(), st, lib, dir, func(Step) { st.Close() })
+	if err == nil || !strings.Contains(err.Error(), "the album") || sum.Album.ID != "" {
+		t.Errorf("%+v, %v", sum, err)
+	}
+}
+
+// The album made, and then not to be looked at: not said as it was.
+func TestFolderCannotSayItsAlbumMade(t *testing.T) {
+	st, lib, _ := setUp(t)
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "p.jpg"), photo(t, 21))
+	sum, err := Folder(t.Context(), st, lib, dir, func(Step) { st.Close() })
+	if err == nil || !strings.Contains(err.Error(), "the album") || sum.Album.ID != "" || !sum.Made {
+		t.Errorf("%+v, %v", sum, err)
 	}
 }
 

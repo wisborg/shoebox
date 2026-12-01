@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/media"
 )
@@ -130,7 +131,7 @@ func TestPutFails(t *testing.T) {
 func TestPutFailsToSync(t *testing.T) {
 	defer func(f func(*os.Root, string) error) { syncDir = f }(syncDir)
 	for _, failing := range []func(id string) string{
-		func(id string) string { return dir(id) + ".part" },
+		func(id string) string { return path.Join(tmp, id) },
 		func(id string) string { return path.Join(id[:2], id[2:4]) },
 		func(id string) string { return id[:2] },
 		func(string) string { return "." },
@@ -149,6 +150,34 @@ func TestPutFailsToSync(t *testing.T) {
 		if entries, _ := os.ReadDir(filepath.Join(dir, id[:2], id[2:4])); len(entries) != 0 {
 			t.Errorf("%s: left %v", failing(id), entries)
 		}
+		if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 0 {
+			t.Errorf("%s: left in %s: %v", failing(id), tmp, entries)
+		}
+	}
+}
+
+// What a Put stopped part-way left is removed by the next Open, once it is
+// old enough not to be another's Put under way.
+func TestOpenSweeps(t *testing.T) {
+	l, dir := open(t)
+	l.Close()
+	old, recent := filepath.Join(dir, tmp, NewID()), filepath.Join(dir, tmp, NewID())
+	for _, d := range []string{old, recent} {
+		os.MkdirAll(d, 0o700)
+		os.WriteFile(filepath.Join(d, "320.jpg"), []byte("x"), 0o600)
+	}
+	when := time.Now().Add(-stale - time.Minute)
+	os.Chtimes(old, when, when)
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if _, err := os.Stat(old); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("old: %v", err)
+	}
+	if _, err := os.Stat(recent); err != nil {
+		t.Errorf("recent: %v", err)
 	}
 }
 

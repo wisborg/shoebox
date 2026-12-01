@@ -129,16 +129,27 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		}
 	}
 	sum.Proposed = Title(filepath.Base(abs))
-	// However the import ends, the folder's album: as each photo put in it
-	// left it (put), or, if none was put in it now, as an import before
-	// made it -- looked for even if ctx is done, so that an import stopped
-	// before its first photo says what album it would have added to.
+	// However the import ends, the folder's album as it is now: one stopped
+	// part-way has photos it had not, and it may have been published or
+	// retitled meanwhile. If no photo was put in it now, it is found by its
+	// folder, if an import before made it. Read even if ctx is done, so that
+	// an import stopped says what album it added to, or would have.
 	defer func() {
-		if sum.Album.ID == "" {
-			if a, err := st.AlbumOf(context.WithoutCancel(ctx), abs); err == nil {
-				sum.Album = a
-			}
+		ctx := context.WithoutCancel(ctx)
+		var a store.Album
+		var aerr error
+		if sum.Album.ID != "" {
+			a, aerr = st.Album(ctx, sum.Album.ID)
+		} else if a, aerr = st.AlbumOf(ctx, abs); errors.Is(aerr, store.ErrNotFound) {
+			return // none made
 		}
+		if aerr != nil {
+			// Unknown: not said to be none, nor as it was.
+			sum.Album = store.Album{}
+			err = errors.Join(err, fmt.Errorf("the album: %w", aerr))
+			return
+		}
+		sum.Album = a
 	}()
 	for i, name := range files {
 		if err := ctx.Err(); err != nil {
@@ -166,11 +177,11 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 // album with it if this is its first photo: in one transaction, so that no
 // album is made with no photo in it.
 func (sum *Summary) put(ctx context.Context, st *store.Store, source, id string) (bool, error) {
-	a, made, added, err := st.AddToFolder(ctx, source, library.NewID(), sum.Proposed, id)
+	albumID, made, added, err := st.AddToFolder(ctx, source, library.NewID(), sum.Proposed, id)
 	if err != nil {
 		return false, err
 	}
-	sum.Album, sum.Made = a, sum.Made || made
+	sum.Album.ID, sum.Made = albumID, sum.Made || made
 	return added, nil
 }
 
