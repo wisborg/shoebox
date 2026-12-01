@@ -2,6 +2,7 @@ package icc
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"testing"
@@ -33,6 +34,7 @@ func xyz() []byte { return append([]byte("XYZ "), make([]byte, 16)...) }
 // profile writes a profile of the given tags, in the colour space given.
 func profile(space string, tags map[string][]byte) []byte {
 	header := make([]byte, 128)
+	header[8] = 4 // version 4
 	copy(header[12:], "mntr")
 	copy(header[16:], space)
 	copy(header[20:], "XYZ ")
@@ -57,8 +59,19 @@ func profile(space string, tags map[string][]byte) []byte {
 // srgb is the sRGB tone curve as a para tag (type 3).
 var srgb = para(3, 2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045)
 
+// matrixProfile is the tags of an RGB profile of sRGB's primaries and the
+// tone curve given.
 func matrixProfile(trc []byte) map[string][]byte {
-	return map[string][]byte{"rXYZ": xyz(), "gXYZ": xyz(), "bXYZ": xyz(), "rTRC": trc, "gTRC": trc, "bTRC": trc, "wtpt": xyz()}
+	return map[string][]byte{"rXYZ": xyzOf(SRGBColorants[0]), "gXYZ": xyzOf(SRGBColorants[1]), "bXYZ": xyzOf(SRGBColorants[2]), "rTRC": trc, "gTRC": trc, "bTRC": trc, "wtpt": xyz()}
+}
+
+// xyzOf is an XYZ tag of the value given.
+func xyzOf(v [3]float64) []byte {
+	b := []byte("XYZ \x00\x00\x00\x00")
+	for _, c := range v {
+		b = binary.BigEndian.AppendUint32(b, uint32(int32(math.Round(c*65536))))
+	}
+	return b
 }
 
 func TestSimple(t *testing.T) {
@@ -139,6 +152,36 @@ func TestParseRefuses(t *testing.T) {
 		if _, err := Parse(b); err == nil {
 			t.Errorf("%s: taken", name)
 		}
+	}
+}
+
+// A profile of a version past 4 (iccMAX), one of tag data in its tag
+// table, and one of more tags than any real one, are refused; versions 0
+// to 4 are read, as browsers read them.
+func TestParseRefusesWhatTheFormatHasNot(t *testing.T) {
+	good := profile("RGB ", matrixProfile(srgb))
+	for v := range byte(6) {
+		b := append([]byte{}, good...)
+		b[8] = v
+		if _, err := Parse(b); (err == nil) != (v <= 4) {
+			t.Errorf("version %d: %v", v, err)
+		}
+	}
+	inTable := append([]byte{}, good...)
+	binary.BigEndian.PutUint32(inTable[132+4:], 132)
+	if _, err := Parse(inTable); err == nil {
+		t.Error("a tag whose data is the tag table taken")
+	}
+	tags := map[string][]byte{}
+	for i := range maxTags + 1 {
+		tags[fmt.Sprintf("%04d", i)] = nil
+	}
+	if _, err := Parse(profile("RGB ", tags)); err == nil {
+		t.Errorf("%d tags taken", maxTags+1)
+	}
+	delete(tags, "0000")
+	if _, err := Parse(profile("RGB ", tags)); err != nil {
+		t.Errorf("%d tags: %v", maxTags, err)
 	}
 }
 

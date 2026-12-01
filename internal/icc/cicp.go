@@ -87,16 +87,27 @@ func SamePrimaries(a, b [3][3]float64) bool {
 
 // SameCurve reports whether two tone curves are the same, as near as
 // profiles write them: within 1/1000 of the light, at 257 even steps over
-// the whole of their range -- a curve that is sRGB's only in part, as far
-// as some few points, is not sRGB's.
+// the whole of their range, and at every point of a table -- between
+// which it is straight, and a smooth curve differs from it by far less
+// than that -- so that a curve that is sRGB's only in part, as far as
+// some few points, is not sRGB's.
 func SameCurve(a, b Curve) bool {
 	if a == b {
 		return true
 	}
+	differ := func(v float64) bool { return math.Abs(a.Linear(v)-b.Linear(v)) > 1e-3 }
 	for i := 0; i <= 256; i++ {
-		v := float64(i) / 256
-		if math.Abs(a.Linear(v)-b.Linear(v)) > 1e-3 {
+		if differ(float64(i) / 256) {
 			return false
+		}
+	}
+	for _, c := range []Curve{a, b} {
+		if t, ok := c.(*table); ok {
+			for i := range t.v {
+				if differ(float64(i) / float64(len(t.v)-1)) {
+					return false
+				}
+			}
 		}
 	}
 	return true
@@ -110,7 +121,10 @@ func Gamma(g float64) Curve { return gamma(g) }
 // blue -- under a white point, given as CIE xy, as a PNG's cHRM gives
 // them; false if they make no space a photo can be in: a y of 0 or less,
 // an x below 0, an x and y past 1, primaries in a line, or so nearly that
-// the light of each is past all reason, or a white outside them.
+// the light of each is past all reason, or a white outside them -- which
+// no mix of them makes, as it is given, before it is adapted to D50 (a
+// primary of a small y, adapted, may come to a Y of 0 or less, and still
+// be a primary of the space: ROMM's blue, under D65).
 func FromChromaticities(white, red, green, blue [2]float64) ([3][3]float64, bool) {
 	for _, p := range [][2]float64{white, red, green, blue} {
 		if p[1] <= 0 || p[0] < 0 || p[0]+p[1] > 1 {
@@ -124,11 +138,10 @@ func FromChromaticities(white, red, green, blue [2]float64) ([3][3]float64, bool
 				return [3][3]float64{}, false
 			}
 		}
-		// A primary of no light, or less than none: a white outside the
-		// primaries' triangle, which no mix of them makes.
-		if row[1] <= 0 {
-			return [3][3]float64{}, false
-		}
+	}
+	// The white a mix of every primary, each of more than no light.
+	if _, s := primaries([4][2]float64{red, green, blue, white}); s[0] <= 0 || s[1] <= 0 || s[2] <= 0 {
+		return [3][3]float64{}, false
 	}
 	return m, true
 }
@@ -137,16 +150,8 @@ func FromChromaticities(white, red, green, blue [2]float64) ([3][3]float64, bool
 // as xy: their XYZ under that white, adapted to D50 by Bradford, as ICC
 // profiles adapt them.
 func colorantsOf(ch [4][2]float64) [3][3]float64 {
-	xyz := func(p [2]float64) [3]float64 { return [3]float64{p[0] / p[1], 1, (1 - p[0] - p[1]) / p[1]} }
-	var prim [3][3]float64 // columns: red, green, blue
-	for i := range 3 {
-		c := xyz(ch[i])
-		for j := range 3 {
-			prim[j][i] = c[j]
-		}
-	}
+	prim, s := primaries(ch)
 	w := whiteXYZ(ch[3])
-	s := apply(inv(prim), w)
 	var rgb2xyz [3][3]float64
 	for i := range 3 {
 		for j := range 3 {
@@ -161,6 +166,22 @@ func colorantsOf(ch [4][2]float64) [3][3]float64 {
 		}
 	}
 	return out
+}
+
+// primaries is the XYZ of primaries given as xy, each of a Y of 1, as
+// the columns of a matrix -- red, green, blue -- and how much of each
+// makes the white (ch[3]), as it is given: a white outside them takes
+// less than none of one.
+func primaries(ch [4][2]float64) ([3][3]float64, [3]float64) {
+	xyz := func(p [2]float64) [3]float64 { return [3]float64{p[0] / p[1], 1, (1 - p[0] - p[1]) / p[1]} }
+	var prim [3][3]float64
+	for i := range 3 {
+		c := xyz(ch[i])
+		for j := range 3 {
+			prim[j][i] = c[j]
+		}
+	}
+	return prim, apply(inv(prim), whiteXYZ(ch[3]))
 }
 
 // adaptation is the matrix that takes XYZ under the white w to XYZ under

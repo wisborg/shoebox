@@ -392,3 +392,16 @@ func TestColourTypeAndWhatFollows(t *testing.T) {
 		t.Errorf("a second IHDR after the image data: %v", err)
 	}
 }
+
+// An sRGB chunk says sRGB only of one byte, a rendering intent of 0 to 3,
+// as libpng takes it.
+func TestSRGBIsOfOneByte(t *testing.T) {
+	for _, c := range []struct {
+		data []byte
+		srgb bool
+	}{{[]byte{0}, true}, {[]byte{3}, true}, {nil, false}, {[]byte{0, 0}, false}, {[]byte{4}, false}} {
+		if got := read(t, with(encoded(t), chunk("sRGB", c.data))).Colour().SRGB; got != c.srgb {
+			t.Errorf("an sRGB chunk of % x: sRGB %v", c.data, got)
+		}
+	}
+}

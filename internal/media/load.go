@@ -588,7 +588,8 @@ func frameHeader(b []byte) (marker byte, components int) {
 // profileOf is a photo's raw profile, parsed, and whether Go may go on to
 // read the photo: nil, for none, or for one of another space than the
 // photo's (grey, CMYK or Lab on a colour photo; CMYK or Lab on a grey
-// one), which is passed over, as browsers pass over it. An RGB profile on
+// one), or an RGB one whose colorants make no space (icc.NoSpace), which
+// is passed over, as browsers pass over it. An RGB profile on
 // a grey photo is applied if rgbOnGrey (a JPEG's), and passed over if not
 // (a PNG's). A profile that cannot be parsed is the system's to make
 // sense of.
@@ -600,7 +601,9 @@ func profileOf(raw []byte, grey, rgbOnGrey bool) (*icc.Profile, bool) {
 	if err != nil {
 		return nil, false
 	}
-	if grey && p.Space == "GRAY" || (!grey || rgbOnGrey) && p.Space == "RGB " {
+	// An RGB profile whose colorants make no space is passed over too, as
+	// browsers pass it over: read by it, the photo would be black.
+	if grey && p.Space == "GRAY" || (!grey || rgbOnGrey) && p.Space == "RGB " && !p.NoSpace() {
 		return p, true
 	}
 	return nil, true

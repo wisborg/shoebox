@@ -263,7 +263,11 @@ func (p *PNG) Colour() Colour {
 			c.Chromaticities = append(c.Chromaticities, binary.BigEndian.Uint32(d[4*i:]))
 		}
 	}
-	c.SRGB = p.colourChunk("sRGB") != nil
+	// Of one byte, a rendering intent of 0 to 3, as libpng takes it: one
+	// not, libpng drops, and the photo's gAMA and cHRM speak.
+	if d := p.colourChunk("sRGB"); len(d) == 1 && d[0] <= 3 {
+		c.SRGB = true
+	}
 	return c
 }
 

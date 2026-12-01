@@ -146,7 +146,7 @@ func TestServedCarriesNothingOfTheOriginal(t *testing.T) {
 	srgbTag, _ := curveTag(SRGBCurve{})
 	for _, n := range []int{1000, 4096} {
 		tags := matrixProfile(srgb)
-		tags["rXYZ"] = append(xyz(), "ACME Camera Co."...)
+		tags["rXYZ"] = append(xyzOf(SRGBColorants[0]), "ACME Camera Co."...)
 		// A gamma of 1.6, of no known form, its low four bits a serial
 		// number.
 		serial := []byte("SN-0042-7731-ACME-CAMERA-SERIAL")
@@ -393,6 +393,81 @@ func TestFromChromaticities(t *testing.T) {
 		if _, ok := FromChromaticities(ch[0], ch[1], ch[2], ch[3]); ok {
 			t.Errorf("%s: taken", name)
 		}
+	}
+	// A white inside them, as given, whatever adapting it to D50 makes of
+	// a primary of small y: ROMM's under D65, BT.2020's red and green with
+	// a deep blue.
+	for name, ch := range map[string][4][2]float64{
+		"ROMM, D65":             {{0.3127, 0.3290}, {0.7347, 0.2653}, {0.1596, 0.8404}, {0.0366, 0.0001}},
+		"BT.2020 and deep blue": {{0.3127, 0.3290}, {0.708, 0.292}, {0.170, 0.797}, {0.10, 0.01}},
+	} {
+		if _, ok := FromChromaticities(ch[0], ch[1], ch[2], ch[3]); !ok {
+			t.Errorf("%s: refused", name)
+		}
+	}
+}
+
+// A profile of colorants that make no space -- none, or two the same --
+// is not simple, and says so; sRGB's are a space.
+func TestNoSpace(t *testing.T) {
+	zero := matrixProfile(srgb)
+	zero["rXYZ"], zero["gXYZ"], zero["bXYZ"] = xyz(), xyz(), xyz()
+	same := matrixProfile(srgb)
+	same["gXYZ"] = same["rXYZ"]
+	for name, tags := range map[string]map[string][]byte{"none": zero, "two the same": same} {
+		p, err := Parse(profile("RGB ", tags))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := p.Simple(); ok || !p.NoSpace() {
+			t.Errorf("colorants of %s: simple %v, no space %v", name, ok, p.NoSpace())
+		}
+	}
+	p, _ := Parse(profile("RGB ", matrixProfile(srgb)))
+	if _, ok := p.Simple(); !ok || p.NoSpace() {
+		t.Error("sRGB's colorants taken for no space")
+	}
+	// One of lookup tables is read by them, whatever its colorants.
+	zero["A2B0"] = []byte("mft2")
+	if p, _ := Parse(profile("RGB ", zero)); p.NoSpace() {
+		t.Error("a profile of lookup tables taken for no space by its colorants")
+	}
+}
+
+// A para curve of parts that fall is refused, though the steps it is
+// checked at do not find it: one whose straight part leaps past its
+// power's start between two of them, and one whose power falls.
+func TestAParaCurveOfPartsThatFallIsRefused(t *testing.T) {
+	d := 0.5 + 0.6/1024
+	for name, tag := range map[string][]byte{
+		"a leap at its seam": para(4, 2.2, 1, 0, 30000, d, 0, -30000*(0.5+0.1/1024)),
+		"a power that falls": para(1, 2.2, -1, 1),
+		// From 0.01 down to 0.005 below d, between the first two steps,
+		// and up past 0.01 again above it.
+		"a part that falls": para(4, 1, 1, 0, -10, 0.0005, 0.0105, 0.01),
+	} {
+		if _, err := ParseCurve(tag); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	// ROMM's own curve, which falls by 1e-4 at its seam, stands.
+	if _, err := ParseCurve(para(3, 1.8, 1, 0, 1.0/16, 1.0/512)); err != nil {
+		t.Errorf("ROMM's curve: %v", err)
+	}
+}
+
+// Two curves are the same only if they are at every point of a table
+// too, not only at the steps they are compared at.
+func TestACurveIsComparedAtATablesPoints(t *testing.T) {
+	tb := &table{v: make([]float64, 4097)}
+	for k := range tb.v {
+		tb.v[k] = SRGBCurve{}.Linear(float64(k) / 4096)
+		if k%4 == 2 {
+			tb.v[k] += 0.002 // between the steps, only
+		}
+	}
+	if SameCurve(tb, SRGBCurve{}) || SameCurve(SRGBCurve{}, tb) {
+		t.Error("a table off sRGB's curve between the steps taken for it")
 	}
 }
 

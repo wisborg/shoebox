@@ -17,7 +17,8 @@ import (
 
 // Profile is a parsed ICC profile.
 type Profile struct {
-	// Version is the header's major version: 2 or 4.
+	// Version is the header's major version: at most 4 (2 or 4, as
+	// profiles are written).
 	Version byte
 	// Class, Space and PCS are the header's device class ("mntr"), data
 	// colour space ("RGB ") and connection space ("XYZ " or "Lab ").
@@ -48,16 +49,27 @@ func Parse(b []byte) (*Profile, error) {
 	if string(b[36:40]) != "acsp" {
 		return nil, errors.New("icc: no profile signature (acsp)")
 	}
+	// Of the versions browsers read (skcms: up to 4): not iccMAX (5) or
+	// later, whose tags of their own what is read here would pass over.
+	if b[8] > 4 {
+		return nil, fmt.Errorf("icc: a profile of version %d, past 4", b[8])
+	}
 	p := &Profile{Version: b[8], Class: string(b[12:16]), Space: string(b[16:20]), PCS: string(b[20:24]), Tags: map[string][]byte{}}
 	n := uint64(binary.BigEndian.Uint32(b[128:]))
 	if 132+n*12 > size {
 		return nil, fmt.Errorf("icc: %d tags, more than %d bytes hold", n, size)
 	}
+	// Real profiles have tens of tags; one of a great many, each held in
+	// the map, would cost many times its size.
+	if n > maxTags {
+		return nil, fmt.Errorf("icc: %d tags, more than the %d a profile may have", n, maxTags)
+	}
 	for i := range n {
 		e := b[132+i*12:][:12]
 		sig := string(e[:4])
 		off, sz := uint64(binary.BigEndian.Uint32(e[4:])), uint64(binary.BigEndian.Uint32(e[8:]))
-		if off+sz > size || off < 132 {
+		// After the tag table, as the format has it: not of its bytes.
+		if off+sz > size || off < 132+n*12 {
 			return nil, fmt.Errorf("icc: tag %q at %d, %d bytes, outside the profile", sig, off, sz)
 		}
 		if _, twice := p.Tags[sig]; twice {
@@ -67,6 +79,9 @@ func Parse(b []byte) (*Profile, error) {
 	}
 	return p, nil
 }
+
+// maxTags is the most tags a profile may have: far past any real one.
+const maxTags = 1000
 
 // lutTags are the tags by which a colour management system would take a
 // profile's lookup tables over its matrix and curves.
@@ -99,6 +114,9 @@ func (p *Profile) findSimple() ([3]Curve, bool) {
 			return none, false
 		}
 	}
+	if p.NoSpace() {
+		return none, false
+	}
 	// A tag of the same bytes as one before it is the same curve, the same
 	// value: rTRC, gTRC and bTRC are usually one, and are read once.
 	var curves [3]Curve
@@ -115,6 +133,28 @@ func (p *Profile) findSimple() ([3]Curve, bool) {
 		curves[i], read[string(p.Tags[t])] = c, c
 	}
 	return curves, true
+}
+
+// NoSpace reports whether p is an RGB profile of a matrix -- its
+// colorants, no lookup tables -- whose colorants make no space: none at
+// all, or the same, or in a line, which cannot be undone. Browsers pass
+// such a profile over, and show the photo as sRGB; read by it, the photo
+// would be black, or its colours collapsed.
+func (p *Profile) NoSpace() bool {
+	if p.Space != "RGB " {
+		return false
+	}
+	for _, t := range lutTags {
+		if _, ok := p.Tags[t]; ok {
+			return false
+		}
+	}
+	m, err := p.Colorants()
+	if err != nil {
+		return false
+	}
+	d := det(m)
+	return math.IsNaN(d) || math.Abs(d) < 1e-6
 }
 
 // Curve is a tone curve: from a value as encoded, 0 to 1, to the light it
@@ -176,6 +216,15 @@ func ParseCurve(d []byte) (Curve, error) {
 		}
 		if ps.p[0] <= 0 {
 			return nil, fmt.Errorf("icc: a parametric curve of gamma %g", ps.p[0])
+		}
+		// Each part rising, or level, and no fall where they meet: a fall
+		// between the steps below would pass them. (Of kinds 3 and 4, the
+		// straight part below d rising by c, the power above it by a.)
+		if fn > 0 && ps.p[1] <= 0 || fn >= 3 && ps.p[3] < 0 {
+			return nil, errors.New("icc: a parametric curve whose part falls")
+		}
+		if fn >= 3 && ps.seamFalls() {
+			return nil, errors.New("icc: a parametric curve that falls where its parts meet")
 		}
 		c = ps
 	default:
@@ -298,6 +347,25 @@ func (c parametric) Linear(v float64) float64 {
 		}
 	}
 	return clamp(y)
+}
+
+// seamFalls reports whether a para curve of kind 3 or 4 falls by more
+// than fallTolerance where its two parts meet, at d: from the straight
+// part's end below it to the power's start.
+func (c parametric) seamFalls() bool {
+	g, a, b, cc, d, e, f := c.p[0], c.p[1], c.p[2], c.p[3], c.p[4], c.p[5], c.p[6]
+	if c.kind == 3 {
+		e, f = 0, 0
+	}
+	if d <= 0 || d > 1 {
+		return false // one part only, from 0 to 1
+	}
+	below := clamp(cc*d + f)
+	above := e
+	if base := a*d + b; base > 0 {
+		above += math.Pow(base, g)
+	}
+	return below > clamp(above)+fallTolerance
 }
 
 func clamp(v float64) float64 {

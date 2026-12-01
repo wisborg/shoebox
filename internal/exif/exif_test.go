@@ -76,3 +76,14 @@ func FuzzOrientation(f *testing.F) {
 		}
 	})
 }
+
+// Two orientations, which TIFF does not allow, are refused, whether they
+// agree or not: which is meant is not guessed at.
+func TestTwoOrientationsAreRefused(t *testing.T) {
+	for _, second := range []uint32{6, 3} {
+		tiff := build(binary.BigEndian, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{tagOrientation, 3, 1, second})
+		if got, err := Orientation(tiff); err == nil {
+			t.Errorf("orientations 6 and %d: %d", second, got)
+		}
+	}
+}

@@ -471,6 +471,7 @@ func greyProfile(n uint16) []byte {
 // greyOf is a grey profile of one tone curve tag, ktrc.
 func greyOf(ktrc []byte) []byte {
 	header := make([]byte, 128)
+	header[8] = 2 // version 2, as grey profiles of cameras and scanners mostly are
 	copy(header[12:], "mntr")
 	copy(header[16:], "GRAY")
 	copy(header[20:], "XYZ ")
@@ -1980,8 +1981,11 @@ func TestThroughSipsBlackIsRefused(t *testing.T) {
 		t.Skip("only macOS's sips decodes a 12-bit JPEG")
 	}
 	b := twelveBitJPEG(48, 32, func(bx, by int) int { return 1000 + 300*bx })
+	// A grey profile of version 0, which ColorSync reads as black.
+	profile := greyProfile(256)
+	profile[8] = 0
 	var err error
-	if b, err = jpegseg.WithICC(b, greyProfile(256)); err != nil {
+	if b, err = jpegseg.WithICC(b, profile); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "g.jpg")
@@ -2781,5 +2785,29 @@ func TestAGreyWithAChunkBeforeItsIHDRIsGrey(t *testing.T) {
 	}
 	if _, ok := img.(*image.Gray); !ok {
 		t.Errorf("a grey PNG with a chunk before its IHDR made a %T", img)
+	}
+}
+
+// A JPEG whose profile's colorants make no space -- none at all -- is
+// read as sRGB, the profile passed over as browsers pass it over: not
+// black, and not the system's to read.
+func TestAProfileOfNoSpaceIsPassedOver(t *testing.T) {
+	runs := watchSips(t)
+	dir := t.TempDir()
+	img := marked(64, 48)
+	trc := paraOf(3, 2.4, 1/1.055, 0.055/1.055, 1/12.92, 0.04045)
+	plain, err := Process(t.Context(), writeJPEG(t, dir, "plain.jpg", img, 0, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Process(t.Context(), writeJPEG(t, dir, "none.jpg", img, 0, rgbProfile([3][3]float64{}, [3][]byte{trc, trc, trc})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.PixelHash != plain.PixelHash || r.Profile != nil || !redAt(t, r.Renditions[0], 0.02, 0.02) {
+		t.Error("a profile of no space not passed over")
+	}
+	if n := runs(); n != 0 {
+		t.Errorf("sips run %d times", n)
 	}
 }

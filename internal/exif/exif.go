@@ -43,10 +43,17 @@ func Orientation(tiff []byte) (int, error) {
 	if ifd+2+n*12 > uint64(len(tiff)) {
 		return 0, fmt.Errorf("exif: IFD0's %d entries run past the %d bytes", n, len(tiff))
 	}
+	// Every entry looked at: a second orientation, which TIFF does not
+	// allow, may say otherwise than the first, and which is meant is not
+	// guessed at.
+	found := 0
 	for i := range n {
 		entry := tiff[ifd+2+i*12:][:12]
 		if order.Uint16(entry) != tagOrientation {
 			continue
+		}
+		if found != 0 {
+			return 0, errors.New("exif: two orientations")
 		}
 		// SHORT (3), one of them, held in the entry itself.
 		if typ, count := order.Uint16(entry[2:]), order.Uint32(entry[4:]); typ != 3 || count != 1 {
@@ -56,7 +63,10 @@ func Orientation(tiff []byte) (int, error) {
 		if v < 1 || v > 8 {
 			return 0, fmt.Errorf("exif: orientation %d, not 1 to 8", v)
 		}
-		return v, nil
+		found = v
 	}
-	return 0, ErrNoOrientation
+	if found == 0 {
+		return 0, ErrNoOrientation
+	}
+	return found, nil
 }
