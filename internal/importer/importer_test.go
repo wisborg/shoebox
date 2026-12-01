@@ -69,7 +69,7 @@ func setUp(t *testing.T) (*store.Store, *library.Library, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	lib, err := library.Open(t.Context(), filepath.Join(data, "media"))
+	lib, err := library.Open(filepath.Join(data, "media"))
 	if err != nil {
 		t.Fatal(err)
 	}

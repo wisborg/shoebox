@@ -221,7 +221,7 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 	defer st.Close()
 	// The library only here: the commands that read and change albums
 	// neither need it nor make it.
-	lib, err := library.Open(ctx, filepath.Join(dir, "media"))
+	lib, err := library.Open(filepath.Join(dir, "media"))
 	if err != nil {
 		return err
 	}
