@@ -25,6 +25,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/wisborg/shoebox/internal/fsync"
 	"modernc.org/sqlite" // the "sqlite" driver
 )
 
@@ -56,12 +57,22 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// Created by us, readable by its owner alone, as it will hold where and
 	// when each photo was taken: SQLite would create it by the umask, and
 	// gives its WAL and shared-memory files the database's own mode.
+	_, err = os.Stat(abs)
+	made := errors.Is(err, fs.ErrNotExist)
 	f, err := os.OpenFile(abs, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if err := f.Close(); err != nil {
 		return nil, err
+	}
+	// Made, it is synced into its directory, so that it is there after a
+	// power cut: SQLite syncs what it writes to the file, not the file's
+	// name in its directory.
+	if made {
+		if err := fsync.Dir(filepath.Dir(abs)); err != nil {
+			return nil, err
+		}
 	}
 	// A file: URI, so that a ? or # in the path is escaped, not taken for
 	// the start of the options. Not journal_mode, which is set once, below. busy_timeout before anything else, so a
@@ -233,7 +244,7 @@ const MaxTitle = 200
 // CheckTitle reports what is wrong with t as an album's title, if anything.
 // A title is shown to every visitor of the album, as text: one line of
 // valid UTF-8, with something in it to see -- not only spaces, nor only
-// characters that are not drawn (U+200B and the like) -- and no control
+// characters that are not drawn (blank) -- and no control
 // characters, line or paragraph separators, or marks that turn the
 // direction text is shown in, which could make it read as something it is
 // not.
@@ -249,12 +260,21 @@ func CheckTitle(t string) error {
 		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || unicode.In(r, unicode.Zl, unicode.Zp) {
 			return fmt.Errorf("a title must not hold the control character %U", r)
 		}
-		seen = seen || !unicode.IsSpace(r) && !unicode.Is(unicode.Cf, r)
+		seen = seen || !blank(r)
 	}
 	if !seen {
 		return errors.New("a title must have something in it to see")
 	}
 	return nil
+}
+
+// blank reports whether r draws nothing: a space; a character of format
+// (Cf: U+200B and the like); one Unicode says to show as nothing where it
+// is not understood (Other_Default_Ignorable_Code_Point: the Hangul
+// fillers, U+034F, U+180B-180F...) or a variation selector; or U+2800, the
+// braille pattern of no dots.
+func blank(r rune) bool {
+	return unicode.IsSpace(r) || unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) || r == '\u2800'
 }
 
 // Album is an album, with the number of photos it holds.
@@ -265,19 +285,42 @@ type Album struct {
 	Photos    int
 }
 
-// AlbumFor returns the album imported from the folder source, making it if
-// there is none, with the id id and the title title, unpublished. made
-// reports whether it was made now. An album found keeps its own title:
-// one given it since its first import is not undone by the next.
-func (s *Store) AlbumFor(ctx context.Context, source, id, title string) (a Album, made bool, err error) {
+// AddToFolder puts the photo photoID last in the album imported from the
+// folder source (AddToAlbum), making the album if there is none, with the
+// id id and the title title, unpublished; made reports whether it was made
+// now. All in one transaction, so that no album is made without a photo in
+// it. An album found keeps its own title: one given it since its first
+// import is not undone by the next. The album is returned as it is after.
+func (s *Store) AddToFolder(ctx context.Context, source, id, title, photoID string) (a Album, made, added bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Album{}, false, false, err
+	}
+	defer tx.Rollback()
+	if a, made, err = albumFor(ctx, tx, source, id, title); err != nil {
+		return Album{}, false, false, err
+	}
+	if added, err = addTo(ctx, tx, a.ID, photoID); err != nil {
+		return Album{}, false, false, err
+	}
+	if a, err = album(ctx, tx, `a.id = ?`, a.ID); err != nil {
+		return Album{}, false, false, err
+	}
+	return a, made, added, tx.Commit()
+}
+
+// AlbumOf returns the album imported from the folder source, or ErrNotFound.
+func (s *Store) AlbumOf(ctx context.Context, source string) (Album, error) {
+	return album(ctx, s.db, `a.source = ?`, source)
+}
+
+// albumFor returns the album imported from the folder source, in the
+// transaction tx, making it if there is none (AddToFolder); made reports
+// whether it was made now.
+func albumFor(ctx context.Context, tx *sql.Tx, source, id, title string) (Album, bool, error) {
 	if err := CheckTitle(title); err != nil {
 		return Album{}, false, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Album{}, false, err
-	}
-	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `INSERT INTO albums (id, title, source) VALUES (?, ?, ?) ON CONFLICT (source) DO NOTHING`, id, title, source)
 	if err != nil {
 		return Album{}, false, err
@@ -286,10 +329,8 @@ func (s *Store) AlbumFor(ctx context.Context, source, id, title string) (a Album
 	if err != nil {
 		return Album{}, false, err
 	}
-	if a, err = album(ctx, tx, `a.source = ?`, source); err != nil {
-		return Album{}, false, err
-	}
-	return a, n == 1, tx.Commit()
+	a, err := album(ctx, tx, `a.source = ?`, source)
+	return a, n == 1, err
 }
 
 // querier is what a transaction and the database both do.
@@ -438,6 +479,14 @@ func (s *Store) AddToAlbum(ctx context.Context, albumID, photoID string) (added 
 		return false, err
 	}
 	defer tx.Rollback()
+	if added, err = addTo(ctx, tx, albumID, photoID); err != nil {
+		return false, err
+	}
+	return added, tx.Commit()
+}
+
+// addTo is AddToAlbum, in the transaction tx.
+func addTo(ctx context.Context, tx *sql.Tx, albumID, photoID string) (bool, error) {
 	res, err := tx.ExecContext(ctx, `INSERT INTO album_photos (album_id, photo_id, position)
 		SELECT ?, ?, COALESCE(MAX(position), -1) + 1 FROM album_photos WHERE album_id = ?
 		ON CONFLICT (album_id, photo_id) DO NOTHING`, albumID, photoID, albumID)
@@ -445,10 +494,7 @@ func (s *Store) AddToAlbum(ctx context.Context, albumID, photoID string) (added 
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n == 1, tx.Commit()
+	return n == 1, err
 }
 
 // Photo returns the photo id.

@@ -18,9 +18,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
@@ -38,7 +42,14 @@ photo's files.
 `
 
 func main() {
+	// The first Ctrl-C stops what is being done, as cleanly as it can be
+	// stopped; then Ctrl-C is the system's again, so that a second stops
+	// shoebox at once if winding down takes long (a database another holds).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	switch {
@@ -142,6 +153,12 @@ func open(ctx context.Context, dir string, create bool) (*store.Store, *library.
 }
 
 func runImport(ctx context.Context, data, folder string, stdout, stderr io.Writer) error {
+	// The folder first: a mistyped one makes no Shoebox.
+	if info, err := os.Stat(folder); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return fmt.Errorf("%s: not a folder", folder)
+	}
 	st, lib, err := open(ctx, data, true)
 	if err != nil {
 		return err
@@ -159,7 +176,7 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 		if s.Err != nil {
 			line = fmt.Sprintf("%d/%d  %s  %s: %v", s.Done, s.Total, s.Name, s.Outcome, s.Err)
 		}
-		fmt.Fprintln(stderr, line)
+		fmt.Fprintln(stderr, printable(line))
 	})
 	report(stdout, sum, data)
 	return err
@@ -179,21 +196,56 @@ func report(w io.Writer, sum importer.Summary, data string) {
 		fmt.Fprintln(w, "No photo was imported, so no album was made.")
 		return
 	}
-	fmt.Fprintf(w, "%d added to the album %s, which holds %d.\n", sum.Added, shellQuote(sum.Album.Title), sum.Album.Photos)
+	quote := quoter(runtime.GOOS)
 	if sum.Album.Published {
+		// Its photos are shown as they are added: say so, as those added
+		// are seen by anyone now.
+		shown := ""
+		if sum.Added > 0 {
+			shown = ": shown to anyone now"
+		}
+		fmt.Fprintf(w, "%d added to the published album %s, which holds %d%s.\n", sum.Added, quote(sum.Album.Title), sum.Album.Photos, shown)
 		return
 	}
+	fmt.Fprintf(w, "%d added to the album %s, which holds %d.\n", sum.Added, quote(sum.Album.Title), sum.Album.Photos)
 	cmd := "shoebox album"
 	if data != "data" {
-		cmd += " -data " + shellQuote(data)
+		cmd += " -data " + quote(data)
 	}
 	if sum.Album.Title == sum.Proposed {
 		fmt.Fprintf(w, "The album is unpublished. Its title is its folder's name: look at it before publishing it.\n"+
-			"  %s -title %s %s\n", cmd, shellQuote(sum.Album.Title), sum.Album.ID)
+			"  %s -title %s %s\n", cmd, quote(sum.Album.Title), sum.Album.ID)
 	} else {
 		fmt.Fprintln(w, "The album is unpublished.")
 	}
 	fmt.Fprintf(w, "  %s -publish %s\n", cmd, sum.Album.ID)
+}
+
+// printable is s with each character a terminal would act on rather than
+// show -- escapes, carriage returns, a file name's newlines -- written as
+// Go writes it in a string (\x1b, \r, \n), so that a file's name cannot
+// move the cursor, retitle the window, or pass for other lines.
+func printable(s string) string {
+	if !strings.ContainsFunc(s, notShown) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if notShown(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// notShown reports whether a terminal would act on r rather than show it,
+// or show nothing: control characters, and those of format, among them the
+// marks that turn the direction text is shown in.
+func notShown(r rune) bool {
+	return r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
 }
 
 func runAlbums(ctx context.Context, data string, stdout io.Writer) error {
@@ -248,8 +300,17 @@ func runAlbum(ctx context.Context, data, id string, titled bool, title string, p
 	return nil
 }
 
-// shellQuote quotes s for a POSIX shell, so that a title shown as a
-// command to run is run as it reads.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+// powerShellQuotes doubles each quote mark PowerShell takes to end a
+// string in single quotes: the curly ones too, as "Bob\u2019s" is a folder's
+// name a Mac gives as often as "Bob's".
+var powerShellQuotes = strings.NewReplacer("'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019", "\u201a", "\u201a\u201a", "\u201b", "\u201b\u201b")
+
+// quoter quotes a word for the shell of the system goos, so that a command
+// shown to run is run as it reads: a POSIX shell's, or on Windows
+// PowerShell's (cmd.exe's quoting cannot hold every title).
+func quoter(goos string) func(string) string {
+	if goos == "windows" {
+		return func(s string) string { return "'" + powerShellQuotes.Replace(s) + "'" }
+	}
+	return func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 }

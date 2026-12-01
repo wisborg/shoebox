@@ -112,7 +112,7 @@ func TestFolder(t *testing.T) {
 	// A link to a folder is a folder, passed over; a link to a photo, the photo.
 	elsewhere := t.TempDir()
 	if err := os.Symlink(elsewhere, filepath.Join(dir, "Day 2")); err != nil {
-		t.Fatal(err)
+		t.Skip("links cannot be made here:", err)
 	}
 	write(t, filepath.Join(elsewhere, "y.jpg"), photo(t, 7))
 	if err := os.Symlink(filepath.Join(elsewhere, "y.jpg"), filepath.Join(dir, "i.jpg")); err != nil {
@@ -304,6 +304,18 @@ func TestFolderOfNoPhotos(t *testing.T) {
 	if albums, _ := st.Albums(t.Context()); len(albums) != 0 {
 		t.Errorf("albums %v", albums)
 	}
+	// Once it has an album, the album is said, though no photo was put in
+	// it now.
+	write(t, filepath.Join(dir, "p.jpg"), photo(t, 9))
+	first, err := Folder(t.Context(), st, lib, dir, nil)
+	if err != nil || first.Album.Photos != 1 {
+		t.Fatalf("%+v, %v", first, err)
+	}
+	os.Remove(filepath.Join(dir, "p.jpg"))
+	again, err := Folder(t.Context(), st, lib, dir, nil)
+	if err != nil || again.Album != first.Album || again.Made || again.Added != 0 {
+		t.Errorf("%+v, %v", again, err)
+	}
 }
 
 // The same folder, named in another letter case, on a file system that
@@ -356,6 +368,23 @@ func TestCanonical(t *testing.T) {
 	}
 }
 
+// Stopped before its first photo: the album an import before made is said.
+func TestFolderStoppedAtOnce(t *testing.T) {
+	st, lib, _ := setUp(t)
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "p.jpg"), photo(t, 20))
+	first, err := Folder(t.Context(), st, lib, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sum, err := Folder(ctx, st, lib, dir, nil)
+	if !errors.Is(err, context.Canceled) || sum.Album != first.Album {
+		t.Errorf("%+v, %v; want %+v", sum.Album, err, first.Album)
+	}
+}
+
 func TestFolderThatIsNot(t *testing.T) {
 	st, lib, _ := setUp(t)
 	if _, err := Folder(t.Context(), st, lib, filepath.Join(t.TempDir(), "nope"), nil); err == nil {
@@ -375,6 +404,7 @@ func TestTitle(t *testing.T) {
 		"a\u202eb":                         "a b",
 		"a\u2028b":                         "a b",
 		"\u200b":                           "Untitled",
+		"\u3164":                           "Untitled",
 		"\u2060\ufeff":                     "Untitled",
 		"\xffx":                            "�x",
 		"":                                 "Untitled",
@@ -419,7 +449,7 @@ func TestTitleCutsBetweenCharacters(t *testing.T) {
 // Whatever a folder is named, its proposed title is one a title may be:
 // else a folder could fail to import for its name alone.
 func FuzzTitle(f *testing.F) {
-	for _, s := range []string{"Rome", "a‮b", "​", "é", "\U0001F1E9\U0001F1F0", "\xff", strings.Repeat("\U0001F469‍", 150)} {
+	for _, s := range []string{"Rome", "a\u202eb", "\u200b", "\u3164", "e\u0301", "\U0001F1E9\U0001F1F0", "\xff", strings.Repeat("\U0001F469\u200d", 150)} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, name string) {

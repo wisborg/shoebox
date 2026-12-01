@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -122,4 +123,50 @@ func TestPutFails(t *testing.T) {
 	if err := l.Remove("../.."); err == nil {
 		t.Error("Remove took an id not made by NewID")
 	}
+}
+
+// A sync that fails, before the rename or after it, leaves nothing of the
+// photo behind.
+func TestPutFailsToSync(t *testing.T) {
+	defer func(f func(*os.Root, string) error) { syncDir = f }(syncDir)
+	for _, failing := range []func(id string) string{
+		func(id string) string { return dir(id) + ".part" },
+		func(id string) string { return path.Join(id[:2], id[2:4]) },
+		func(id string) string { return id[:2] },
+		func(string) string { return "." },
+	} {
+		l, dir := open(t)
+		id := NewID()
+		syncDir = func(root *os.Root, name string) error {
+			if name == failing(id) {
+				return errors.New("no")
+			}
+			return nil
+		}
+		if err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err == nil {
+			t.Errorf("%s: a failed sync was not said", failing(id))
+		}
+		if entries, _ := os.ReadDir(filepath.Join(dir, id[:2], id[2:4])); len(entries) != 0 {
+			t.Errorf("%s: left %v", failing(id), entries)
+		}
+	}
+}
+
+// media/, made, is there whatever is in it: Open makes it, and makes what it
+// is in.
+func TestOpenMakes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data", "media")
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Errorf("%v, %v", info, err)
+	}
+	// Again, there already.
+	if l, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
 }

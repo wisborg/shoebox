@@ -29,6 +29,22 @@ func open(t *testing.T) (*Store, string) {
 	return s, path
 }
 
+// albumOf is the album of the folder source, made if it is not there:
+// AddToFolder without a photo, as only a test makes one.
+func albumOf(t *testing.T, s *Store, source, id, title string) (Album, bool, error) {
+	t.Helper()
+	tx, err := s.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	a, made, err := albumFor(t.Context(), tx, source, id, title)
+	if err != nil {
+		return Album{}, false, err
+	}
+	return a, made, tx.Commit()
+}
+
 func photo(id, pixels string, sizes ...Size) Photo {
 	return Photo{ID: id, Width: 40, Height: 30, PixelHash: pixels, ThumbHash: []byte{1, 2, 3}, Space: "sRGB", AsStored: true, Renditions: sizes}
 }
@@ -83,7 +99,7 @@ func TestOpenSetsItsPragmas(t *testing.T) {
 func TestOpenAgainKeepsWhatIsThere(t *testing.T) {
 	s, path := open(t)
 	ctx := t.Context()
-	if _, _, err := s.AlbumFor(ctx, "/f", "a1", "F"); err != nil {
+	if _, _, err := albumOf(t, s, "/f", "a1", "F"); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -164,17 +180,17 @@ func TestCheckTitle(t *testing.T) {
 			t.Errorf("%q: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", " \t", "   ", "\u200b", "\u2060 \ufeff", "a\u2028b", "a\u2029b", "a\nb", "a\x00b", "a\u202eb", "a\u2066b", "a\u200fb", "\xff", strings.Repeat("é", MaxTitle+1)} {
+	for _, bad := range []string{"", " \t", "   ", "\u200b", "\u2060 \ufeff", "\u3164", "\u115f\u1160", "\uffa0", "\u2800", "\u034f", "\ufe0f", "\u180b", "a\u2028b", "a\u2029b", "a\nb", "a\x00b", "a\u202eb", "a\u2066b", "a\u200fb", "\xff", strings.Repeat("é", MaxTitle+1)} {
 		if err := CheckTitle(bad); err == nil {
 			t.Errorf("%q: taken", bad)
 		}
 	}
 }
 
-func TestAlbumFor(t *testing.T) {
+func TestAlbumOfAFolder(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
-	a, made, err := s.AlbumFor(ctx, "/photos/Italy", "a1", "Italy")
+	a, made, err := albumOf(t, s, "/photos/Italy", "a1", "Italy")
 	if err != nil || !made || a != (Album{ID: "a1", Title: "Italy"}) {
 		t.Fatalf("%+v, %v, %v", a, made, err)
 	}
@@ -182,18 +198,18 @@ func TestAlbumFor(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The same folder again: the same album, its title as given since.
-	a, made, err = s.AlbumFor(ctx, "/photos/Italy", "a2", "Italy")
+	a, made, err = albumOf(t, s, "/photos/Italy", "a2", "Italy")
 	if err != nil || made || a != (Album{ID: "a1", Title: "Italy, 2019"}) {
 		t.Fatalf("%+v, %v, %v", a, made, err)
 	}
-	b, made, err := s.AlbumFor(ctx, "/photos/France", "a2", "France")
+	b, made, err := albumOf(t, s, "/photos/France", "a2", "France")
 	if err != nil || !made || b.ID != "a2" {
 		t.Fatalf("%+v, %v, %v", b, made, err)
 	}
-	if _, _, err := s.AlbumFor(ctx, "/photos/x", "a3", "a\nb"); err == nil {
+	if _, _, err := albumOf(t, s, "/photos/x", "a3", "a\nb"); err == nil {
 		t.Error("a title of two lines was taken")
 	}
-	if _, _, err := s.AlbumFor(ctx, "/photos/y", "a1", "Y"); err == nil {
+	if _, _, err := albumOf(t, s, "/photos/y", "a1", "Y"); err == nil {
 		t.Error("an id taken twice")
 	}
 }
@@ -201,7 +217,7 @@ func TestAlbumFor(t *testing.T) {
 func TestSetTitleAndPublished(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
-	if _, _, err := s.AlbumFor(ctx, "/f", "a1", "F"); err != nil {
+	if _, _, err := albumOf(t, s, "/f", "a1", "F"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetPublished(ctx, "a1", true); err != nil {
@@ -303,7 +319,7 @@ func TestAddToAlbum(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
 	for _, a := range []string{"a1", "a2"} {
-		if _, _, err := s.AlbumFor(ctx, "/"+a, a, a); err != nil {
+		if _, _, err := albumOf(t, s, "/"+a, a, a); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -348,7 +364,7 @@ func TestAlbumsByTitle(t *testing.T) {
 	ctx := t.Context()
 	for i, title := range []string{"b", "a", "c"} {
 		id := string(rune('x' + i))
-		if _, _, err := s.AlbumFor(ctx, "/"+id, id, title); err != nil {
+		if _, _, err := albumOf(t, s, "/"+id, id, title); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -426,4 +442,38 @@ func TestOpenWaitsToSwitchToWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
+}
+
+func TestAddToFolder(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	for _, p := range []string{"p1", "p2"} {
+		if _, _, err := s.AddPhoto(ctx, photo(p, "pix"+p, Size{4, 3}), "f"+p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.AlbumOf(ctx, "/f"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("before: %v", err)
+	}
+	a, made, added, err := s.AddToFolder(ctx, "/f", "a1", "F", "p1")
+	if err != nil || !made || !added || a != (Album{ID: "a1", Title: "F", Photos: 1}) {
+		t.Fatalf("%+v, %v, %v, %v", a, made, added, err)
+	}
+	a, made, added, err = s.AddToFolder(ctx, "/f", "a2", "G", "p2")
+	if err != nil || made || !added || a != (Album{ID: "a1", Title: "F", Photos: 2}) {
+		t.Fatalf("%+v, %v, %v, %v", a, made, added, err)
+	}
+	if a, err := s.AlbumOf(ctx, "/f"); err != nil || a.ID != "a1" {
+		t.Errorf("AlbumOf: %+v, %v", a, err)
+	}
+	// A photo that is not there: no album made.
+	if _, _, _, err := s.AddToFolder(ctx, "/g", "a3", "G", "nope"); err == nil {
+		t.Error("a photo that is not there was put in an album")
+	}
+	if _, err := s.AlbumOf(ctx, "/g"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("an album was made of /g: %v", err)
+	}
+	if _, _, _, err := s.AddToFolder(ctx, "/h", "a4", "", "p1"); err == nil {
+		t.Error("an empty title was taken")
+	}
 }

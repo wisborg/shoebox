@@ -26,6 +26,9 @@ func shoebox(t *testing.T, args ...string) (string, string, error) {
 // arguments a shell gives shoebox when it is run as printed.
 func suggested(t *testing.T, out string) [][]string {
 	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no POSIX shell to run the commands suggested:", err)
+	}
 	var cmds [][]string
 	for line := range strings.Lines(out) {
 		line = strings.TrimSpace(line)
@@ -109,10 +112,18 @@ func TestImportThenPublish(t *testing.T) {
 	if err != nil || !regexp.MustCompile(id+` +1 +published +Holiday\n`).MatchString(out) {
 		t.Errorf("albums: %q, %v", out, err)
 	}
-	// Again, published: nothing more to do.
+	// Again, published, with a photo more: nothing to do, but the photo
+	// is shown to anyone now, and that is said.
+	b.Reset()
+	jpeg.Encode(&b, image.NewGray(image.Rect(0, 0, 9, 9)), nil)
+	os.WriteFile(filepath.Join(folder, "q.jpg"), b.Bytes(), 0o600)
 	out, _, err = shoebox(t, "import", "-data", data, folder)
-	if err != nil || strings.Contains(out, "unpublished") || strings.Contains(out, "shoebox album") {
+	if err != nil || strings.Contains(out, "unpublished") || strings.Contains(out, "shoebox album") ||
+		!strings.Contains(out, "1 added to the published album 'Holiday', which holds 2: shown to anyone now.") {
 		t.Errorf("again, published: %q, %v", out, err)
+	}
+	if out, _, err = shoebox(t, "import", "-data", data, folder); err != nil || !strings.HasSuffix(out, "0 added to the published album 'Holiday', which holds 2.\n") {
+		t.Errorf("again, published, nothing new: %q, %v", out, err)
 	}
 	// -title "" is a title given, and refused, not no title.
 	if _, _, err = shoebox(t, "album", "-data", data, "-title", "", id); err == nil {
@@ -141,6 +152,52 @@ func TestImportIntoTheDefault(t *testing.T) {
 	for _, cmd := range suggested(t, out) {
 		if slices.Contains(cmd, "-data") {
 			t.Errorf("suggested %q", cmd)
+		}
+	}
+}
+
+// A folder that is not there, or not a folder, makes no Shoebox.
+func TestImportOfNoFolder(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	file := filepath.Join(t.TempDir(), "f.txt")
+	os.WriteFile(file, nil, 0o600)
+	for _, folder := range []string{filepath.Join(t.TempDir(), "nope"), file} {
+		if _, _, err := shoebox(t, "import", "-data", data, folder); err == nil {
+			t.Errorf("%s imported", folder)
+		}
+		if _, err := os.Stat(data); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: the data directory was made: %v", folder, err)
+		}
+	}
+}
+
+// A file's name is shown as it is unless a terminal would act on it.
+func TestProgressIsPrintable(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	folder := t.TempDir()
+	name := "x\x1b]0;owned\x07\r\u202eDONE.txt"
+	if err := os.WriteFile(filepath.Join(folder, name), []byte("notes"), 0o600); err != nil {
+		t.Skip(err)
+	}
+	os.WriteFile(filepath.Join(folder, "Caf\u00e9.txt"), []byte("notes"), 0o600)
+	_, progress, err := shoebox(t, "import", "-data", data, folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") {
+		t.Errorf("progress: %q", progress)
+	}
+}
+
+func TestQuoter(t *testing.T) {
+	for _, c := range []struct{ goos, in, want string }{
+		{"darwin", "Bob's $HOME", `'Bob'\''s $HOME'`},
+		{"linux", "a", "'a'"},
+		{"windows", "Bob's $HOME", "'Bob''s $HOME'"},
+		{"windows", "Bob\u2019s \u2018x\u201a\u201b", "'Bob\u2019\u2019s \u2018\u2018x\u201a\u201a\u201b\u201b'"},
+	} {
+		if got := quoter(c.goos)(c.in); got != c.want {
+			t.Errorf("%s: %q, want %q", c.goos, got, c.want)
 		}
 	}
 }

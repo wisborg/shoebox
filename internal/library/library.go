@@ -14,9 +14,10 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"runtime"
+	"path/filepath"
 	"strings"
 
+	"github.com/wisborg/shoebox/internal/fsync"
 	"github.com/wisborg/shoebox/internal/media"
 )
 
@@ -27,9 +28,16 @@ type Library struct {
 
 // Open opens the media directory dir, making it if it is not there:
 // readable by its owner alone, as the photos in it are not all published.
+// Made, it is synced into the directory it is in, as the photos' own
+// directories are into it (Put).
 func Open(dir string) (*Library, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := fsync.Dir(filepath.Dir(dir)); err != nil {
+			return nil, err
+		}
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -75,7 +83,7 @@ func Name(w, h int) string { return fmt.Sprintf("%d.jpg", max(w, h)) }
 // disk before Put returns, so that a photo recorded after it (store) has
 // its files even if the power is lost then: a file system need not write
 // a directory's entries when the files in it are synced, nor a rename when
-// the next file is.
+// the next file is. (One that cannot sync a directory is let be: fsync.)
 func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 	if err := checkID(id); err != nil {
 		return err
@@ -88,8 +96,13 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 	if err := l.root.Mkdir(part, 0o700); err != nil {
 		return err
 	}
+	// Whatever fails, nothing of the photo is left: not its renditions
+	// written, nor, if a sync after the rename fails, its directory.
+	renamed := false
 	defer func() {
-		if err != nil {
+		if err != nil && renamed {
+			l.root.RemoveAll(final)
+		} else if err != nil {
 			l.root.RemoveAll(part)
 		}
 	}()
@@ -98,33 +111,24 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 			return err
 		}
 	}
-	if err := l.syncDir(part); err != nil {
+	if err := syncDir(l.root, part); err != nil {
 		return err
 	}
 	if err := l.root.Rename(part, final); err != nil {
 		return err
 	}
+	renamed = true
 	// And the directories above, up to media/, as either may have been made
 	// for this photo.
 	for d := path.Dir(final); ; d = path.Dir(d) {
-		if err := l.syncDir(d); err != nil || d == "." {
+		if err := syncDir(l.root, d); err != nil || d == "." {
 			return err
 		}
 	}
 }
 
-// syncDir puts the directory name's entries through to the disk. Not on
-// Windows, which syncs no directory (and whose NTFS logs its entries).
-func (l *Library) syncDir(name string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	f, err := l.root.Open(name)
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Sync(), f.Close())
-}
+// syncDir is fsync.DirIn, but in tests of what follows its failing.
+var syncDir = fsync.DirIn
 
 // write writes data to a new file at name, through to the disk.
 func (l *Library) write(name string, data []byte) error {

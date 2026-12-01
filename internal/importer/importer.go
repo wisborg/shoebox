@@ -71,8 +71,8 @@ type Step struct {
 // Summary is what an import did.
 type Summary struct {
 	// Album is the folder's album, as it is after the import, or none (ID
-	// "") if no photo was found in it: no album is made of a folder with
-	// none.
+	// "") if it has none: no album is made of a folder until a photo is
+	// found in it.
 	Album store.Album
 	// Made is whether the album was made now, not found from an import of
 	// the folder before.
@@ -129,11 +129,13 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		}
 	}
 	sum.Proposed = Title(filepath.Base(abs))
-	// However the import ends, the album as it is now: one stopped
-	// part-way has photos it had not.
+	// However the import ends, the folder's album: as each photo put in it
+	// left it (put), or, if none was put in it now, as an import before
+	// made it -- looked for even if ctx is done, so that an import stopped
+	// before its first photo says what album it would have added to.
 	defer func() {
-		if sum.Album.ID != "" {
-			if a, err := st.Album(context.WithoutCancel(ctx), sum.Album.ID); err == nil {
+		if sum.Album.ID == "" {
+			if a, err := st.AlbumOf(context.WithoutCancel(ctx), abs); err == nil {
 				sum.Album = a
 			}
 		}
@@ -161,15 +163,15 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 }
 
 // put puts the photo id in the album of the folder source, making the
-// album if this is its first photo.
+// album with it if this is its first photo: in one transaction, so that no
+// album is made with no photo in it.
 func (sum *Summary) put(ctx context.Context, st *store.Store, source, id string) (bool, error) {
-	if sum.Album.ID == "" {
-		var err error
-		if sum.Album, sum.Made, err = st.AlbumFor(ctx, source, library.NewID(), sum.Proposed); err != nil {
-			return false, err
-		}
+	a, made, added, err := st.AddToFolder(ctx, source, library.NewID(), sum.Proposed, id)
+	if err != nil {
+		return false, err
 	}
-	return st.AddToAlbum(ctx, sum.Album.ID, id)
+	sum.Album, sum.Made = a, sum.Made || made
+	return added, nil
 }
 
 // isDir reports whether path is a directory, through a link.
