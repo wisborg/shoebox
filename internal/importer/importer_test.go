@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -225,11 +226,12 @@ func TestFolderWithLinks(t *testing.T) {
 	}
 }
 
-// The album cannot be looked at as the import ends: said, not taken for
-// none.
 // "link/../photos" is the photos beside where the link leads, as the
 // system takes it, not ./photos.
 func TestFolderThroughLinkDotDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("realpath is filepath.Abs on Windows")
+	}
 	st, lib, _ := setUp(t)
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -250,6 +252,8 @@ func TestFolderThroughLinkDotDot(t *testing.T) {
 	}
 }
 
+// The album cannot be looked at as the import ends: said, not taken for
+// none.
 func TestFolderCannotSayItsAlbum(t *testing.T) {
 	st, lib, _ := setUp(t)
 	dir := t.TempDir()

@@ -470,52 +470,176 @@ func TestOpenWhenTheWaitFails(t *testing.T) {
 	l.Close()
 }
 
+// holdOthers takes the lock file of the library in dir exclusively, as
+// another's sweep would, and returns what lets go of it.
+func holdOthers(t *testing.T, dir string) func() {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, tmp, lockName), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile(f, true, true); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	return func() { f.Close() }
+}
+
+// heldByAnother reports whether the lock file of the library in dir is held,
+// as another process would find it: a fresh file of it cannot be locked
+// exclusively.
+func heldByAnother(t *testing.T, dir string) bool {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, tmp, lockName), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	err = lockFile(f, true, true)
+	return busy(err)
+}
+
+// registered waits for n locks to be registered in this process.
+func registered(t *testing.T, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		holding.Lock()
+		got := len(holding.locks)
+		holding.Unlock()
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d locks registered, want %d", got, n)
+		}
+	}
+}
+
 // A second library of the directory in this process waits for the first
 // to have its lock, rather than going on as if it had.
 func TestOpenWaitsForTheFirst(t *testing.T) {
 	locks(t)
 	l, dir := open(t)
 	l.Close()
-	f, err := os.OpenFile(filepath.Join(dir, tmp, lockName), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if err := lockFile(f, true, true); err != nil { // another's sweep
-		t.Fatal(err)
-	}
+	let := holdOthers(t, dir)
+	defer let()
 	opened := make(chan *Library, 2)
-	go func() {
+	open := func() {
 		l, err := Open(t.Context(), dir)
 		if err != nil {
 			t.Error(err)
 		}
 		opened <- l
-	}()
-	// The first is waiting, registered; then the second.
-	for {
-		holding.Lock()
-		n := len(holding.locks)
-		holding.Unlock()
-		if n == 1 {
-			break
-		}
-		time.Sleep(time.Millisecond)
 	}
-	go func() {
-		l, err := Open(t.Context(), dir)
-		if err != nil {
-			t.Error(err)
-		}
-		opened <- l
-	}()
+	registered(t, 0)
+	go open()
+	registered(t, 1) // the first, waiting
+	go open()
 	select {
 	case <-opened:
 		t.Fatal("opened while another sweeps")
 	case <-time.After(200 * time.Millisecond):
 	}
-	f.Close() // the sweep done
+	let() // the sweep done
 	for range 2 {
-		(<-opened).Close()
+		if l := <-opened; l != nil {
+			l.Close()
+		}
+	}
+}
+
+// The first gives up waiting (its ctx done): the second does not take its
+// unlocked file for a lock, but takes one itself.
+func TestOpenAfterTheFirstGivesUp(t *testing.T) {
+	locks(t)
+	l, dir := open(t)
+	l.Close()
+	let := holdOthers(t, dir)
+	defer let()
+	registered(t, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := Open(ctx, dir)
+		firstDone <- err
+	}()
+	registered(t, 1)
+	second := make(chan *Library, 1)
+	go func() {
+		l, err := Open(t.Context(), dir)
+		if err != nil {
+			t.Error(err)
+		}
+		second <- l
+	}()
+	time.Sleep(50 * time.Millisecond) // the second waiting on the first
+	cancel()
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the first: %v", err)
+	}
+	let()
+	l2 := <-second
+	if l2 == nil {
+		t.FailNow()
+	}
+	defer l2.Close()
+	if !heldByAnother(t, dir) {
+		t.Error("the second holds no lock")
+	}
+}
+
+// Another holds the lock for longer than lockWait: the library goes on
+// without one.
+func TestOpenGoesOnWithoutTheLock(t *testing.T) {
+	locks(t)
+	defer func(d time.Duration) { lockWait = d }(lockWait)
+	lockWait = 100 * time.Millisecond
+	l, dir := open(t)
+	l.Close()
+	let := holdOthers(t, dir)
+	defer let()
+	start := time.Now()
+	l, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if d := time.Since(start); d < lockWait || d > 5*time.Second {
+		t.Errorf("waited %v", d)
+	}
+}
+
+// The step from exclusive to shared, which flock does not do as one, finds
+// another took it between: waited for. Failing otherwise: the lock let go of.
+func TestOpenStepsDown(t *testing.T) {
+	defer func(f func(*os.File, bool, bool) error, u func(*os.File) error) { locking, unlocking = f, u }(locking, unlocking)
+	first, dir := open(t)
+	first.Close()
+	for _, c := range []struct {
+		name     string
+		down     []error // what each shared try answers
+		unlocked bool
+	}{
+		{"busy, then had", []error{syscall.EWOULDBLOCK, syscall.EWOULDBLOCK, nil}, false},
+		{"failing", []error{syscall.EIO}, true},
+	} {
+		tries, unlocked := 0, false
+		locking = func(_ *os.File, exclusive, _ bool) error {
+			if exclusive {
+				return nil
+			}
+			err := c.down[min(tries, len(c.down)-1)]
+			tries++
+			return err
+		}
+		unlocking = func(*os.File) error { unlocked = true; return nil }
+		l, err := Open(t.Context(), dir)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		l.Close()
+		if tries != len(c.down) || unlocked != c.unlocked {
+			t.Errorf("%s: %d tries, unlocked %v", c.name, tries, unlocked)
+		}
 	}
 }

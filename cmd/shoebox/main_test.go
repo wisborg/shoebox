@@ -233,7 +233,7 @@ func TestProgressIsPrintable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") || !strings.Contains(progress, joins) {
+	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") || !strings.Contains(progress, "\U0001F469\\u200d\U0001F469") {
 		t.Errorf("progress: %q", progress)
 	}
 }
@@ -339,42 +339,30 @@ func TestReportOnWindows(t *testing.T) {
 }
 
 func TestPrintable(t *testing.T) {
-	flag := "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F" // England's
 	for _, c := range []struct{ in, want string }{
 		// As they are.
 		{"Caf\u00e9.jpg", "Caf\u00e9.jpg"},
-		{"\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e", "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e"}, // joiners joining
-		{flag + ".jpg", flag + ".jpg"},
-		{"\u2764\ufe0f 1\ufe0f\u20e3", "\u2764\ufe0f 1\ufe0f\u20e3"},                             // variation selectors after a symbol, a keycap
-		{"\U0001F469\U0001F3FD\u200d\U0001F4BB.jpg", "\U0001F469\U0001F3FD\u200d\U0001F4BB.jpg"}, // a skin tone, then joined
-		{"\u2764\ufe0f\u200d\U0001F525.jpg", "\u2764\ufe0f\u200d\U0001F525.jpg"},                 // a selector, then joined
-		{"\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F", "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"}, // Scotland's
+		{"\u0645\u06cc\u062e \u0dc1\u0dca \U0001F600.jpg", "\u0645\u06cc\u062e \u0dc1\u0dca \U0001F600.jpg"},
 		{"a\ufffdb", "a\ufffdb"},                           // the character itself, which is shown
 		{`C:\Users\x\a\xffb.jpg`, `C:\Users\x\a\xffb.jpg`}, // backslashes, as they are
-		// Quoted.
+		// Quoted, with what draws nothing by itself escaped, wherever it is:
+		// even where it draws something with what is beside it.
+		{"\U0001F469\u200d\U0001F469.jpg", "\"\U0001F469\\u200d\U0001F469.jpg\""},
+		{"\u0645\u06cc\u200c\u062e.jpg", "\"\u0645\u06cc\\u200c\u062e.jpg\""},
+		{"\u0dc1\u0dca\u200d\u0dbb\u0dd3.jpg", "\"\u0dc1\u0dca\\u200d\u0dbb\u0dd3.jpg\""},
+		{"\u2764\ufe0f.jpg", "\"\u2764\\ufe0f.jpg\""},
+		{"1\ufe0f\u20e3.jpg", "\"1\\ufe0f\u20e3.jpg\""},
+		{"\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F", "\"\U0001F3F4\\U000e0067\\U000e0062\\U000e0065\\U000e006e\\U000e0067\\U000e007f\""},
 		{"a\xffb.jpg", `"a\xffb.jpg"`},
 		{"IMG_\u200b1.jpg", `"IMG_\u200b1.jpg"`},
+		{"IMG_0001\ufe0f.JPG", `"IMG_0001\ufe0f.JPG"`},
+		{"\u2605\ufe00.jpg", "\"\u2605\\ufe00.jpg\""},
 		{"a\u00adb", `"a\u00adb"`},
 		{"a\u2028b", `"a\u2028b"`},
-		{"IMG_\u31641.jpg", `"IMG_\u31641.jpg"`}, // a Hangul filler
-		{"IMG_\u034f1.jpg", `"IMG_\u034f1.jpg"`},
+		{"IMG_\u31641.jpg", `"IMG_\u31641.jpg"`},
 		{"\u2800.jpg", `"\u2800.jpg"`},
 		{"a\x1b[2Jb\r", `"a\x1b[2Jb\r"`},
-		{"a\u200db.jpg", `"a\u200db.jpg"`},                                   // a joiner between letters joins nothing
-		{"photo\U000E0041\U000E0042.jpg", `"photo\U000e0041\U000e0042.jpg"`}, // tags outside a flag
-		{"IMG_\ufe0fx.jpg", `"IMG_\ufe0fx.jpg"`},
-		{"a\u200d\u00e9.jpg", "\"a\\u200d\u00e9.jpg\""},                                    // a joiner after a letter of ASCII
-		{"\u00e9\U000E0067\U000E007F.jpg", "\"\u00e9\\U000e0067\\U000e007f.jpg\""},         // tags after no black flag
-		{"\U0001F3F4\U000E0067\U000E0062.jpg", "\"\U0001F3F4\\U000e0067\\U000e0062.jpg\""}, // a flag's tags, never ended
-		// Where they join nothing, they are escaped.
-		{"IMG_0001\ufe0f.JPG", `"IMG_0001\ufe0f.JPG"`},                                     // after a digit, but no keycap
-		{"Caf\u00e9\ufe0f.jpg", "\"Caf\u00e9\\ufe0f.jpg\""},                                // after a letter
-		{"\u00e9\u200d\u00e9.jpg", "\"\u00e9\\u200d\u00e9.jpg\""},                          // between letters past ASCII
-		{"\u2764\ufe0f\ufe0f", "\"\u2764\ufe0f\\ufe0f\""},                                  // a second selector
-		{"\U0001F3F4\U000E0041\U000E007F.jpg", "\"\U0001F3F4\\U000e0041\\U000e007f.jpg\""}, // tags of no flag
-		{"\xff\u200d\u00e9.jpg", "\"\\xff\\u200d\u00e9.jpg\""},                             // beside a byte that is not UTF-8
-		{"\u00e9\u200d\u0085", "\"\u00e9\\u200d\\u0085\""},                                 // beside a control
-		{"\u0645\u200c\u00e9", "\"\u0645\\u200c\u00e9\""},                                  // a non-joiner beside a Latin letter
+		{"\u0600\u0628", "\"\\u0600\u0628\""},
 		// A name that holds what an escape looks like, and the character it
 		// stands for: told apart.
 		{"a\xff \\xff", `"a\xff \\xff"`},

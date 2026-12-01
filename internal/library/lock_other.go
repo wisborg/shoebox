@@ -13,3 +13,6 @@ func lockFile(*os.File, bool, bool) error { return errors.ErrUnsupported }
 
 // busy reports whether err says another holds the lock: never, here.
 func busy(error) bool { return false }
+
+// unlockFile lets go of no lock: none is had here.
+func unlockFile(*os.File) error { return nil }

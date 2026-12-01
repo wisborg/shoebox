@@ -32,3 +32,6 @@ func lockFile(f *os.File, exclusive, nowait bool) error {
 func busy(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES)
 }
+
+// unlockFile lets go of f's lock.
+func unlockFile(f *os.File) error { return syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }
