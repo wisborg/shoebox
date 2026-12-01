@@ -331,12 +331,25 @@ func TestPutTakenOrNot(t *testing.T) {
 	id = NewID()
 	syncDir = func(root *os.Root, name string) error {
 		if name == path.Join(tmp, id) {
+			root.RemoveAll(name) // as the other client's sweep did
 			return &fs.PathError{Op: "open", Path: name, Err: syscall.ESTALE}
 		}
 		return nil
 	}
 	if err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err == nil || !strings.Contains(err.Error(), "gone from media/.tmp/") {
 		t.Errorf("ESTALE: %v", err)
+	}
+	// The photo's directory's parent gone, its own there: not a sweep's
+	// doing either.
+	id = NewID()
+	syncDir = func(root *os.Root, name string) error {
+		if name == path.Join(tmp, id) {
+			root.RemoveAll(path.Join(id[:2], id[2:4]))
+		}
+		return nil
+	}
+	if err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err == nil || strings.Contains(err.Error(), "gone from") {
+		t.Errorf("the destination gone, said as if taken: %v", err)
 	}
 	// media/.tmp/ itself gone: not a sweep's doing.
 	id = NewID()
@@ -361,7 +374,9 @@ func TestPutTakenOrNot(t *testing.T) {
 
 // An entry named as a photo whose directory is there -- as a rename not
 // made as one step can leave it, on FAT -- is left alone; so is one whose
-// photo's directory cannot be looked at.
+// photo's directory cannot be looked at. One whose photo's directory cannot
+// be there (a file where its parent would be), or not named as a photo at
+// all, is swept.
 func TestOpenSweepsNoPhotosName(t *testing.T) {
 	first, dir := open(t)
 	first.Close()
@@ -370,14 +385,16 @@ func TestOpenSweepsNoPhotosName(t *testing.T) {
 	photoDir := filepath.Join(dir, id[:2], id[2:4], id)
 	os.MkdirAll(photoDir, 0o700)
 	os.WriteFile(filepath.Join(photoDir, "320.jpg"), []byte("photo"), 0o600)
-	var unseen string
-	if os.Getuid() != 0 && runtime.GOOS != "windows" {
-		unseen = left(t, dir, 2*stale)
-		shut := filepath.Join(dir, filepath.Base(unseen)[:2])
-		os.MkdirAll(shut, 0o700)
-		os.Chmod(shut, 0)
-		t.Cleanup(func() { os.Chmod(shut, 0o700) })
+	noDir := left(t, dir, 2*stale)
+	for noDir[len(noDir)-26:][:2] == id[:2] {
+		os.RemoveAll(noDir)
+		noDir = left(t, dir, 2*stale)
 	}
+	os.WriteFile(filepath.Join(dir, filepath.Base(noDir)[:2]), nil, 0o600) // a file, not a directory
+	other := filepath.Join(dir, tmp, "x")
+	os.WriteFile(other, nil, 0o600)
+	when := time.Now().Add(-2 * stale)
+	os.Chtimes(other, when, when)
 	l, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +403,55 @@ func TestOpenSweepsNoPhotosName(t *testing.T) {
 	if !there(t, filepath.Join(named, "320.jpg")) || !there(t, filepath.Join(photoDir, "320.jpg")) {
 		t.Error("swept what bears a photo's name")
 	}
-	if unseen != "" && !there(t, filepath.Join(unseen, "320.jpg")) {
-		t.Error("swept what might be a photo's")
+	if there(t, noDir) || there(t, other) {
+		t.Errorf("not swept: no photo's directory can be there %v, not a photo's name %v", there(t, noDir), there(t, other))
+	}
+
+	t.Run("cannot be looked at", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows's modes do not keep a directory from being looked in")
+		}
+		unseen := left(t, dir, 2*stale)
+		for filepath.Base(unseen)[:2] == id[:2] || filepath.Base(unseen)[:2] == filepath.Base(noDir)[:2] {
+			os.RemoveAll(unseen)
+			unseen = left(t, dir, 2*stale)
+		}
+		u := filepath.Base(unseen)
+		shut := filepath.Join(dir, u[:2])
+		os.MkdirAll(filepath.Join(shut, u[2:4]), 0o700)
+		os.Chmod(shut, 0)
+		t.Cleanup(func() { os.Chmod(shut, 0o700) })
+		if _, err := os.Stat(filepath.Join(shut, u[2:4])); err == nil {
+			t.Skip("this user can look in a directory of mode 0 (root, or a capability)")
+		}
+		l, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Close()
+		if !there(t, filepath.Join(unseen, "320.jpg")) {
+			t.Error("swept what might be a photo's")
+		}
+	})
+}
+
+// A rename answered ENOENT that the server made all the same (NFS, its
+// reply lost and the request made again) is taken for done: the photo in
+// place, not left there with no row to name it.
+func TestPutRenameAnsweredAsNotMade(t *testing.T) {
+	defer func(f func(*os.Root, string, string) error) { renaming = f }(renaming)
+	renaming = func(root *os.Root, from, to string) error {
+		if err := root.Rename(from, to); err != nil {
+			return err
+		}
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.ENOENT}
+	}
+	l, dir := open(t)
+	id := NewID()
+	if err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if !there(t, filepath.Join(dir, id[:2], id[2:4], id, "4.jpg")) {
+		t.Error("the photo is not in place")
 	}
 }
