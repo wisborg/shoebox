@@ -140,7 +140,6 @@ func TestPutFailsToSync(t *testing.T) {
 		func(string) string { return tmp },
 		func(string) string { return "." },
 	} {
-		syncDir = fsync.DirIn // not the last one's, as this one's library opens
 		l, dir := open(t)
 		id := NewID()
 		syncDir = func(root *os.Root, name string) error {
@@ -190,6 +189,7 @@ func TestOpenSweeps(t *testing.T) {
 	farAhead := left(t, dir, -stale-time.Minute)     // dated a day ahead: kept until its time has passed
 	claimed := filepath.Join(dir, tmp, gone+NewID()) // a sweep's, stopped part-way
 	os.MkdirAll(claimed, 0o700)
+	os.WriteFile(filepath.Join(claimed, "320.jpg"), []byte("x"), 0o600)
 	l, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -308,11 +308,13 @@ func TestOpenMakes(t *testing.T) {
 	l.Close()
 }
 
-// Claimed before its sync: the Put says it was taken. An error that is not
-// of its directory's being gone is said as it is.
+// Claimed before its sync: the Put says it was taken; so too an ESTALE, as
+// NFS says another client's removal. An error that is not of its
+// directory's being gone, or one of media/.tmp/'s own being gone, is said as
+// it is.
 func TestPutTakenOrNot(t *testing.T) {
 	defer func(f func(*os.Root, string) error) { syncDir = f }(syncDir)
-	l, _ := open(t)
+	l, dir := open(t)
 	id := NewID()
 	syncDir = func(root *os.Root, name string) error {
 		if name == path.Join(tmp, id) {
@@ -336,10 +338,55 @@ func TestPutTakenOrNot(t *testing.T) {
 	if err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err == nil || !strings.Contains(err.Error(), "gone from media/.tmp/") {
 		t.Errorf("ESTALE: %v", err)
 	}
+	// media/.tmp/ itself gone: not a sweep's doing.
+	id = NewID()
+	syncDir = func(root *os.Root, name string) error {
+		if name == path.Join(tmp, id) {
+			root.RemoveAll(tmp)
+			return fsync.DirIn(root, name)
+		}
+		return nil
+	}
+	if err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err == nil || strings.Contains(err.Error(), "gone from") {
+		t.Errorf("media/.tmp/ gone, said as if taken: %v", err)
+	}
+	os.MkdirAll(filepath.Join(dir, tmp), 0o700)
 	syncDir = fsync.DirIn
 	// Two renditions of one name: the second's file is there already.
 	rs := []media.Rendition{{Width: 320, Height: 240, JPEG: []byte("a")}, {Width: 240, Height: 320, JPEG: []byte("b")}}
 	if err := l.Put(NewID(), rs); err == nil || strings.Contains(err.Error(), "gone from") {
 		t.Errorf("another error, said as if taken: %v", err)
+	}
+}
+
+// An entry named as a photo whose directory is there -- as a rename not
+// made as one step can leave it, on FAT -- is left alone; so is one whose
+// photo's directory cannot be looked at.
+func TestOpenSweepsNoPhotosName(t *testing.T) {
+	first, dir := open(t)
+	first.Close()
+	named := left(t, dir, 2*stale)
+	id := filepath.Base(named)
+	photoDir := filepath.Join(dir, id[:2], id[2:4], id)
+	os.MkdirAll(photoDir, 0o700)
+	os.WriteFile(filepath.Join(photoDir, "320.jpg"), []byte("photo"), 0o600)
+	var unseen string
+	if os.Getuid() != 0 && runtime.GOOS != "windows" {
+		unseen = left(t, dir, 2*stale)
+		shut := filepath.Join(dir, filepath.Base(unseen)[:2])
+		os.MkdirAll(shut, 0o700)
+		os.Chmod(shut, 0)
+		t.Cleanup(func() { os.Chmod(shut, 0o700) })
+	}
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if !there(t, filepath.Join(named, "320.jpg")) || !there(t, filepath.Join(photoDir, "320.jpg")) {
+		t.Error("swept what bears a photo's name")
+	}
+	if unseen != "" && !there(t, filepath.Join(unseen, "320.jpg")) {
+		t.Error("swept what might be a photo's")
 	}
 }
