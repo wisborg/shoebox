@@ -29,17 +29,17 @@ func shoebox(t *testing.T, args ...string) (string, string, error) {
 }
 
 // suggested are the commands an import's report suggests, each as the
-// arguments a shell gives shoebox when it is run as printed; nil where
-// there is no POSIX shell to run them, or they are PowerShell's (Windows).
-func suggested(t *testing.T, out string) [][]string {
+// arguments a shell gives shoebox when it is run as printed; ok is false
+// where there is no POSIX shell to run them, or they are PowerShell's
+// (Windows).
+func suggested(t *testing.T, out string) (cmds [][]string, ok bool) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		return nil
+		return nil, false
 	}
 	if _, err := exec.LookPath("sh"); err != nil {
-		return nil
+		return nil, false
 	}
-	var cmds [][]string
 	for line := range strings.Lines(out) {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "shoebox ") {
@@ -51,7 +51,17 @@ func suggested(t *testing.T, out string) [][]string {
 		}
 		cmds = append(cmds, strings.Split(strings.TrimSuffix(string(args), "\x00"), "\x00"))
 	}
-	return cmds
+	return cmds, true
+}
+
+// writePhoto writes a small JPEG at path.
+func writePhoto(t *testing.T, path string) {
+	t.Helper()
+	var b bytes.Buffer
+	jpeg.Encode(&b, image.NewGray(image.Rect(0, 0, 8, 8)), nil)
+	if err := os.WriteFile(path, b.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestImportThenPublish(t *testing.T) {
@@ -82,7 +92,8 @@ func TestImportThenPublish(t *testing.T) {
 		!strings.Contains(out, "Its title is its folder's name") {
 		t.Fatalf("import said: %q", out)
 	}
-	if info, err := os.Stat(data); err != nil || info.Mode().Perm() != 0o700 {
+	// Its owner's alone (where the system says so: Windows has no modes).
+	if info, err := os.Stat(data); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		t.Errorf("data directory: %v, %v", info, err)
 	}
 	// The photo's files where the plan says: data/media/ab/cd/<id>/.
@@ -96,7 +107,7 @@ func TestImportThenPublish(t *testing.T) {
 		t.Fatalf("no -publish command in %q", out)
 	}
 	id := m[1]
-	if cmds := suggested(t, out); cmds != nil {
+	if cmds, ok := suggested(t, out); ok {
 		if len(cmds) != 2 {
 			t.Fatalf("suggested %q", cmds)
 		}
@@ -170,7 +181,14 @@ func TestImportIntoTheDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range suggested(t, out) {
+	cmds, ok := suggested(t, out)
+	if !ok {
+		t.Skip("no POSIX shell to run the commands suggested")
+	}
+	if len(cmds) == 0 {
+		t.Errorf("no commands suggested: %q", out)
+	}
+	for _, cmd := range cmds {
 		if slices.Contains(cmd, "-data") {
 			t.Errorf("suggested %q", cmd)
 		}
@@ -205,17 +223,17 @@ func TestProgressIsPrintable(t *testing.T) {
 	data := filepath.Join(t.TempDir(), "data")
 	folder := t.TempDir()
 	name := "x\x1b]0;owned\x07\r\u202eDONE.txt"
-	joined := "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e.txt"
+	joins := "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e.txt"
 	if err := os.WriteFile(filepath.Join(folder, name), []byte("notes"), 0o600); err != nil {
 		t.Skip(err)
 	}
 	os.WriteFile(filepath.Join(folder, "Caf\u00e9.txt"), []byte("notes"), 0o600)
-	os.WriteFile(filepath.Join(folder, joined), []byte("notes"), 0o600)
+	os.WriteFile(filepath.Join(folder, joins), []byte("notes"), 0o600)
 	_, progress, err := shoebox(t, "import", "-data", data, folder)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") || !strings.Contains(progress, joined) {
+	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") || !strings.Contains(progress, joins) {
 		t.Errorf("progress: %q", progress)
 	}
 }
@@ -273,9 +291,14 @@ func TestExit(t *testing.T) {
 		{errUsage, 2, usage},
 		{errFlags, 2, ""},
 		// A file's name in an error is printed as the progress prints it.
-		{fmt.Errorf("x\x1b]0;owned\x07\r\u202e.jpg: %w", context.Canceled), 1, "shoebox: x\\x1b]0;owned\\a\\r\\u202e.jpg: context canceled\n"},
+		{fmt.Errorf("x\x1b]0;owned\x07\r\u202e.jpg: %w", context.Canceled), 1, "shoebox: \"x\\x1b]0;owned\\a\\r\\u202e.jpg: context canceled\"\n"},
 		// Several errors, joined: a line each.
 		{errors.Join(errors.New("a.jpg: context canceled"), errors.New("the album: closed")), 1, "shoebox: a.jpg: context canceled\nshoebox: the album: closed\n"},
+		// A newline in a name is no new line, joined or not.
+		{errors.Join(errors.New("a.jpg\nshoebox: fake: context canceled"), errors.New("the album: closed")), 1, "shoebox: \"a.jpg\\nshoebox: fake: context canceled\"\nshoebox: the album: closed\n"},
+		// Two %w are one error, as written.
+		{fmt.Errorf("one\ntwo: %w, %w", errors.New("a"), errors.New("b")), 1, "shoebox: \"one\\ntwo: a, b\"\n"},
+		{errors.New(""), 1, "shoebox: \n"},
 	} {
 		var b bytes.Buffer
 		if got := exit(&b, c.err); got != c.status || b.String() != c.said {
@@ -312,19 +335,38 @@ func TestReportOnWindows(t *testing.T) {
 }
 
 func TestPrintable(t *testing.T) {
-	for in, want := range map[string]string{
-		"Caf\u00e9.jpg": "Caf\u00e9.jpg",
-		"\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e":                    "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e",                    // joiners shown
-		"\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F": "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F", // England's flag
-		"IMG_\u200b1.jpg": `IMG_\u200b1.jpg`,
-		"a\u00adb":        `a\u00adb`,
-		"a\u2028b":        `a\u2028b`,
-		"a\x1b[2Jb\r":     `a\x1b[2Jb\r`,
-		"a\xffb\xfe":      `a\xffb\xfe`,
-		"a\ufffdb":        "a\ufffdb", // the character itself, which is shown
+	flag := "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F" // England's
+	for _, c := range []struct{ in, want string }{
+		// As they are.
+		{"Caf\u00e9.jpg", "Caf\u00e9.jpg"},
+		{"\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e", "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e"}, // joiners joining
+		{flag + ".jpg", flag + ".jpg"},
+		{"\u2764\ufe0f 1\ufe0f\u20e3", "\u2764\ufe0f 1\ufe0f\u20e3"}, // variation selectors after a symbol, a keycap
+		{"a\ufffdb", "a\ufffdb"},                                     // the character itself, which is shown
+		{`C:\Users\x\a\xffb.jpg`, `C:\Users\x\a\xffb.jpg`},           // backslashes, as they are
+		// Quoted.
+		{"a\xffb.jpg", `"a\xffb.jpg"`},
+		{"IMG_\u200b1.jpg", `"IMG_\u200b1.jpg"`},
+		{"a\u00adb", `"a\u00adb"`},
+		{"a\u2028b", `"a\u2028b"`},
+		{"IMG_\u31641.jpg", `"IMG_\u31641.jpg"`}, // a Hangul filler
+		{"IMG_\u034f1.jpg", `"IMG_\u034f1.jpg"`},
+		{"\u2800.jpg", `"\u2800.jpg"`},
+		{"a\x1b[2Jb\r", `"a\x1b[2Jb\r"`},
+		{"a\u200db.jpg", `"a\u200db.jpg"`},                                   // a joiner between letters joins nothing
+		{"photo\U000E0041\U000E0042.jpg", `"photo\U000e0041\U000e0042.jpg"`}, // tags outside a flag
+		{"IMG_\ufe0fx.jpg", `"IMG_\ufe0fx.jpg"`},
+		{"a\u200d\u00e9.jpg", "\"a\\u200d\u00e9.jpg\""},                                    // a joiner after a letter of ASCII
+		{"\u00e9\U000E0067\U000E007F.jpg", "\"\u00e9\\U000e0067\\U000e007f.jpg\""},         // tags after no black flag
+		{"\U0001F3F4\U000E0067\U000E0062.jpg", "\"\U0001F3F4\\U000e0067\\U000e0062.jpg\""}, // a flag's tags, never ended
+		// A name that holds what an escape looks like, and the character it
+		// stands for: told apart.
+		{"a\xff \\xff", `"a\xff \\xff"`},
+		// A quote mark is quoted, so that one shown as it is holds none.
+		{`say "hi".jpg`, `"say \"hi\".jpg"`},
 	} {
-		if got := printable(in); got != want {
-			t.Errorf("printable(%q) = %q, want %q", in, got, want)
+		if got := printable(c.in); got != c.want {
+			t.Errorf("printable(%q) = %s, want %s", c.in, got, c.want)
 		}
 	}
 }

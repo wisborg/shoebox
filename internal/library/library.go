@@ -8,13 +8,17 @@
 package library
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/fsync"
 	"github.com/wisborg/shoebox/internal/media"
@@ -23,9 +27,9 @@ import (
 // Library is the media directory, open.
 type Library struct {
 	root *os.Root
-	// lock is media/.tmp/.lock, on which an open library holds a shared
-	// lock while it is open (sweep); nil where it cannot be had.
-	lock *os.File
+	// lock is media/.tmp/.lock, held as long as the library is open
+	// (sweep).
+	lock *held
 }
 
 // tmp is the directory, in media/, that a photo's renditions are written
@@ -35,13 +39,17 @@ const tmp = ".tmp"
 // lockName is the file in tmp each open library locks (sweep).
 const lockName = ".lock"
 
+// stale is how old what is left in media/.tmp/ must be, as well, before a
+// sweep removes it: far longer than any Put takes.
+const stale = time.Hour
+
 // Open opens the media directory dir, making it if it is not there:
 // readable by its owner alone, as the photos in it are not all published,
 // and synced into the directory it is in, as the photos' own directories
-// are into it (Put). If no other Shoebox has it open, what a Put stopped
-// part-way left in media/.tmp/ -- renditions of a photo no row names -- is
-// removed (sweep).
-func Open(dir string) (*Library, error) {
+// are into it (Put). What a Put stopped part-way left in media/.tmp/ --
+// renditions of a photo no row names -- is removed if it is no other
+// Shoebox's (sweep). ctx stops it waiting for another's sweep.
+func Open(ctx context.Context, dir string) (*Library, error) {
 	if err := fsync.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -54,50 +62,124 @@ func Open(dir string) (*Library, error) {
 		root.Close()
 		return nil, err
 	}
-	l.sweep()
+	if l.lock, err = l.sweep(ctx); err != nil {
+		root.Close()
+		return nil, err
+	}
 	return l, nil
 }
 
-// sweep removes what is in media/.tmp/ if no other Shoebox has the library
-// open, and leaves this one holding a shared lock on media/.tmp/.lock for
-// as long as it is open, so that no other's sweep removes what its Puts
-// are writing. Whether another has it open is known by the lock alone --
-// one that can be had exclusively is held by no one -- not by how old
-// what is there is: a clock can be wrong, or jump, and a network file
-// system's times are its server's. Rejected: sweeping only what is an hour
-// old, which a clock an hour wrong would sweep from under a Put.
+// held is a lock on media/.tmp/.lock this process holds, for as many of
+// its libraries as have that directory open: one open file, closed when the
+// last of them closes. Not one each: on a network file system a lock can be
+// the process's rather than the open file's (Linux NFS emulates flock with
+// fcntl's), so a second's taking it exclusively would succeed beside the
+// first's, and its closing would let go of the first's.
+type held struct {
+	f      *os.File
+	info   fs.FileInfo
+	opened int
+}
+
+// holding are the locks this process holds.
+var holding struct {
+	sync.Mutex
+	locks []*held
+}
+
+// sweep removes what is in media/.tmp/ that is no other Shoebox's, and
+// returns the lock this library holds while it is open, so that no other's
+// sweep removes what its Puts are writing.
 //
-// Best effort: where a lock cannot be had (Windows; a file system without
-// locks), nothing is swept; what cannot be removed is left. Neither stops
-// the library being used: what is left in media/.tmp/ is never served.
-func (l *Library) sweep() {
+// An entry is removed only if it is more than an hour old (stale) and, where
+// locks can be had, no other Shoebox has the library open: this one can
+// have media/.tmp/.lock exclusively, which every open library holds shared.
+// Both, as neither is enough alone: a clock can be wrong, or jump, and a
+// network file system's times are its server's, so age alone could sweep a
+// Put under way; and not every Shoebox can take a lock another sees (one on
+// Windows; on a mount that keeps its locks to one machine), so the lock
+// alone could too. Where no lock can be had at all, age alone decides, so
+// that what is left there is not left for good. Not when this process has
+// the library open already: its Puts are under way.
+//
+// Best effort: what cannot be removed is left, and is never served.
+func (l *Library) sweep(ctx context.Context) (*held, error) {
 	f, err := l.root.OpenFile(path.Join(tmp, lockName), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	holding.Lock()
+	defer holding.Unlock()
+	for _, h := range holding.locks {
+		if os.SameFile(h.info, info) {
+			f.Close()
+			h.opened++
+			return h, nil
+		}
+	}
+	h := &held{f: f, info: info, opened: 1}
+	err = locking(f, true, true)
+	switch {
+	case err == nil || noLocks(err):
+		l.removeStale(time.Now().Add(-stale))
+	default:
+		// Another has it open, or is sweeping: wait for a shared lock, which
+		// waits only on another's sweep.
+		for err != nil && !noLocks(err) {
+			select {
+			case <-ctx.Done():
+				f.Close()
+				return nil, ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
+			err = locking(f, false, true)
+		}
+	}
+	// Shared, from exclusive; or none, where there are none.
+	if err := locking(f, false, true); err != nil && !noLocks(err) {
+		f.Close()
+		return nil, err
+	}
+	holding.locks = append(holding.locks, h)
+	return h, nil
+}
+
+// locking is lockFile, but in tests of a file system without locks.
+var locking = lockFile
+
+// removeStale removes what is in media/.tmp/ from before cutoff.
+func (l *Library) removeStale(cutoff time.Time) {
+	entries, err := fs.ReadDir(l.root.FS(), tmp)
 	if err != nil {
 		return
 	}
-	if lockFile(f, true, true) == nil {
-		if entries, err := fs.ReadDir(l.root.FS(), tmp); err == nil {
-			for _, e := range entries {
-				if e.Name() != lockName {
-					l.root.RemoveAll(path.Join(tmp, e.Name()))
-				}
-			}
+	for _, e := range entries {
+		if e.Name() == lockName {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			l.root.RemoveAll(path.Join(tmp, e.Name()))
 		}
 	}
-	// Shared, from exclusive or from nothing: it waits only on another's
-	// sweep.
-	if lockFile(f, false, false) != nil {
-		f.Close()
-		return
-	}
-	l.lock = f
 }
 
-// Close closes the directory, and lets go of its lock.
+// Close closes the directory, and lets go of its lock if it is the last of
+// this process's libraries of it.
 func (l *Library) Close() error {
 	var err error
 	if l.lock != nil {
-		err = l.lock.Close()
+		holding.Lock()
+		if l.lock.opened--; l.lock.opened == 0 {
+			holding.locks = slices.DeleteFunc(holding.locks, func(h *held) bool { return h == l.lock })
+			err = l.lock.f.Close()
+		}
+		holding.Unlock()
+		l.lock = nil
 	}
 	return errors.Join(err, l.root.Close())
 }

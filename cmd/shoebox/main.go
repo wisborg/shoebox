@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 	"unicode"
@@ -29,6 +30,7 @@ import (
 	"github.com/wisborg/shoebox/internal/fsync"
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
+	"github.com/wisborg/shoebox/internal/realpath"
 	"github.com/wisborg/shoebox/internal/store"
 )
 
@@ -69,11 +71,35 @@ func exit(stderr io.Writer, err error) int {
 		return 2
 	}
 	// An error can carry a file's name, or a title typed: printed as the
-	// progress is, a line at a time (errors.Join's are several).
-	for line := range strings.Lines(err.Error()) {
-		fmt.Fprintln(stderr, printable("shoebox: "+strings.TrimSuffix(line, "\n")))
+	// progress is, each error errors.Join joined on a line of its own --
+	// split where it joined, not at every newline, which a file's name can
+	// hold too.
+	for _, line := range joined(err) {
+		fmt.Fprintln(stderr, "shoebox: "+printable(line))
 	}
 	return 1
+}
+
+// joined is the texts of the errors err joins, as errors.Join joins them
+// (a newline between each), or err's own text: whatever else has more
+// than one error in it (fmt.Errorf with two %w) is one error, written as
+// it is written.
+func joined(err error) []string {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		parts := j.Unwrap()
+		texts := make([]string, len(parts))
+		for i, p := range parts {
+			texts[i] = p.Error()
+		}
+		if len(parts) > 0 && strings.Join(texts, "\n") == err.Error() {
+			var out []string
+			for _, p := range parts {
+				out = append(out, joined(p)...)
+			}
+			return out
+		}
+	}
+	return []string{err.Error()}
 }
 
 // errUsage is a command line that is not one of usage's.
@@ -142,37 +168,50 @@ func parse(fs *flag.FlagSet, args []string, n int) error {
 // directory if it is not there, readable by its owner alone; otherwise one
 // that is not there is refused, so that a mistyped -data is not taken for
 // an empty Shoebox.
-func openStore(ctx context.Context, dir string, create bool) (*store.Store, error) {
+//
+// It returns the directory as the system resolves it (realpath), the
+// library to be opened in it: as the database's is, so that the two are
+// one place however -data is written.
+func openStore(ctx context.Context, dir string, create bool) (*store.Store, string, error) {
 	if dir == "" {
 		// Else, filepath.Join's, the current directory.
-		return nil, errors.New("-data names no directory")
+		return nil, "", errors.New("-data names no directory")
+	}
+	dir, err := realpath.Of(dir)
+	if err != nil {
+		return nil, "", err
 	}
 	if create {
 		// Synced into what holds it, as the database and media/ are into it:
 		// else a power cut could lose the whole of a first import.
 		if err := fsync.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	} else if _, err := os.Stat(filepath.Join(dir, "shoebox.db")); err != nil {
-		return nil, fmt.Errorf("no Shoebox in %s (import a folder into it first): %w", dir, err)
+		return nil, "", fmt.Errorf("no Shoebox in %s (import a folder into it first): %w", dir, err)
 	}
-	return store.Open(ctx, filepath.Join(dir, "shoebox.db"))
+	st, err := store.Open(ctx, filepath.Join(dir, "shoebox.db"))
+	return st, dir, err
 }
 
 func runImport(ctx context.Context, data, folder string, stdout, stderr io.Writer) error {
 	// The folder first, read as the import will read it: one mistyped, or
 	// that cannot be listed, makes no Shoebox.
+	folder, err := realpath.Of(folder)
+	if err != nil {
+		return err
+	}
 	if err := readable(folder); err != nil {
 		return err
 	}
-	st, err := openStore(ctx, data, true)
+	st, dir, err := openStore(ctx, data, true)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 	// The library only here: the commands that read and change albums
 	// neither need it nor make it.
-	lib, err := library.Open(filepath.Join(data, "media"))
+	lib, err := library.Open(ctx, filepath.Join(dir, "media"))
 	if err != nil {
 		return err
 	}
@@ -199,17 +238,24 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 // to read is refused then).
 func readable(dir string) error {
 	// Looked at before it is opened: opening a named pipe waits for a
-	// writer, and a device's opening can do what the device does.
+	// writer, and a device's opening can do what the device does. And
+	// opened without waiting, in case it became one between the two.
 	if info, err := os.Stat(dir); err != nil {
 		return err
 	} else if !info.IsDir() {
 		return fmt.Errorf("%s: not a folder", dir)
 	}
-	f, err := os.Open(dir)
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	defer f.Close()
+	if info, err := f.Stat(); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return fmt.Errorf("%s: not a folder", dir)
+	}
+	return nil
 }
 
 // report says what an import did, whether or not it finished, and what is
@@ -265,46 +311,116 @@ func report(w io.Writer, sum importer.Summary, data, goos string) {
 	fmt.Fprintf(w, "  %s -publish %s\n", cmd, sum.Album.ID)
 }
 
-// printable is s with each character a terminal would act on rather than
-// show, or shows as nothing (notShown) -- escapes, carriage returns, a file
-// name's newlines, U+200B -- written as Go writes it in a string (\x1b,
-// \r, \n, \u200b), and each byte that is not UTF-8 as \x and its value:
-// so that a file's name cannot move the cursor, retitle the window, pass
-// for other lines, or look like another's.
+// printable is s as it is, if a terminal shows it as it is; else s quoted
+// as Go quotes a string -- in double quotes, a backslash and a quote mark
+// escaped -- with each character it would act on or show as nothing
+// (hidden) written as Go writes it (\x1b, \r, \n, \u200b), and each byte
+// that is not UTF-8 as \x and its value. So a file's name cannot move the
+// cursor, retitle the window, pass for other lines, or look like
+// another's: a name written as it is holds no quote mark, so one quoted is
+// known for one, and in it, a backslash is a backslash only if doubled.
+// (A Windows path, with its backslashes, is shown as it is.)
 func printable(s string) string {
+	rs, bad := decode(s)
+	quote := strings.ContainsRune(s, '"')
+	for i := range rs {
+		quote = quote || bad[i] || hidden(rs, i)
+	}
+	if !quote {
+		return s
+	}
 	var b strings.Builder
-	for i := 0; i < len(s); {
-		r, n := utf8.DecodeRuneInString(s[i:])
+	b.WriteByte('"')
+	for i, r := range rs {
 		switch {
-		case r == utf8.RuneError && n == 1:
-			fmt.Fprintf(&b, "\\x%02x", s[i])
-		case notShown(r):
-			q := strconv.QuoteRune(r)
+		case bad[i]:
+			fmt.Fprintf(&b, "\\x%02x", r)
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case hidden(rs, i):
+			// ToASCII: some that show nothing Go counts as printable, and
+			// QuoteRune would write as themselves.
+			q := strconv.QuoteRuneToASCII(r)
 			b.WriteString(q[1 : len(q)-1])
 		default:
-			b.WriteString(s[i : i+n])
+			b.WriteRune(r)
 		}
-		i += n
 	}
+	b.WriteByte('"')
 	return b.String()
 }
 
-// notShown reports whether a terminal would act on r rather than show it,
-// or show nothing of it: control characters, line and paragraph
-// separators, and characters of format (Cf), among them the marks that
-// turn the direction text is shown in. But not the joiners, which an
-// emoji's parts, or a Persian name's letters, are shown joined by, nor
-// the tags in a flag (that of England, say).
-func notShown(r rune) bool {
+// decode is s as runes, a byte that is not UTF-8 as its value, with bad
+// saying which those are.
+func decode(s string) (rs []rune, bad []bool) {
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && n == 1 {
+			rs, bad = append(rs, rune(s[i])), append(bad, true)
+		} else {
+			rs, bad = append(rs, r), append(bad, false)
+		}
+		i += n
+	}
+	return rs, bad
+}
+
+// hidden reports whether a terminal would act on rs[i] rather than show
+// it, or show nothing of it where it is: control characters, line and
+// paragraph separators, characters of format (Cf: U+200B, the marks that
+// turn the direction of text), those Unicode says to show as nothing
+// (Other_Default_Ignorable_Code_Point: the Hangul fillers, U+034F), and
+// U+2800, the braille pattern of no dots -- the same that store.CheckTitle
+// takes for nothing to see. But some draw what they are among, and are
+// shown there:
+//   - a joiner (U+200C, U+200D) between two characters past ASCII, as in
+//     an emoji of several, or a Persian word;
+//   - a variation selector after a character past ASCII, or a digit, # or
+//   - (a keycap);
+//   - the tags of a flag (England's: U+1F3F4, then tags, then U+E007F).
+func hidden(rs []rune, i int) bool {
+	r := rs[i]
+	visible := func(j int) bool { return j >= 0 && j < len(rs) && rs[j] >= 0x80 && !hidden(rs[:j+1], j) }
 	switch {
-	case r == '\u200c', r == '\u200d', '\U000E0020' <= r && r <= '\U000E007F':
+	case r == '\u200c' || r == '\u200d':
+		return !(visible(i-1) && i+1 < len(rs) && rs[i+1] >= 0x80 && !ignorable(rs[i+1]))
+	case unicode.Is(unicode.Variation_Selector, r):
+		return !(visible(i-1) || i > 0 && strings.ContainsRune("0123456789#*", rs[i-1]))
+	case tag(r):
+		return !inFlag(rs, i)
+	}
+	return unicode.IsControl(r) || ignorable(r)
+}
+
+// ignorable is a character that draws nothing: hidden's, but for where it
+// is.
+func ignorable(r rune) bool {
+	return unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) || r == '\u2800'
+}
+
+// tag reports whether r is a tag character (U+E0020-E007F).
+func tag(r rune) bool { return '\U000E0020' <= r && r <= '\U000E007F' }
+
+// inFlag reports whether the tag rs[i] is one of a flag's: in a run of tags
+// that follows U+1F3F4 and ends with U+E007F, the cancel tag.
+func inFlag(rs []rune, i int) bool {
+	j := i
+	for j > 0 && tag(rs[j-1]) && rs[j-1] != '\U000E007F' {
+		j--
+	}
+	if j == 0 || rs[j-1] != '\U0001F3F4' {
 		return false
 	}
-	return unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf)
+	k := i
+	for k < len(rs) && tag(rs[k]) && rs[k] != '\U000E007F' {
+		k++
+	}
+	return k < len(rs) && rs[k] == '\U000E007F'
 }
 
 func runAlbums(ctx context.Context, data string, stdout io.Writer) error {
-	st, err := openStore(ctx, data, false)
+	st, _, err := openStore(ctx, data, false)
 	if err != nil {
 		return err
 	}
@@ -326,7 +442,7 @@ func runAlbums(ctx context.Context, data string, stdout io.Writer) error {
 }
 
 func runAlbum(ctx context.Context, data, id string, titled bool, title string, publish, unpublish bool, stdout io.Writer) error {
-	st, err := openStore(ctx, data, false)
+	st, _, err := openStore(ctx, data, false)
 	if err != nil {
 		return err
 	}

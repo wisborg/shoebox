@@ -3,6 +3,7 @@
 package library
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -24,4 +25,10 @@ func lockFile(f *os.File, exclusive, nowait bool) error {
 			return err
 		}
 	}
+}
+
+// noLocks reports whether err says the file system takes no locks at all,
+// rather than that another holds one.
+func noLocks(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOLCK)
 }

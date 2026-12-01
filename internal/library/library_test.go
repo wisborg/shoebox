@@ -1,15 +1,19 @@
 package library
 
 import (
+	"bufio"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/media"
 )
@@ -51,7 +55,7 @@ func TestName(t *testing.T) {
 func open(t *testing.T) (*Library, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "media")
-	l, err := Open(dir)
+	l, err := Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,55 +161,193 @@ func TestPutFailsToSync(t *testing.T) {
 	}
 }
 
-// What a Put stopped part-way left is removed by the next Open, but only
-// when no other has the library open: another's may be a Put under way.
+// locks reports whether locks can be had here, skipping the test if not.
+func locks(t *testing.T) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := lockFile(f, true, true); noLocks(err) {
+		t.Skip("no locks here: swept by age alone")
+	}
+}
+
+// left is a directory in media/.tmp/, as a Put stopped part-way leaves
+// one, made age ago.
+func left(t *testing.T, dir string, age time.Duration) string {
+	t.Helper()
+	d := filepath.Join(dir, tmp, NewID())
+	os.MkdirAll(d, 0o700)
+	os.WriteFile(filepath.Join(d, "320.jpg"), []byte("x"), 0o600)
+	when := time.Now().Add(-age)
+	os.Chtimes(d, when, when)
+	return d
+}
+
+func there(t *testing.T, d string) bool {
+	t.Helper()
+	_, err := os.Stat(d)
+	return err == nil
+}
+
+// What a Put stopped part-way left is removed by the next Open, if it is
+// more than an hour old, and no one has the library open: not this process,
+// whose Puts may be under way, nor another.
 func TestOpenSweeps(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no locks, so nothing swept")
-	}
 	first, dir := open(t)
-	underWay := filepath.Join(dir, tmp, NewID())
-	os.MkdirAll(underWay, 0o700)
-	os.WriteFile(filepath.Join(underWay, "320.jpg"), []byte("x"), 0o600)
-	second, err := Open(dir)
+	old, recent := left(t, dir, 2*stale), left(t, dir, stale/2)
+	// This process has it open: nothing swept.
+	second, err := Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(underWay); err != nil {
-		t.Fatalf("another's Put under way was swept: %v", err)
+	if !there(t, old) || !there(t, recent) {
+		t.Fatal("swept while this process has the library open")
 	}
+	if first.lock != second.lock {
+		t.Error("two locks of one directory in one process")
+	}
+	// The lock is let go of with the last of them, not the first.
 	second.Close()
+	if len(holding.locks) != 1 || first.lock.opened != 1 {
+		t.Errorf("after one closed: %d held, opened %d", len(holding.locks), first.lock.opened)
+	}
+	held := first.lock
 	first.Close()
-	// Now no one has it open: what is left is no one's.
-	third, err := Open(dir)
+	if len(holding.locks) != 0 || held.f.Fd() != ^uintptr(0) {
+		t.Errorf("after both closed: %d held, file open: %v", len(holding.locks), held.f.Fd() != ^uintptr(0))
+	}
+	// The lock file, however old, is not swept.
+	lockPath := filepath.Join(dir, tmp, lockName)
+	when := time.Now().Add(-2 * stale)
+	os.Chtimes(lockPath, when, when)
+	// No one has it open: the old swept, the recent kept.
+	third, err := Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer third.Close()
-	if _, err := os.Stat(underWay); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("left: %v", err)
+	third.Close()
+	if there(t, old) || !there(t, recent) {
+		t.Errorf("old there: %v, recent there: %v", there(t, old), there(t, recent))
 	}
-	if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 1 || entries[0].Name() != lockName {
-		t.Errorf("in %s: %v", tmp, entries)
+	if !there(t, filepath.Join(dir, tmp, lockName)) {
+		t.Error("the lock file was swept")
 	}
-	// And the third, open, keeps a fourth from sweeping.
-	again := filepath.Join(dir, tmp, NewID())
-	os.MkdirAll(again, 0o700)
-	fourth, err := Open(dir)
+}
+
+// Where no lock can be had, what is old is swept by its age alone, so that
+// it is not left for good.
+func TestOpenSweepsWithoutLocks(t *testing.T) {
+	defer func(f func(*os.File, bool, bool) error) { locking = f }(locking)
+	locking = func(*os.File, bool, bool) error { return errors.ErrUnsupported }
+	first, dir := open(t)
+	first.Close()
+	old, recent := left(t, dir, 2*stale), left(t, dir, stale/2)
+	l, err := Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fourth.Close()
-	if _, err := os.Stat(again); err != nil {
-		t.Errorf("swept while open: %v", err)
+	l.Close()
+	if there(t, old) || !there(t, recent) {
+		t.Errorf("old there: %v, recent there: %v", there(t, old), there(t, recent))
 	}
+}
+
+// Another process has the library open: nothing swept, however old.
+func TestOpenSweepsNotAnothersPut(t *testing.T) {
+	locks(t)
+	first, dir := open(t)
+	first.Close() // this process's, which would keep it from sweeping alone
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHoldLibrary$")
+	cmd.Env = append(os.Environ(), "SHOEBOX_HOLD_LIBRARY="+dir)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil || line != "open\n" {
+		t.Fatalf("the other process: %q, %v", line, err)
+	}
+	old := left(t, dir, 2*stale)
+	l, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if !there(t, old) {
+		t.Error("another process's Put was swept")
+	}
+	in.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	// It has closed it: swept now.
+	if l, err = Open(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if there(t, old) {
+		t.Error("not swept once no one had it open")
+	}
+}
+
+// TestHoldLibrary is the other process of TestOpenSweepsNotAnothersPut: it
+// opens the library, says so, and holds it open until its input closes.
+func TestHoldLibrary(t *testing.T) {
+	dir := os.Getenv("SHOEBOX_HOLD_LIBRARY")
+	if dir == "" {
+		t.Skip("run by TestOpenSweepsNotAnothersPut")
+	}
+	l, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	fmt.Println("open")
+	io.Copy(io.Discard, os.Stdin)
+}
+
+// While another sweeps -- holding the lock exclusively -- Open waits, and
+// stops waiting when its ctx is done.
+func TestOpenWaitsForAnothersSweep(t *testing.T) {
+	locks(t)
+	l, dir := open(t)
+	l.Close()
+	f, err := os.OpenFile(filepath.Join(dir, tmp, lockName), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := lockFile(f, true, true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := Open(ctx, dir); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("while another sweeps: %v", err)
+	}
+	// Its sweep done, Open goes on.
+	f.Close()
+	if l, err = Open(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
 }
 
 // media/, made, is there whatever is in it: Open makes it, and makes what it
 // is in.
 func TestOpenMakes(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data", "media")
-	l, err := Open(dir)
+	l, err := Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +356,7 @@ func TestOpenMakes(t *testing.T) {
 		t.Errorf("%v, %v", info, err)
 	}
 	// Again, there already.
-	if l, err = Open(dir); err != nil {
+	if l, err = Open(t.Context(), dir); err != nil {
 		t.Fatal(err)
 	}
 	l.Close()

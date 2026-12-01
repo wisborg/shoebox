@@ -20,7 +20,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 
 	"github.com/wisborg/shoebox/internal/library"
@@ -116,7 +118,7 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		return sum, err
 	}
 	abs = canonical(abs)
-	entries, err := os.ReadDir(abs)
+	entries, err := readDir(abs)
 	if err != nil {
 		return sum, err
 	}
@@ -175,6 +177,24 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		}
 	}
 	return sum, nil
+}
+
+// readDir is os.ReadDir of a folder, opened without waiting: a named pipe
+// put where the folder was would wait for a writer.
+func readDir(dir string) ([]fs.DirEntry, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("%s: not a folder", dir)
+	}
+	entries, err := f.ReadDir(-1)
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, err
 }
 
 // put puts the photo id in the album of the folder source, making the
