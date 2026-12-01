@@ -140,8 +140,9 @@ func (l *Library) removeStale(now time.Time) {
 		}
 		if checkID(name) == nil {
 			// Not there: so too a file where one of its directories would
-			// be (ENOTDIR), which none can be under.
-			if _, err := l.root.Stat(dir(name)); !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			// be (ENOTDIR), which none can be under, or where it would be.
+			info, err := l.root.Stat(dir(name))
+			if err == nil && info.IsDir() || err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 				continue
 			}
 		}
@@ -217,6 +218,17 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 	if err := l.root.Mkdir(part, 0o700); err != nil {
 		return err
 	}
+	// What media/.tmp/ and part are, as Put began: by these, and not by
+	// their names, what went missing as it went on is known for the Put's
+	// own (taken), and a rename answered as not made for made.
+	tmpInfo, err := l.root.Stat(tmp)
+	if err != nil {
+		return err
+	}
+	partInfo, err := l.root.Lstat(part)
+	if err != nil {
+		return err
+	}
 	// Whatever fails, nothing of the photo is left: not its renditions
 	// written, nor, if a sync after the rename fails, its directory.
 	renamed := false
@@ -229,13 +241,17 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 	}()
 	// Its directory not there as it writes, or renames it, is another's
 	// sweep's claiming it (Open): said, as the bare error would not say.
-	// ESTALE: on NFS, as another client's sweep removed it. Only when its
-	// own directory is what is gone, and media/.tmp/ itself is there: else
-	// it is not a sweep's doing -- the photo's directory's parent removed,
-	// media/.tmp/ removed by hand -- and the error is said as it is.
-	gone := func(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESTALE) }
+	// Only when its own directory is what is gone -- or NFS says ESTALE, as
+	// it does of another client's removing it, whatever its cache says --
+	// and media/.tmp/ is still the one it was: else it is not a sweep's
+	// doing (the photo's directory's parent removed, media/.tmp/ removed by
+	// hand, and made again by another's Open), and the error is said as it
+	// is.
+	missing := func(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESTALE) }
 	taken := func(err error) error {
-		if _, serr := l.root.Stat(part); gone(err) && gone(serr) && l.tmpThere() {
+		_, serr := l.root.Stat(part)
+		partGone := missing(serr) || errors.Is(err, syscall.ESTALE)
+		if now, terr := l.root.Stat(tmp); missing(err) && partGone && terr == nil && os.SameFile(now, tmpInfo) {
 			return fmt.Errorf("its renditions were gone from media/.tmp/ as they were written, likely taken by another Shoebox clearing what is left there (are two clocks a day apart?); import it again: %w", err)
 		}
 		return err
@@ -249,11 +265,14 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 		return taken(err)
 	}
 	if err := renaming(l.root, part, final); err != nil {
-		// On NFS a rename the server made can be answered ENOENT, when its
-		// reply is lost and it is asked again: done, if part is gone and
-		// final there; else nothing would remove final, which no row names.
-		_, perr := l.root.Stat(part)
-		if _, ferr := l.root.Stat(final); !(gone(err) && gone(perr) && ferr == nil) {
+		// A rename can be made and answered as not: on NFS, ENOENT when its
+		// reply is lost and it is asked again, or EIO when a soft mount
+		// times out. Done, whatever the error, if part is gone and what is
+		// at final is the very directory part was; else nothing would
+		// remove it, which no row names. Not by final's being there alone,
+		// which could be another directory of the id.
+		_, perr := l.root.Lstat(part)
+		if now, ferr := l.root.Lstat(final); !(missing(perr) && ferr == nil && os.SameFile(now, partInfo)) {
 			return taken(err)
 		}
 	}
