@@ -27,6 +27,7 @@ import (
 
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/media"
+	"github.com/wisborg/shoebox/internal/realpath"
 	"github.com/wisborg/shoebox/internal/store"
 )
 
@@ -110,7 +111,9 @@ type Summary struct {
 // it (canonical). A Mac's file system takes ~/pictures/rome for
 // ~/Pictures/Rome, and a name typed for one in another Unicode form.
 func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir string, progress func(Step)) (sum Summary, err error) {
-	abs, err := filepath.Abs(dir)
+	// As the system resolves it, links followed (realpath): "link/.." is
+	// the parent of where the link leads, not ".".
+	abs, err := realpath.Of(dir)
 	if err == nil {
 		abs, err = filepath.EvalSymlinks(abs)
 	}
@@ -235,7 +238,7 @@ func canonical(abs string) string {
 
 // listed is the name the directory dir lists for its entry name (canonical).
 func listed(dir, name string) string {
-	entries, err := os.ReadDir(dir)
+	entries, err := readDir(dir)
 	if err != nil {
 		return name
 	}

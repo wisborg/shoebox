@@ -12,6 +12,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -169,8 +171,8 @@ func locks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := lockFile(f, true, true); noLocks(err) {
-		t.Skip("no locks here: swept by age alone")
+	if err := lockFile(f, true, true); err != nil {
+		t.Skip("no locks here: swept by age alone:", err)
 	}
 }
 
@@ -252,6 +254,58 @@ func TestOpenSweepsWithoutLocks(t *testing.T) {
 	l.Close()
 	if there(t, old) || !there(t, recent) {
 		t.Errorf("old there: %v, recent there: %v", there(t, old), there(t, recent))
+	}
+}
+
+// A lock that fails otherwise than because another holds it (EIO on a
+// network mount) is not waited on for ever: taken for none, and the sweep
+// is by age alone.
+func TestOpenWhenLocksFail(t *testing.T) {
+	defer func(f func(*os.File, bool, bool) error) { locking = f }(locking)
+	locking = func(*os.File, bool, bool) error { return syscall.EIO }
+	first, dir := open(t)
+	first.Close()
+	old, recent := left(t, dir, 2*stale), left(t, dir, stale/2)
+	done := make(chan error, 1)
+	go func() {
+		l, err := Open(t.Context(), dir)
+		if err == nil {
+			l.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting on a lock that fails")
+	}
+	if there(t, old) || !there(t, recent) {
+		t.Errorf("old there: %v, recent there: %v", there(t, old), there(t, recent))
+	}
+}
+
+// A lock file that cannot be opened: no lock, no sweep, and the library
+// still opens.
+func TestOpenWithoutALockFile(t *testing.T) {
+	first, dir := open(t)
+	first.Close()
+	lockPath := filepath.Join(dir, tmp, lockName)
+	os.Remove(lockPath)
+	os.Mkdir(lockPath, 0o700) // a directory, which O_RDWR cannot open
+	old := left(t, dir, 2*stale)
+	l, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if l.lock != nil || !there(t, old) {
+		t.Errorf("lock %v, old there: %v", l.lock, there(t, old))
+	}
+	if err := l.Put(NewID(), []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err != nil {
+		t.Errorf("Put: %v", err)
 	}
 }
 
@@ -360,4 +414,108 @@ func TestOpenMakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
+}
+
+// Opened at once from several goroutines: one lock, shared, let go of with
+// the last.
+func TestOpenTogether(t *testing.T) {
+	first, dir := open(t)
+	first.Close()
+	libs := make([]*Library, 8)
+	errs := make([]error, len(libs))
+	var wg sync.WaitGroup
+	for i := range libs {
+		wg.Go(func() { libs[i], errs[i] = Open(t.Context(), dir) })
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range libs[1:] {
+		if l.lock != libs[0].lock {
+			t.Fatal("two locks of one directory in one process")
+		}
+	}
+	if libs[0].lock.opened != len(libs) {
+		t.Errorf("opened %d, want %d", libs[0].lock.opened, len(libs))
+	}
+	for _, l := range libs {
+		l.Close()
+	}
+	holding.Lock()
+	n := len(holding.locks)
+	holding.Unlock()
+	if n != 0 {
+		t.Errorf("%d locks held after all closed", n)
+	}
+}
+
+// Busy, then failing otherwise: the wait ends, without a lock.
+func TestOpenWhenTheWaitFails(t *testing.T) {
+	defer func(f func(*os.File, bool, bool) error) { locking = f }(locking)
+	locking = func(_ *os.File, exclusive, _ bool) error {
+		if exclusive {
+			return syscall.EWOULDBLOCK
+		}
+		return syscall.EIO
+	}
+	first, dir := open(t)
+	first.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	l, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("still waiting: %v", err)
+	}
+	l.Close()
+}
+
+// A second library of the directory in this process waits for the first
+// to have its lock, rather than going on as if it had.
+func TestOpenWaitsForTheFirst(t *testing.T) {
+	locks(t)
+	l, dir := open(t)
+	l.Close()
+	f, err := os.OpenFile(filepath.Join(dir, tmp, lockName), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := lockFile(f, true, true); err != nil { // another's sweep
+		t.Fatal(err)
+	}
+	opened := make(chan *Library, 2)
+	go func() {
+		l, err := Open(t.Context(), dir)
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- l
+	}()
+	// The first is waiting, registered; then the second.
+	for {
+		holding.Lock()
+		n := len(holding.locks)
+		holding.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go func() {
+		l, err := Open(t.Context(), dir)
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- l
+	}()
+	select {
+	case <-opened:
+		t.Fatal("opened while another sweeps")
+	case <-time.After(200 * time.Millisecond):
+	}
+	f.Close() // the sweep done
+	for range 2 {
+		(<-opened).Close()
+	}
 }

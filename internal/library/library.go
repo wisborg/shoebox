@@ -74,14 +74,21 @@ func Open(ctx context.Context, dir string) (*Library, error) {
 // last of them closes. Not one each: on a network file system a lock can be
 // the process's rather than the open file's (Linux NFS emulates flock with
 // fcntl's), so a second's taking it exclusively would succeed beside the
-// first's, and its closing would let go of the first's.
+// first's, and the closing of any file of it -- even one opened only to
+// look -- would let go of the first's.
 type held struct {
-	f      *os.File
-	info   fs.FileInfo
+	// f is the lock file; nil where it could not be opened.
+	f    *os.File
+	info fs.FileInfo
+	// opened is how many of this process's libraries have it.
 	opened int
+	// ready is closed when the first of them is done locking and sweeping:
+	// the others wait for it.
+	ready chan struct{}
 }
 
-// holding are the locks this process holds.
+// holding are the locks this process holds. Its mutex is held only to look
+// one up or register one, never while waiting for a lock or sweeping.
 var holding struct {
 	sync.Mutex
 	locks []*held
@@ -98,55 +105,97 @@ var holding struct {
 // network file system's times are its server's, so age alone could sweep a
 // Put under way; and not every Shoebox can take a lock another sees (one on
 // Windows; on a mount that keeps its locks to one machine), so the lock
-// alone could too. Where no lock can be had at all, age alone decides, so
-// that what is left there is not left for good. Not when this process has
-// the library open already: its Puts are under way.
+// alone could too. Where no lock can be had at all, or taking one fails
+// otherwise than because another holds it, age alone decides, so that what
+// is left there is not left for good. Not when this process has the library
+// open already: its Puts are under way.
 //
-// Best effort: what cannot be removed is left, and is never served.
+// Best effort: a lock file that cannot be opened means no lock and no sweep,
+// and what cannot be removed is left; neither stops the library being used,
+// as nothing in media/.tmp/ is served. Only ctx's ending, while it waits for
+// another's sweep, is an error.
 func (l *Library) sweep(ctx context.Context) (*held, error) {
-	f, err := l.root.OpenFile(path.Join(tmp, lockName), os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
+	name := path.Join(tmp, lockName)
 	holding.Lock()
-	defer holding.Unlock()
-	for _, h := range holding.locks {
-		if os.SameFile(h.info, info) {
-			f.Close()
-			h.opened++
-			return h, nil
+	// Looked for before it is opened: this process may hold its lock, which
+	// opening and closing it again could let go of.
+	if info, err := l.root.Stat(name); err == nil {
+		for _, h := range holding.locks {
+			if os.SameFile(h.info, info) {
+				h.opened++
+				holding.Unlock()
+				select {
+				case <-h.ready:
+					return h, nil
+				case <-ctx.Done():
+					release(h)
+					return nil, ctx.Err()
+				}
+			}
 		}
 	}
-	h := &held{f: f, info: info, opened: 1}
-	err = locking(f, true, true)
+	// No library of this process has it, so it holds no lock on it.
+	f, err := l.root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
+	var info fs.FileInfo
+	if err == nil {
+		if info, err = f.Stat(); err != nil {
+			f.Close()
+		}
+	}
+	if err != nil {
+		holding.Unlock()
+		return nil, nil
+	}
+	h := &held{f: f, info: info, opened: 1, ready: make(chan struct{})}
+	holding.locks = append(holding.locks, h)
+	holding.Unlock()
+	defer close(h.ready)
+	if err := l.lockAndSweep(ctx, f); err != nil {
+		release(h)
+		return nil, err
+	}
+	return h, nil
+}
+
+// lockAndSweep takes a shared lock on f, the lock file, sweeping first if it
+// can be had exclusively (sweep).
+func (l *Library) lockAndSweep(ctx context.Context, f *os.File) error {
+	err := locking(f, true, true)
 	switch {
-	case err == nil || noLocks(err):
+	case err == nil:
 		l.removeStale(time.Now().Add(-stale))
-	default:
+	case busy(err):
 		// Another has it open, or is sweeping: wait for a shared lock, which
 		// waits only on another's sweep.
-		for err != nil && !noLocks(err) {
+		for busy(err) {
 			select {
 			case <-ctx.Done():
-				f.Close()
-				return nil, ctx.Err()
+				return ctx.Err()
 			case <-time.After(20 * time.Millisecond):
 			}
 			err = locking(f, false, true)
 		}
+		return nil // had, or failing otherwise: none, then
+	default:
+		// No locks here, or they fail: by age alone, and none held.
+		l.removeStale(time.Now().Add(-stale))
+		return nil
 	}
-	// Shared, from exclusive; or none, where there are none.
-	if err := locking(f, false, true); err != nil && !noLocks(err) {
-		f.Close()
-		return nil, err
+	// Shared, from exclusive.
+	locking(f, false, true)
+	return nil
+}
+
+// release is a library's letting go of h, and h's closing with the last.
+func release(h *held) {
+	holding.Lock()
+	defer holding.Unlock()
+	if h.opened--; h.opened == 0 {
+		holding.locks = slices.DeleteFunc(holding.locks, func(o *held) bool { return o == h })
+		if h.f != nil {
+			h.f.Close()
+		}
 	}
-	holding.locks = append(holding.locks, h)
-	return h, nil
 }
 
 // locking is lockFile, but in tests of a file system without locks.
@@ -171,17 +220,11 @@ func (l *Library) removeStale(cutoff time.Time) {
 // Close closes the directory, and lets go of its lock if it is the last of
 // this process's libraries of it.
 func (l *Library) Close() error {
-	var err error
 	if l.lock != nil {
-		holding.Lock()
-		if l.lock.opened--; l.lock.opened == 0 {
-			holding.locks = slices.DeleteFunc(holding.locks, func(h *held) bool { return h == l.lock })
-			err = l.lock.f.Close()
-		}
-		holding.Unlock()
+		release(l.lock)
 		l.lock = nil
 	}
-	return errors.Join(err, l.root.Close())
+	return l.root.Close()
 }
 
 // NewID is a new photo's or album's id: 128 random bits, in lower-case

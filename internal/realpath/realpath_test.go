@@ -27,6 +27,7 @@ func TestOf(t *testing.T) {
 		root + "/home/link/../data/../x":    filepath.Join(root, "real", "x"),
 		root + "/home/./link//new/deeper":   filepath.Join(root, "real", "sub", "new", "deeper"),
 		root + "/home/nope/../x":            filepath.Join(root, "home", "x"),
+		root + "/home/nope/../link/../data": filepath.Join(root, "real", "data"),
 	} {
 		if got, err := Of(in); err != nil || got != want {
 			t.Errorf("Of(%s) = %s, %v; want %s", in, got, err, want)

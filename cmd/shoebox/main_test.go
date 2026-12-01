@@ -296,6 +296,10 @@ func TestExit(t *testing.T) {
 		{errors.Join(errors.New("a.jpg: context canceled"), errors.New("the album: closed")), 1, "shoebox: a.jpg: context canceled\nshoebox: the album: closed\n"},
 		// A newline in a name is no new line, joined or not.
 		{errors.Join(errors.New("a.jpg\nshoebox: fake: context canceled"), errors.New("the album: closed")), 1, "shoebox: \"a.jpg\\nshoebox: fake: context canceled\"\nshoebox: the album: closed\n"},
+		// A join wrapped, as the importer wraps one with the file's name.
+		{fmt.Errorf("%s: %w", "a.jpg", errors.Join(errors.New("disk I/O error"), errors.New("remove x: denied"))), 1, "shoebox: a.jpg: disk I/O error\nshoebox: remove x: denied\n"},
+		// Wrapped, one error: one line.
+		{fmt.Errorf("%s: %w", "a.jpg", context.Canceled), 1, "shoebox: a.jpg: context canceled\n"},
 		// Two %w are one error, as written.
 		{fmt.Errorf("one\ntwo: %w, %w", errors.New("a"), errors.New("b")), 1, "shoebox: \"one\\ntwo: a, b\"\n"},
 		{errors.New(""), 1, "shoebox: \n"},
@@ -341,9 +345,12 @@ func TestPrintable(t *testing.T) {
 		{"Caf\u00e9.jpg", "Caf\u00e9.jpg"},
 		{"\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e", "\U0001F469\u200d\U0001F469 \u0645\u06cc\u200c\u062e"}, // joiners joining
 		{flag + ".jpg", flag + ".jpg"},
-		{"\u2764\ufe0f 1\ufe0f\u20e3", "\u2764\ufe0f 1\ufe0f\u20e3"}, // variation selectors after a symbol, a keycap
-		{"a\ufffdb", "a\ufffdb"},                                     // the character itself, which is shown
-		{`C:\Users\x\a\xffb.jpg`, `C:\Users\x\a\xffb.jpg`},           // backslashes, as they are
+		{"\u2764\ufe0f 1\ufe0f\u20e3", "\u2764\ufe0f 1\ufe0f\u20e3"},                             // variation selectors after a symbol, a keycap
+		{"\U0001F469\U0001F3FD\u200d\U0001F4BB.jpg", "\U0001F469\U0001F3FD\u200d\U0001F4BB.jpg"}, // a skin tone, then joined
+		{"\u2764\ufe0f\u200d\U0001F525.jpg", "\u2764\ufe0f\u200d\U0001F525.jpg"},                 // a selector, then joined
+		{"\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F", "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"}, // Scotland's
+		{"a\ufffdb", "a\ufffdb"},                           // the character itself, which is shown
+		{`C:\Users\x\a\xffb.jpg`, `C:\Users\x\a\xffb.jpg`}, // backslashes, as they are
 		// Quoted.
 		{"a\xffb.jpg", `"a\xffb.jpg"`},
 		{"IMG_\u200b1.jpg", `"IMG_\u200b1.jpg"`},
@@ -359,6 +366,15 @@ func TestPrintable(t *testing.T) {
 		{"a\u200d\u00e9.jpg", "\"a\\u200d\u00e9.jpg\""},                                    // a joiner after a letter of ASCII
 		{"\u00e9\U000E0067\U000E007F.jpg", "\"\u00e9\\U000e0067\\U000e007f.jpg\""},         // tags after no black flag
 		{"\U0001F3F4\U000E0067\U000E0062.jpg", "\"\U0001F3F4\\U000e0067\\U000e0062.jpg\""}, // a flag's tags, never ended
+		// Where they join nothing, they are escaped.
+		{"IMG_0001\ufe0f.JPG", `"IMG_0001\ufe0f.JPG"`},                                     // after a digit, but no keycap
+		{"Caf\u00e9\ufe0f.jpg", "\"Caf\u00e9\\ufe0f.jpg\""},                                // after a letter
+		{"\u00e9\u200d\u00e9.jpg", "\"\u00e9\\u200d\u00e9.jpg\""},                          // between letters past ASCII
+		{"\u2764\ufe0f\ufe0f", "\"\u2764\ufe0f\\ufe0f\""},                                  // a second selector
+		{"\U0001F3F4\U000E0041\U000E007F.jpg", "\"\U0001F3F4\\U000e0041\\U000e007f.jpg\""}, // tags of no flag
+		{"\xff\u200d\u00e9.jpg", "\"\\xff\\u200d\u00e9.jpg\""},                             // beside a byte that is not UTF-8
+		{"\u00e9\u200d\u0085", "\"\u00e9\\u200d\\u0085\""},                                 // beside a control
+		{"\u0645\u200c\u00e9", "\"\u0645\\u200c\u00e9\""},                                  // a non-joiner beside a Latin letter
 		// A name that holds what an escape looks like, and the character it
 		// stands for: told apart.
 		{"a\xff \\xff", `"a\xff \\xff"`},

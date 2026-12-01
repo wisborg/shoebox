@@ -27,8 +27,8 @@ func lockFile(f *os.File, exclusive, nowait bool) error {
 	}
 }
 
-// noLocks reports whether err says the file system takes no locks at all,
-// rather than that another holds one.
-func noLocks(err error) bool {
-	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOLCK)
+// busy reports whether err says another holds the lock: what is waited out,
+// where any other failure is taken for no lock to be had.
+func busy(err error) bool {
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES)
 }

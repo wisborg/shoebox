@@ -11,5 +11,5 @@ import (
 // has no flock): media/.tmp/ is swept by age alone (Library.sweep).
 func lockFile(*os.File, bool, bool) error { return errors.ErrUnsupported }
 
-// noLocks reports whether err says no lock can be had: here, always.
-func noLocks(err error) bool { return errors.Is(err, errors.ErrUnsupported) }
+// busy reports whether err says another holds the lock: never, here.
+func busy(error) bool { return false }

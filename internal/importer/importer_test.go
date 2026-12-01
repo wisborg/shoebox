@@ -227,6 +227,29 @@ func TestFolderWithLinks(t *testing.T) {
 
 // The album cannot be looked at as the import ends: said, not taken for
 // none.
+// "link/../photos" is the photos beside where the link leads, as the
+// system takes it, not ./photos.
+func TestFolderThroughLinkDotDot(t *testing.T) {
+	st, lib, _ := setUp(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(root, "real", "sub"), 0o700)
+	os.MkdirAll(filepath.Join(root, "real", "photos"), 0o700)
+	os.MkdirAll(filepath.Join(root, "photos"), 0o700)
+	write(t, filepath.Join(root, "real", "photos", "p.jpg"), photo(t, 22))
+	if err := os.Symlink(filepath.Join(root, "real", "sub"), filepath.Join(root, "link")); err != nil {
+		t.Skip("links cannot be made here:", err)
+	}
+	t.Chdir(root)
+	// Written out: filepath.Join would clean it to "photos" itself.
+	sum, err := Folder(t.Context(), st, lib, "link"+string(filepath.Separator)+".."+string(filepath.Separator)+"photos", nil)
+	if err != nil || sum.Counts[New] != 1 {
+		t.Errorf("%+v, %v", sum, err)
+	}
+}
+
 func TestFolderCannotSayItsAlbum(t *testing.T) {
 	st, lib, _ := setUp(t)
 	dir := t.TempDir()

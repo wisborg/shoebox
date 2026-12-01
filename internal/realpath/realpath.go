@@ -43,6 +43,11 @@ func Of(p string) (string, error) {
 			continue
 		case "..":
 			cur = filepath.Dir(cur)
+			if !there {
+				// Back, perhaps, where things are, whose links are followed.
+				_, err := os.Lstat(cur)
+				there = err == nil
+			}
 			continue
 		}
 		next := filepath.Join(cur, part)

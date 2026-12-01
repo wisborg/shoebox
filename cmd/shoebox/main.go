@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -83,8 +84,18 @@ func exit(stderr io.Writer, err error) int {
 // joined is the texts of the errors err joins, as errors.Join joins them
 // (a newline between each), or err's own text: whatever else has more
 // than one error in it (fmt.Errorf with two %w) is one error, written as
-// it is written.
+// it is written. A join wrapped with a prefix -- "a.jpg: " and the join,
+// as fmt.Errorf("%s: %w") wraps one -- is split too, the prefix before its
+// first.
 func joined(err error) []string {
+	if u := errors.Unwrap(err); u != nil {
+		if prefix, ok := strings.CutSuffix(err.Error(), u.Error()); ok {
+			if inner := joined(u); len(inner) > 1 {
+				inner[0] = prefix + inner[0]
+				return inner
+			}
+		}
+	}
 	if j, ok := err.(interface{ Unwrap() []error }); ok {
 		parts := j.Unwrap()
 		texts := make([]string, len(parts))
@@ -324,7 +335,7 @@ func printable(s string) string {
 	rs, bad := decode(s)
 	quote := strings.ContainsRune(s, '"')
 	for i := range rs {
-		quote = quote || bad[i] || hidden(rs, i)
+		quote = quote || hidden(rs, bad, i)
 	}
 	if !quote {
 		return s
@@ -338,7 +349,7 @@ func printable(s string) string {
 		case r == '"' || r == '\\':
 			b.WriteByte('\\')
 			b.WriteRune(r)
-		case hidden(rs, i):
+		case hidden(rs, bad, i):
 			// ToASCII: some that show nothing Go counts as printable, and
 			// QuoteRune would write as themselves.
 			q := strconv.QuoteRuneToASCII(r)
@@ -367,31 +378,80 @@ func decode(s string) (rs []rune, bad []bool) {
 }
 
 // hidden reports whether a terminal would act on rs[i] rather than show
-// it, or show nothing of it where it is: control characters, line and
-// paragraph separators, characters of format (Cf: U+200B, the marks that
-// turn the direction of text), those Unicode says to show as nothing
-// (Other_Default_Ignorable_Code_Point: the Hangul fillers, U+034F), and
-// U+2800, the braille pattern of no dots -- the same that store.CheckTitle
-// takes for nothing to see. But some draw what they are among, and are
-// shown there:
-//   - a joiner (U+200C, U+200D) between two characters past ASCII, as in
-//     an emoji of several, or a Persian word;
-//   - a variation selector after a character past ASCII, or a digit, # or
-//   - (a keycap);
-//   - the tags of a flag (England's: U+1F3F4, then tags, then U+E007F).
-func hidden(rs []rune, i int) bool {
+// it, or show nothing of it where it is: a byte that is not UTF-8 (bad);
+// control characters, line and paragraph separators, characters of format
+// (Cf: U+200B, the marks that turn the direction of text), those Unicode
+// says to show as nothing (Other_Default_Ignorable_Code_Point: the Hangul
+// fillers, U+034F), variation selectors, and U+2800, the braille pattern of
+// no dots -- what store.CheckTitle takes for nothing to see. But a few draw
+// what they are among, and are shown there, and only there:
+//   - a zero-width joiner between two emoji (the first with its skin tone
+//     or its U+FE0F, if it has one), as in an emoji of several;
+//   - a zero-width non-joiner between two letters of a script whose letters
+//     join (Arabic, the Indic scripts, Syriac...), as in a Persian word;
+//   - a variation selector after an emoji, or after a digit, a "#" or a
+//     "*" when a keycap's U+20E3 follows;
+//   - the tags of the three flags made of them (England's, Scotland's,
+//     Wales's).
+//
+// Elsewhere they show as nothing, and two names, one with one and one
+// without, would look alike.
+func hidden(rs []rune, bad []bool, i int) bool {
+	if bad[i] {
+		return true
+	}
+	at := func(j int) (rune, bool) {
+		if j < 0 || j >= len(rs) || bad[j] {
+			return 0, false
+		}
+		return rs[j], true
+	}
 	r := rs[i]
-	visible := func(j int) bool { return j >= 0 && j < len(rs) && rs[j] >= 0x80 && !hidden(rs[:j+1], j) }
+	prev, hasPrev := at(i - 1)
+	next, hasNext := at(i + 1)
 	switch {
-	case r == '\u200c' || r == '\u200d':
-		return !(visible(i-1) && i+1 < len(rs) && rs[i+1] >= 0x80 && !ignorable(rs[i+1]))
+	case r == '\u200d':
+		return !(hasPrev && hasNext && emojiEnds(rs, bad, i-1) && emoji(next))
+	case r == '\u200c':
+		return !(hasPrev && hasNext && joining(prev) && joining(next))
 	case unicode.Is(unicode.Variation_Selector, r):
-		return !(visible(i-1) || i > 0 && strings.ContainsRune("0123456789#*", rs[i-1]))
+		if hasPrev && strings.ContainsRune("0123456789#*", prev) {
+			return !(hasNext && next == '\u20e3')
+		}
+		return !(hasPrev && emoji(prev))
 	case tag(r):
-		return !inFlag(rs, i)
+		return !inFlag(rs, bad, i)
 	}
 	return unicode.IsControl(r) || ignorable(r)
 }
+
+// emoji reports whether r is drawn as an emoji, or as a symbol that can be
+// one: Unicode's Other Symbol (So), which emoji are.
+func emoji(r rune) bool { return unicode.Is(unicode.So, r) }
+
+// emojiEnds reports whether an emoji ends at rs[j]: an emoji, or one's skin
+// tone, or the U+FE0F after one.
+func emojiEnds(rs []rune, bad []bool, j int) bool {
+	switch r := rs[j]; {
+	case bad[j]:
+		return false
+	case emoji(r), '\U0001F3FB' <= r && r <= '\U0001F3FF':
+		return true
+	case r == '\ufe0f':
+		return j > 0 && !bad[j-1] && emoji(rs[j-1])
+	}
+	return false
+}
+
+// joiningScripts are the scripts whose letters join, which a zero-width
+// non-joiner keeps apart.
+var joiningScripts = []*unicode.RangeTable{
+	unicode.Arabic, unicode.Syriac, unicode.Nko, unicode.Mongolian, unicode.Devanagari, unicode.Bengali,
+	unicode.Gurmukhi, unicode.Gujarati, unicode.Oriya, unicode.Tamil, unicode.Telugu, unicode.Kannada,
+	unicode.Malayalam, unicode.Sinhala,
+}
+
+func joining(r rune) bool { return unicode.In(r, joiningScripts...) }
 
 // ignorable is a character that draws nothing: hidden's, but for where it
 // is.
@@ -402,21 +462,30 @@ func ignorable(r rune) bool {
 // tag reports whether r is a tag character (U+E0020-E007F).
 func tag(r rune) bool { return '\U000E0020' <= r && r <= '\U000E007F' }
 
-// inFlag reports whether the tag rs[i] is one of a flag's: in a run of tags
-// that follows U+1F3F4 and ends with U+E007F, the cancel tag.
-func inFlag(rs []rune, i int) bool {
-	j := i
-	for j > 0 && tag(rs[j-1]) && rs[j-1] != '\U000E007F' {
-		j--
+// tagFlags are the flags made of tags: U+1F3F4, the tags of its code, and
+// U+E007F.
+var tagFlags = func() [][]rune {
+	var out [][]rune
+	for _, code := range []string{"gbeng", "gbsct", "gbwls"} {
+		f := []rune{'\U0001F3F4'}
+		for _, c := range code {
+			f = append(f, 0xE0000+c)
+		}
+		out = append(out, append(f, '\U000E007F'))
 	}
-	if j == 0 || rs[j-1] != '\U0001F3F4' {
-		return false
+	return out
+}()
+
+// inFlag reports whether the tag rs[i] is in one of tagFlags.
+func inFlag(rs []rune, bad []bool, i int) bool {
+	for _, f := range tagFlags {
+		for start := max(0, i-len(f)+1); start < i && start+len(f) <= len(rs); start++ {
+			if slices.Equal(rs[start:start+len(f)], f) && !slices.Contains(bad[start:start+len(f)], true) {
+				return true
+			}
+		}
 	}
-	k := i
-	for k < len(rs) && tag(rs[k]) && rs[k] != '\U000E007F' {
-		k++
-	}
-	return k < len(rs) && rs[k] == '\U000E007F'
+	return false
 }
 
 func runAlbums(ctx context.Context, data string, stdout io.Writer) error {

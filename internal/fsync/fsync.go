@@ -92,9 +92,13 @@ func MkdirAll(path string, perm os.FileMode) error {
 		return err
 	}
 	if len(missing) == 0 {
-		// Its links followed, if they can be: else, as it is (Windows, which
-		// syncs no directory, cannot follow every kind of link it has).
-		if real, err := filepath.EvalSymlinks(path); err == nil {
+		// Its links followed. Not on Windows, which syncs no directory, and
+		// cannot follow every kind of link it has.
+		if runtime.GOOS != "windows" {
+			real, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return err
+			}
 			path = real
 		}
 		missing = []string{path}
