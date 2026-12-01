@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/wisborg/shoebox/internal/fsync"
@@ -54,9 +55,9 @@ const gone = ".gone-"
 // Put. Should that happen, the sweep claims what it removes by renaming it
 // first, so the Put fails, and says why, rather than putting part of a
 // photo in place. What is dated ahead of now (a clock once set wrong) is
-// kept until its time has passed by a day: sweeping it too would put a Put
-// at risk from clocks a day apart either way, for a directory nothing
-// serves.
+// kept until its time has passed by a day, which may be years: sweeping it
+// too would put a Put at risk from clocks a day apart either way, for a
+// directory nothing serves.
 //
 // Rejected, after trying it: a lock each open library holds, swept only by
 // one that can have it alone. Locks are not shared by every Shoebox that
@@ -106,8 +107,15 @@ func Open(dir string) (l *Library, err error) {
 // does not make it as one step (FAT, on a card or a stick) can leave both
 // names on one directory, and removing anything through the one would
 // remove the photo's. A file system left so is inconsistent, and fsck's to
-// mend; the sweep only keeps from making it worse.
+// mend; the sweep only keeps from making it worse while it can tell. Once the
+// photo's directory is gone -- deleted, or removed by a Put that failed
+// after its rename -- it cannot, and sweeps the entry as any other.
 func (l *Library) removeStale(now time.Time) {
+	// The claims of a sweep before, synced before they are removed, as this
+	// one's are: if that cannot be, nothing is removed.
+	if syncDir(l.root, tmp) != nil {
+		return
+	}
 	entries, err := fs.ReadDir(l.root.FS(), tmp)
 	if err != nil {
 		return
@@ -132,7 +140,9 @@ func (l *Library) removeStale(now time.Time) {
 		if l.root.Rename(p, claimed) != nil {
 			continue // another's, or put in place meanwhile
 		}
-		syncDir(l.root, tmp)
+		if syncDir(l.root, tmp) != nil {
+			continue // claimed, but removed only once that is on the disk
+		}
 		removeAll(l.root, claimed)
 	}
 }
@@ -203,9 +213,10 @@ func (l *Library) Put(id string, rs []media.Rendition) (err error) {
 	}()
 	// Its directory not there as it writes, or renames it, is another's
 	// sweep's claiming it (Open): said, as the bare error would not say.
+	// ESTALE: on NFS, as another client's sweep removed it.
 	taken := func(err error) error {
-		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("its renditions were taken from media/.tmp/ as they were written, by another Shoebox clearing what is left there (are two clocks a day apart?); import it again: %w", err)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESTALE) {
+			return fmt.Errorf("its renditions were gone from media/.tmp/ as they were written, likely taken by another Shoebox clearing what is left there (are two clocks a day apart?); import it again: %w", err)
 		}
 		return err
 	}
