@@ -541,10 +541,17 @@ func TestOpenWaitsForTheFirst(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 	let() // the sweep done
+	var libs []*Library
 	for range 2 {
 		if l := <-opened; l != nil {
-			l.Close()
+			libs = append(libs, l)
 		}
+	}
+	if len(libs) != 2 || libs[0].lock != libs[1].lock || libs[0].lock.opened != 2 {
+		t.Errorf("not one lock, shared: %d opened", len(libs))
+	}
+	for _, l := range libs {
+		l.Close()
 	}
 }
 
@@ -572,7 +579,18 @@ func TestOpenAfterTheFirstGivesUp(t *testing.T) {
 		}
 		second <- l
 	}()
-	time.Sleep(50 * time.Millisecond) // the second waiting on the first
+	// The second waiting on the first's lock.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		holding.Lock()
+		waiting := len(holding.locks) == 1 && holding.locks[0].opened == 2
+		holding.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second never waited on the first")
+		}
+	}
 	cancel()
 	if err := <-firstDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("the first: %v", err)
@@ -598,21 +616,65 @@ func TestOpenGoesOnWithoutTheLock(t *testing.T) {
 	l.Close()
 	let := holdOthers(t, dir)
 	defer let()
+	old, recent := left(t, dir, 2*stale), left(t, dir, stale/2)
 	start := time.Now()
 	l, err := Open(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.Close()
+	defer l.Close()
 	if d := time.Since(start); d < lockWait || d > 5*time.Second {
 		t.Errorf("waited %v", d)
 	}
+	// Gone on without the lock: swept by age alone, as where there are none.
+	if there(t, old) || !there(t, recent) {
+		t.Errorf("old there: %v, recent there: %v", there(t, old), there(t, recent))
+	}
+	if !l.lock.unlocked {
+		t.Error("not marked as without its lock")
+	}
+	// The other done, the next library of it in this process takes the lock.
+	let()
+	l2, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	if l2.lock != l.lock || l.lock.unlocked || !heldByAnother(t, dir) {
+		t.Errorf("not locked once it could be: same %v, unlocked %v", l2.lock == l.lock, l.lock.unlocked)
+	}
+}
+
+// A first that panics, as a server's handler might and recover, leaves no
+// one waiting on it for ever.
+func TestOpenAfterAPanic(t *testing.T) {
+	defer func(f func(*os.File, bool, bool) error) { locking = f }(locking)
+	first, dir := open(t)
+	first.Close()
+	locking = func(*os.File, bool, bool) error { panic("no") }
+	func() {
+		defer func() { recover() }()
+		Open(t.Context(), dir)
+	}()
+	locking = lockFile
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	l, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("after a panic: %v", err)
+	}
+	l.Close()
+	registered(t, 0)
 }
 
 // The step from exclusive to shared, which flock does not do as one, finds
 // another took it between: waited for. Failing otherwise: the lock let go of.
 func TestOpenStepsDown(t *testing.T) {
-	defer func(f func(*os.File, bool, bool) error, u func(*os.File) error) { locking, unlocking = f, u }(locking, unlocking)
+	defer func(f func(*os.File, bool, bool) error, u func(*os.File) error, b func(error) bool) {
+		locking, unlocking, busying = f, u, b
+	}(locking, unlocking, busying)
+	// As a system with locks answers, wherever the test runs.
+	busying = func(err error) bool { return errors.Is(err, syscall.EWOULDBLOCK) }
 	first, dir := open(t)
 	first.Close()
 	for _, c := range []struct {

@@ -381,8 +381,9 @@ func decode(s string) (rs []rune, bad []bool) {
 // control characters, line and paragraph separators, characters of format
 // (Cf: U+200B, the joiners, the marks that turn the direction of text),
 // those Unicode says to show as nothing (Other_Default_Ignorable_Code_Point:
-// the Hangul fillers, U+034F), variation selectors, the tags, and U+2800,
-// the braille pattern of no dots.
+// the Hangul fillers, U+034F), variation selectors, the tags, U+2800, the
+// braille pattern of no dots, and every space but U+0020 (U+00A0, U+3000...),
+// which shows as one.
 //
 // Wherever it is, even where it draws something with what is beside it --
 // a joiner in an emoji of several or a Persian or Sinhala word, a variation
@@ -393,9 +394,16 @@ func decode(s string) (rs []rune, bad []bool) {
 // every approximation of it tried showed two names alike somewhere.
 // Progress is read by the one importing, for whom a name told apart from
 // every other matters more than one shown at its best.
+//
+// Not told apart: two forms of one name in Unicode, a letter and its accent
+// apart ("e\u0301") and as one ("\u00e9"). A Mac's file system takes them
+// for one name, so a folder cannot hold both; elsewhere it can, but
+// telling them apart takes Unicode's normalisation, which the standard
+// library has not either, and quoting every accent kept apart would quote
+// every name in a script that keeps them so.
 func hidden(rs []rune, bad []bool, i int) bool {
 	r := rs[i]
-	return bad[i] || unicode.IsControl(r) || r == '\u2800' ||
+	return bad[i] || unicode.IsControl(r) || r == '\u2800' || r != ' ' && unicode.Is(unicode.Zs, r) ||
 		unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 

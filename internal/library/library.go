@@ -87,6 +87,9 @@ type held struct {
 	// failed is a first that gave up (its ctx done) and closed the file,
 	// which no longer stands in the registry: the others waiting try again.
 	failed bool
+	// unlocked is a lock file whose lock was gone on without
+	// (lockAndSweep): a later library of it tries again (retry).
+	unlocked bool
 }
 
 // holding are the locks this process holds. Its mutex is held to look one
@@ -134,14 +137,18 @@ func (l *Library) sweep(ctx context.Context) (*held, error) {
 	for {
 		holding.Lock()
 		// Looked for before it is opened: this process may hold its lock,
-		// which opening and closing it again could let go of.
+		// which opening and closing it again could let go of. If it cannot
+		// be looked at, it is not opened either: no lock, no sweep.
+		info, err := l.root.Stat(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			holding.Unlock()
+			return nil, nil
+		}
 		var found *held
-		if info, err := l.root.Stat(name); err == nil {
-			for _, h := range holding.locks {
-				if os.SameFile(h.info, info) {
-					found = h
-					break
-				}
+		for _, h := range holding.locks {
+			if err == nil && os.SameFile(h.info, info) {
+				found = h
+				break
 			}
 		}
 		if found != nil {
@@ -150,8 +157,12 @@ func (l *Library) sweep(ctx context.Context) (*held, error) {
 			select {
 			case <-found.ready:
 				if found.failed {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
 					continue // its first gave up: try again
 				}
+				found.retry()
 				return found, nil
 			case <-ctx.Done():
 				release(found)
@@ -160,7 +171,6 @@ func (l *Library) sweep(ctx context.Context) (*held, error) {
 		}
 		// No library of this process has it, so it holds no lock on it.
 		f, err := l.root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
-		var info fs.FileInfo
 		if err == nil {
 			if info, err = f.Stat(); err != nil {
 				f.Close()
@@ -173,26 +183,55 @@ func (l *Library) sweep(ctx context.Context) (*held, error) {
 		h := &held{f: f, info: info, opened: 1, ready: make(chan struct{})}
 		holding.locks = append(holding.locks, h)
 		holding.Unlock()
-		if err := l.lockAndSweep(ctx, f); err != nil {
-			// Given up waiting, holding no lock: out of the registry, its
-			// file closed, and those waiting on it told to try again.
+		return l.first(ctx, h)
+	}
+}
+
+// first is sweep for the first library of the directory in this process:
+// it locks, and sweeps if it may. However it returns -- a panic too -- those
+// waiting on h are let go; if it does not return h, they are told to try
+// again, and h leaves the registry, its file closed.
+func (l *Library) first(ctx context.Context, h *held) (_ *held, err error) {
+	done := false
+	defer func() {
+		if !done {
 			holding.Lock()
 			holding.locks = slices.DeleteFunc(holding.locks, func(o *held) bool { return o == h })
 			h.failed = true
-			f.Close()
+			h.f.Close()
 			holding.Unlock()
-			close(h.ready)
-			return nil, err
 		}
 		close(h.ready)
-		return h, nil
+	}()
+	locked, err := l.lockAndSweep(ctx, h.f)
+	if err != nil {
+		return nil, err
+	}
+	holding.Lock()
+	h.unlocked = !locked
+	holding.Unlock()
+	done = true
+	return h, nil
+}
+
+// retry is a later library's try for the shared lock its first went on
+// without (lockAndSweep), once, without waiting: a process that opened
+// while another swept is not left without one for good.
+func (h *held) retry() {
+	holding.Lock()
+	defer holding.Unlock()
+	if h.unlocked && locking(h.f, false, true) == nil {
+		h.unlocked = false
 	}
 }
 
 // lockAndSweep takes a shared lock on f, the lock file, sweeping first if it
-// can be had exclusively (sweep). It fails only if ctx ends while it waits.
-func (l *Library) lockAndSweep(ctx context.Context, f *os.File) error {
-	err := locking(f, true, true)
+// can be had exclusively (sweep); locked says whether it was had. It fails
+// only if ctx ends while it waits. Gone on without -- the wait over, or
+// failing otherwise -- it sweeps by age alone, as where there are no locks,
+// so that what is left is not left for good.
+func (l *Library) lockAndSweep(ctx context.Context, f *os.File) (locked bool, err error) {
+	err = locking(f, true, true)
 	switch {
 	case err == nil:
 		l.removeStale(time.Now().Add(-stale))
@@ -201,27 +240,33 @@ func (l *Library) lockAndSweep(ctx context.Context, f *os.File) error {
 		// between, and then it is waited for, as below. Failing otherwise,
 		// what may be left of the exclusive lock is let go of, so that no
 		// other waits on it.
-		if err = locking(f, false, true); err != nil && !busy(err) {
+		if err = locking(f, false, true); err == nil {
+			return true, nil
+		} else if !busying(err) {
 			unlocking(f)
-			return nil
+			return false, nil
 		}
-	case busy(err):
+	case busying(err):
 	default:
 		// No locks here, or they fail: by age alone, and none held.
 		l.removeStale(time.Now().Add(-stale))
-		return nil
+		return false, nil
 	}
 	// Another has it open, or is sweeping: wait for a shared lock, a while.
 	deadline := time.Now().Add(lockWait)
-	for busy(err) && time.Now().Before(deadline) {
+	for busying(err) && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-time.After(20 * time.Millisecond):
 		}
 		err = locking(f, false, true)
 	}
-	return nil // had, or gone on without
+	if err != nil {
+		l.removeStale(time.Now().Add(-stale))
+		return false, nil
+	}
+	return true, nil
 }
 
 // release is a library's letting go of h, and h's closing with the last.
@@ -239,11 +284,12 @@ func release(h *held) error {
 	return nil
 }
 
-// locking and unlocking are lockFile and unlockFile, but in tests of a
-// file system whose locks fail.
+// locking, unlocking and busying are lockFile, unlockFile and busy, but in
+// tests of a file system whose locks fail.
 var (
 	locking   = lockFile
 	unlocking = unlockFile
+	busying   = busy
 )
 
 // removeStale removes what is in media/.tmp/ from before cutoff.
