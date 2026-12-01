@@ -8,8 +8,8 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -140,6 +140,7 @@ func TestPutFailsToSync(t *testing.T) {
 		func(string) string { return tmp },
 		func(string) string { return "." },
 	} {
+		syncDir = fsync.DirIn // not the last one's, as this one's library opens
 		l, dir := open(t)
 		id := NewID()
 		syncDir = func(root *os.Root, name string) error {
@@ -200,27 +201,6 @@ func TestOpenSweeps(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Join(dir, tmp)); len(entries) != 4 {
 		t.Errorf("left in %s: %v", tmp, entries)
-	}
-}
-
-// An entry named as a photo whose directory is there -- as a rename not
-// made as one step can leave it, on FAT -- is never touched while it is:
-// what is in it may be the photo's.
-func TestOpenSweepsNoPhotosFiles(t *testing.T) {
-	first, dir := open(t)
-	first.Close()
-	stale1 := left(t, dir, 2*stale)
-	id := filepath.Base(stale1)
-	photoDir := filepath.Join(dir, id[:2], id[2:4], id)
-	os.MkdirAll(photoDir, 0o700)
-	os.WriteFile(filepath.Join(photoDir, "320.jpg"), []byte("photo"), 0o600)
-	l, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.Close()
-	if !there(t, filepath.Join(stale1, "320.jpg")) || !there(t, filepath.Join(photoDir, "320.jpg")) {
-		t.Error("emptied what bears a photo's name")
 	}
 }
 
@@ -328,87 +308,6 @@ func TestOpenMakes(t *testing.T) {
 	l.Close()
 }
 
-// Whether a photo's directory of that name is there cannot be told: the
-// entry bearing its name is left, as it might be the photo's.
-func TestOpenSweepsNotWhatItCannotTell(t *testing.T) {
-	if os.Getuid() == 0 || runtime.GOOS == "windows" {
-		t.Skip("root looks anywhere; Windows's modes do not keep it out")
-	}
-	first, dir := open(t)
-	first.Close()
-	entry := left(t, dir, 2*stale)
-	id := filepath.Base(entry)
-	shut := filepath.Join(dir, id[:2])
-	os.MkdirAll(shut, 0o700)
-	os.Chmod(shut, 0)
-	t.Cleanup(func() { os.Chmod(shut, 0o700) })
-	l, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.Close()
-	if !there(t, filepath.Join(entry, "320.jpg")) {
-		t.Error("removed what might be a photo's")
-	}
-}
-
-// A claim is removed only once it is on the disk: synced first, and left,
-// for the next sweep, if that fails. And a sweep before syncs the claims
-// of one before it, or removes nothing.
-func TestSweepSyncsItsClaims(t *testing.T) {
-	defer func(f func(*os.Root, string) error, a func(*os.Root, string) error) { syncDir, removeAll = f, a }(syncDir, removeAll)
-	l, dir := open(t)
-	var did []string
-	failing := 0 // the how-manyeth sync of media/.tmp/ fails; 0: none
-	syncDir = func(root *os.Root, name string) error {
-		did = append(did, "sync "+name)
-		if name == tmp && countOf(did, "sync "+tmp) == failing {
-			return errors.New("no")
-		}
-		return nil
-	}
-	removeAll = func(root *os.Root, name string) error {
-		did = append(did, "remove "+path.Dir(name))
-		return root.RemoveAll(name)
-	}
-	entry := left(t, dir, 2*stale)
-	l.removeStale(time.Now())
-	want := []string{"sync .tmp", "sync .tmp", "remove .tmp"}
-	if !slices.Equal(did, want) || there(t, entry) {
-		t.Errorf("did %q, want %q; entry there: %v", did, want, there(t, entry))
-	}
-	// The first sync failing, of the claims before: nothing removed.
-	did, failing = nil, 1
-	entry = left(t, dir, 2*stale)
-	l.removeStale(time.Now())
-	if len(did) != 1 || !there(t, entry) {
-		t.Errorf("did %q; entry there: %v", did, there(t, entry))
-	}
-	// The sync of its own claim failing: claimed, not removed, and removed
-	// by the next sweep.
-	did, failing = nil, 2
-	l.removeStale(time.Now())
-	claims, _ := filepath.Glob(filepath.Join(dir, tmp, gone+"*", "320.jpg"))
-	if slices.Contains(did, "remove .tmp") || len(claims) != 1 {
-		t.Errorf("did %q; claims %v", did, claims)
-	}
-	did, failing = nil, 0
-	l.removeStale(time.Now())
-	if claims, _ := filepath.Glob(filepath.Join(dir, tmp, gone+"*")); len(claims) != 0 {
-		t.Errorf("claims left: %v", claims)
-	}
-}
-
-func countOf(ss []string, s string) int {
-	n := 0
-	for _, x := range ss {
-		if x == s {
-			n++
-		}
-	}
-	return n
-}
-
 // Claimed before its sync: the Put says it was taken. An error that is not
 // of its directory's being gone is said as it is.
 func TestPutTakenOrNot(t *testing.T) {
@@ -425,6 +324,17 @@ func TestPutTakenOrNot(t *testing.T) {
 	err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}})
 	if err == nil || !strings.Contains(err.Error(), "gone from media/.tmp/") {
 		t.Errorf("claimed before its sync: %v", err)
+	}
+	// On NFS, another client's removing it is ESTALE.
+	id = NewID()
+	syncDir = func(root *os.Root, name string) error {
+		if name == path.Join(tmp, id) {
+			return &fs.PathError{Op: "open", Path: name, Err: syscall.ESTALE}
+		}
+		return nil
+	}
+	if err := l.Put(id, []media.Rendition{{Width: 4, Height: 3, JPEG: []byte("x")}}); err == nil || !strings.Contains(err.Error(), "gone from media/.tmp/") {
+		t.Errorf("ESTALE: %v", err)
 	}
 	syncDir = fsync.DirIn
 	// Two renditions of one name: the second's file is there already.

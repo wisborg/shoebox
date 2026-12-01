@@ -44,9 +44,8 @@ const gone = ".gone-"
 // are into it (Put). What a Put stopped part-way left in media/.tmp/ a day
 // ago or more -- renditions of a photo no row names -- is removed.
 //
-// By its age, with two exceptions (removeStale): what a sweep claimed is
-// removed whatever its age, and what bears the name of a photo whose
-// directory may be there is never touched. A Put is short -- the renditions
+// By its age; but what a sweep claimed (removeStale) whatever its age. A
+// Put is short -- the renditions
 // are made, in memory, before it begins, and it writes and syncs them, a
 // matter of seconds at most, on a card or a share -- so one under way is
 // young, unless the clock that judges it is a day ahead of the one that
@@ -58,6 +57,19 @@ const gone = ".gone-"
 // kept until its time has passed by a day, which may be years: sweeping it
 // too would put a Put at risk from clocks a day apart either way, for a
 // directory nothing serves.
+//
+// The library takes a rename to be made as one step, as POSIX promises and
+// the file systems it is kept on make it (APFS, ext4, NTFS...): after a
+// power cut, a directory renamed has its old name or its new, not both. On
+// one that does not (FAT, on a card or a stick), a power cut during a
+// rename -- the sweep's, or Put's own -- can leave one directory under two
+// names, an inconsistency for fsck to mend, which nothing Shoebox does can
+// keep from happening there. Rejected, after trying it: syncing each claim
+// before removing it, and leaving alone what bears the name of a photo,
+// to guard against such a file system. Each guard left a gap the next had
+// to close -- a sync whose failure a later one does not report, another
+// Shoebox's claim between a sync and a listing -- and still the same power
+// cut could leave Put's own rename half made.
 //
 // Rejected, after trying it: a lock each open library holds, swept only by
 // one that can have it alone. Locks are not shared by every Shoebox that
@@ -95,27 +107,14 @@ func Open(dir string) (l *Library, err error) {
 // now: best effort, as what is left there is never served.
 //
 // Each is claimed before it is removed: renamed, in media/.tmp/, to a name
-// of its own (gone), synced, and only then removed, as RemoveAll is not one
-// step -- it lists, unlinks, then removes -- and a Put writing into what it
-// removes could rename what is left of it into place, and say it was done.
-// Claimed, it is no longer where the Put writes: the Put's next write, or
-// its rename, fails. One claimed and not all removed (a sweep stopped
-// part-way) is removed by the next, whatever its age.
-//
-// An entry named as a photo whose directory is there, or cannot be looked
-// at, is never touched: a power cut during a rename on a file system that
-// does not make it as one step (FAT, on a card or a stick) can leave both
-// names on one directory, and removing anything through the one would
-// remove the photo's. A file system left so is inconsistent, and fsck's to
-// mend; the sweep only keeps from making it worse while it can tell. Once the
-// photo's directory is gone -- deleted, or removed by a Put that failed
-// after its rename -- it cannot, and sweeps the entry as any other.
+// of its own (gone), and only then removed, as RemoveAll is not one step --
+// it lists, unlinks, then removes -- and a Put writing into what it removes
+// could rename what is left of it into place, and say it was done. Claimed,
+// it is no longer where the Put writes: the Put's next write, or its
+// rename, fails. One claimed and not all removed (a sweep stopped part-way,
+// or a power cut) is removed by the next, whatever its age: a claim's name
+// is a sweep's alone.
 func (l *Library) removeStale(now time.Time) {
-	// The claims of a sweep before, synced before they are removed, as this
-	// one's are: if that cannot be, nothing is removed.
-	if syncDir(l.root, tmp) != nil {
-		return
-	}
 	entries, err := fs.ReadDir(l.root.FS(), tmp)
 	if err != nil {
 		return
@@ -131,17 +130,9 @@ func (l *Library) removeStale(now time.Time) {
 		if err != nil || now.Sub(info.ModTime()) < stale {
 			continue
 		}
-		if checkID(name) == nil {
-			if _, err := l.root.Stat(dir(name)); !errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-		}
 		claimed := path.Join(tmp, gone+NewID())
 		if l.root.Rename(p, claimed) != nil {
 			continue // another's, or put in place meanwhile
-		}
-		if syncDir(l.root, tmp) != nil {
-			continue // claimed, but removed only once that is on the disk
 		}
 		removeAll(l.root, claimed)
 	}
