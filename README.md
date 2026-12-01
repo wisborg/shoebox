@@ -16,6 +16,24 @@ Being built: a first version that imports folders of photos and serves them on y
 machine is under way. **[docs/plan.md](docs/plan.md) is the design this is being built to**,
 with the reasoning behind each decision and the alternatives that were rejected.
 
+## Trying it
+
+Importing a folder of photos, JPEG, PNG or HEIC (HEIC on a Mac, which decodes it), as an
+album, into `./data`:
+
+```
+go run ./cmd/shoebox import ~/Pictures/Rome
+go run ./cmd/shoebox albums
+go run ./cmd/shoebox album -title "Rome, 2019" -publish <album>
+```
+
+An album is imported unpublished, titled after its folder: a folder's name can say more than
+its owner meant to show, so look at the title before publishing. Importing the folder again
+adds what is new and makes nothing twice.
+
+**Shoebox is not a backup.** It keeps what it makes of each photo, not the photo's file: keep
+the originals where they are.
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

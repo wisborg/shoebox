@@ -10,8 +10,16 @@ are kept apart from the tools' (`docs/plan.md`, "Dependencies").
 | module | for | why not ours | maintained by | licence | checked by |
 |---|---|---|---|---|---|
 | Go toolchain, pinned by `toolchain` in `go.mod` | building the server | — | the Go team | BSD-3-Clause | the Go checksum database |
+| `modernc.org/sqlite` v1.62.0 | the database (`internal/store`): SQLite, through `database/sql` | a database is not ours to write (docs/plan.md, "Decision 3"). Chosen over `mattn/go-sqlite3` (cgo: a C toolchain to build, and no plain cross-compiling, where all else here is pure Go) and `ncruces/go-sqlite3` (SQLite run as WebAssembly: sandboxed, but fewer users), as the plan recommends; still to be settled by a benchmark and a look at each project's health (phase 2). SQLite's own C, translated to Go by machine: what runs is SQLite's code, among the best-tested there is, but its translation is one principal maintainer's work, and very large | Jan Mercl; SQLite by its authors | BSD-3-Clause; SQLite public domain (`NOTICE`) | `go.sum`. v1.62.0, not the newest (v1.64.0, out the day this was added): a release some weeks old has had others run it first. It is reached only through `database/sql`, so trying another driver is a change of import and DSN |
+| `modernc.org/libc` v1.80.1 | the C library the translated SQLite calls | the driver's | Jan Mercl | BSD-3-Clause, with the notices of Go, musl, go-netdb and nixpkgs it follows (`NOTICE`) | `go.sum` |
+| `modernc.org/mathutil`, `modernc.org/memory` | libc's | the driver's | Jan Mercl | BSD-3-Clause (`NOTICE`) | `go.sum` |
+| `github.com/dustin/go-humanize`, `github.com/google/uuid`, `github.com/remyoudompheng/bigfft`, and on macOS and Windows `github.com/mattn/go-isatty` and `github.com/ncruces/go-strftime` | libc's and mathutil's | the driver's | their authors | MIT, BSD-3-Clause, BSD-3-Clause, MIT, MIT (`NOTICE`) | `go.sum` |
+| `golang.org/x/sys` | libc's and memory's system calls | the driver's | the Go team | BSD-3-Clause (`NOTICE`) | `go.sum` |
 
-Nothing else yet.
+The modules the driver's own `go.mod` requires besides these (its tests', its code
+generators') are in the module graph, and `go mod verify` checks them, but no package of
+theirs is built into `shoebox`: `go list -deps ./cmd/shoebox` shows what is, for each
+`GOOS`.
 
 ## Code that follows another's
 

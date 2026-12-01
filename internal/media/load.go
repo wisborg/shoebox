@@ -150,10 +150,29 @@ func boxesWhole(b []byte) bool {
 	return whole()
 }
 
-// readFile reads a regular file of at most MaxBytes (readUpTo).
-func readFile(path string) ([]byte, error) {
-	return readUpTo(path, MaxBytes)
+// ErrNotPhoto is a file not of a format Shoebox takes, by its contents.
+var ErrNotPhoto = errors.New("not a photo Shoebox takes: JPEG, PNG or HEIC, by its contents")
+
+// Read reads the photo file at path, for Process: a regular file of at
+// most MaxBytes (readUpTo). A file larger is refused before it is read,
+// as ErrNotPhoto if its first bytes are not a photo's: a video, say, is
+// not a photo too large, whatever its size.
+func Read(path string) ([]byte, error) {
+	b, err := readUpTo(path, MaxBytes)
+	if big := (*tooLarge)(nil); errors.As(err, &big) && kind(big.head) == "" {
+		return nil, ErrNotPhoto
+	}
+	return b, err
 }
+
+// tooLarge is a file larger than it may be, and its first bytes: enough
+// of them for kind.
+type tooLarge struct {
+	limit int64
+	head  []byte
+}
+
+func (e *tooLarge) Error() string { return fmt.Sprintf("more than the %d bytes it may be", e.limit) }
 
 // readUpTo reads a regular file of at most limit bytes: opened without
 // blocking, since opening a FIFO waits for a writer, and refused if it is
@@ -178,7 +197,12 @@ func readUpTo(path string, limit int64) ([]byte, error) {
 	// Refused at once if it is larger than the limit already: a video, say,
 	// is not read through 300 MB of it to be refused.
 	if info.Size() > limit {
-		return nil, fmt.Errorf("more than the %d bytes it may be", limit)
+		head := make([]byte, maxFtyp)
+		n, err := io.ReadFull(f, head)
+		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		return nil, &tooLarge{limit, head[:n]}
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, min(max(info.Size(), 0), limit)+bytes.MinRead))
 	if _, err := buf.ReadFrom(io.LimitReader(f, limit+1)); err != nil {
@@ -186,17 +210,13 @@ func readUpTo(path string, limit int64) ([]byte, error) {
 	}
 	b := buf.Bytes()
 	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("more than the %d bytes it may be", limit)
+		return nil, &tooLarge{limit, b[:min(len(b), maxFtyp)]}
 	}
 	return b, nil
 }
 
-// load reads the photo at path.
-func load(ctx context.Context, path string) (*photo, error) {
-	b, err := readFile(path)
-	if err != nil {
-		return nil, err
-	}
+// load reads the photo whose file's bytes are b.
+func load(ctx context.Context, b []byte) (*photo, error) {
 	switch kind(b) {
 	case "jpeg":
 		return loadJPEG(ctx, b)
@@ -211,7 +231,7 @@ func load(ctx context.Context, path string) (*photo, error) {
 		}
 		return throughSips(ctx, b, sipsJob{"heic", "a HEIC", false, nil, false})
 	}
-	return nil, errors.New("not a photo Shoebox takes: JPEG, PNG or HEIC, by its contents")
+	return nil, ErrNotPhoto
 }
 
 // loadJPEG reads a JPEG. Its image data is Go's to decode first, if Go

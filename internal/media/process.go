@@ -97,11 +97,26 @@ type Result struct {
 // Process makes the renditions, ThumbHash and pixel hash of the photo at
 // path. Every rendition is encoded anew, carrying its colour profile --
 // written anew, naming no device or date -- and nothing else: no EXIF, no
-// GPS, no maker notes, by construction.
+// GPS, no maker notes, by construction. Its errors begin with path.
 func Process(ctx context.Context, path string) (*Result, error) {
-	p, err := load(ctx, path)
+	b, err := Read(path)
+	if err == nil {
+		var r *Result
+		if r, err = ProcessBytes(ctx, b); err == nil {
+			return r, nil
+		}
+	}
+	return nil, fmt.Errorf("%s: %w", path, err)
+}
+
+// ProcessBytes is Process of the photo whose file's bytes are file, as Read
+// read them: a file read once can be both hashed and made into its
+// renditions, with no chance of its changing in between. file is not
+// changed, but the room past its end may be used (withIEND).
+func ProcessBytes(ctx context.Context, file []byte) (*Result, error) {
+	p, err := load(ctx, file)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, err
 	}
 	b := p.img.Bounds()
 	pw, ph := shownSize(p.o, b.Dx(), b.Dy())
@@ -145,13 +160,13 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	rd.w, rd.h = next[0], next[1]
 	from, whole, hash, err := decode(ctx, p.img, rd)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, err
 	}
 	r.PixelHash = hash
 	p.img = nil
 	if whole != nil {
 		if err := add(whole); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, err
 		}
 	}
 
@@ -161,7 +176,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 	for ; i >= 0; i-- {
 		// Each takes a while: a cancelled import stops between them.
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, err
 		}
 		w, h := ladder[i][0], ladder[i][1]
 		// Not clamped between sizes: a resize's ringing past black or
@@ -174,7 +189,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		// the sharpened frame is not held.
 		from = from.resize(w, h)
 		if err := add(from.sharpenedImage(sharpness, p.out, p.grey)); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, err
 		}
 	}
 	slices.Reverse(r.Renditions)
@@ -184,7 +199,7 @@ func Process(ctx context.Context, path string) (*Result, error) {
 		small = small.toSRGB(p.colorants)
 	}
 	if r.ThumbHash, err = thumbhash.Encode(tw, th, small.toRGBA(srgb).Pix); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, err
 	}
 	return r, nil
 }

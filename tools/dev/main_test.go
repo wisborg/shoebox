@@ -563,3 +563,29 @@ func TestSameThumbHash(t *testing.T) {
 		t.Errorf("no Clack, by default: %v", err)
 	}
 }
+
+func TestCheckNotices(t *testing.T) {
+	linked := map[string]string{"example.org/a": "v1.2.0", "example.org/b": "v0.1.0"}
+	notice := "Shoebox\n\nThumbHash (https://x)\n\n===\nexample.org/a v1.2.0: the a\n===\nlicence\n===\nexample.org/b v0.1.0: the b\n"
+	deps := "# Dependencies\n\n## The server (`go.mod`)\n\n| `example.org/a` | x |\n| `example.org/b` | y |\n\n## The tools\n\n| `example.org/c` |\n"
+	if got := checkNotices(linked, notice, deps); len(got) != 0 {
+		t.Fatalf("as it should be: %q", got)
+	}
+	for _, c := range []struct {
+		name         string
+		linked       map[string]string
+		notice, deps string
+		want         string
+	}{
+		{"a version moved", map[string]string{"example.org/a": "v1.3.0", "example.org/b": "v0.1.0"}, notice, deps, "NOTICE: no licences of example.org/a v1.3.0"},
+		{"a module added", map[string]string{"example.org/a": "v1.2.0", "example.org/b": "v0.1.0", "example.org/c": "v1.0.0"}, notice, deps, "NOTICE: no licences of example.org/c v1.0.0"},
+		{"in the tools' table alone", map[string]string{"example.org/a": "v1.2.0", "example.org/b": "v0.1.0", "example.org/c": "v1.0.0"}, notice + "example.org/c v1.0.0: c\n", deps, "DEPENDENCIES.md: example.org/c"},
+		{"a module gone", map[string]string{"example.org/a": "v1.2.0"}, notice, deps, "NOTICE: licences of example.org/b v0.1.0, which shoebox does not link"},
+		{"named without its version", linked, strings.Replace(notice, "example.org/b v0.1.0: ", "example.org/b: ", 1), deps, "NOTICE: no licences of example.org/b v0.1.0"},
+	} {
+		got := strings.Join(checkNotices(c.linked, c.notice, c.deps), "\n")
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}

@@ -1,0 +1,357 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func open(t *testing.T) (*Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "a ?#%20 b", "shoebox.db")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, path
+}
+
+func photo(id, pixels string, sizes ...Size) Photo {
+	return Photo{ID: id, Width: 40, Height: 30, PixelHash: pixels, ThumbHash: []byte{1, 2, 3}, Space: "sRGB", AsStored: true, Renditions: sizes}
+}
+
+// The path is the file's own, whatever it holds: a ? or # is not the start
+// of the driver's options, nor %20 a space.
+func TestOpenAtItsPath(t *testing.T) {
+	_, path := open(t)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() == 0 {
+		t.Error("the database is empty: the schema went elsewhere")
+	}
+	if m := info.Mode().Perm(); m != 0o600 {
+		t.Errorf("mode %v, want 0600", m)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "shoebox.db") {
+			t.Errorf("%s beside the database", e.Name())
+		}
+	}
+}
+
+func TestOpenSetsItsPragmas(t *testing.T) {
+	s, _ := open(t)
+	// Every connection, not only the first: the pool makes more.
+	conns := make([]*sql.Conn, 3)
+	for i := range conns {
+		c, err := s.db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		conns[i] = c
+	}
+	for i, c := range conns {
+		for pragma, want := range map[string]string{"foreign_keys": "1", "journal_mode": "wal", "busy_timeout": "10000", "synchronous": "1"} {
+			var got string
+			if err := c.QueryRowContext(t.Context(), "PRAGMA "+pragma).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("connection %d: %s = %s, want %s", i, pragma, got, want)
+			}
+		}
+	}
+}
+
+func TestOpenAgainKeepsWhatIsThere(t *testing.T) {
+	s, path := open(t)
+	ctx := t.Context()
+	if _, _, err := s.AlbumFor(ctx, "/f", "a1", "F"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	albums, err := s.Albums(ctx)
+	if err != nil || len(albums) != 1 {
+		t.Fatalf("albums %v, %v", albums, err)
+	}
+	var rows, version int
+	if err := s.db.QueryRow(`SELECT COUNT(*), MAX(version) FROM schema_version`).Scan(&rows, &version); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := steps()
+	if rows != 1 || version != len(all) {
+		t.Errorf("schema_version: %d rows, at %d; want 1 at %d", rows, version, len(all))
+	}
+}
+
+// Opened by several at once, as the server and an import may be: each
+// migration runs once.
+func TestOpenTogether(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shoebox.db")
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Go(func() {
+			s, err := Open(context.Background(), path)
+			if err == nil {
+				err = s.Close()
+			}
+			errs[i] = err
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenRefusesANewerSchema(t *testing.T) {
+	s, path := open(t)
+	if _, err := s.db.Exec(`UPDATE schema_version SET version = version + 1`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err := Open(t.Context(), path); err == nil || !strings.Contains(err.Error(), "newer than this Shoebox knows") {
+		if err == nil {
+			s.Close()
+		}
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestOpenRefusesTwoVersions(t *testing.T) {
+	s, path := open(t)
+	if _, err := s.db.Exec(`INSERT INTO schema_version (version) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err := Open(t.Context(), path); err == nil || !strings.Contains(err.Error(), "2 rows") {
+		if err == nil {
+			s.Close()
+		}
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCheckTitle(t *testing.T) {
+	for _, ok := range []string{"Italy 2019", "Æblegrød", "日本", "מסע", strings.Repeat("é", MaxTitle)} {
+		if err := CheckTitle(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", " \t", "a\nb", "a\x00b", "a‮b", "a⁦b", "a‏b", "\xff", strings.Repeat("é", MaxTitle+1)} {
+		if err := CheckTitle(bad); err == nil {
+			t.Errorf("%q: taken", bad)
+		}
+	}
+}
+
+func TestAlbumFor(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	a, made, err := s.AlbumFor(ctx, "/photos/Italy", "a1", "Italy")
+	if err != nil || !made || a != (Album{ID: "a1", Title: "Italy"}) {
+		t.Fatalf("%+v, %v, %v", a, made, err)
+	}
+	if err := s.SetTitle(ctx, "a1", "Italy, 2019"); err != nil {
+		t.Fatal(err)
+	}
+	// The same folder again: the same album, its title as given since.
+	a, made, err = s.AlbumFor(ctx, "/photos/Italy", "a2", "Italy")
+	if err != nil || made || a != (Album{ID: "a1", Title: "Italy, 2019"}) {
+		t.Fatalf("%+v, %v, %v", a, made, err)
+	}
+	b, made, err := s.AlbumFor(ctx, "/photos/France", "a2", "France")
+	if err != nil || !made || b.ID != "a2" {
+		t.Fatalf("%+v, %v, %v", b, made, err)
+	}
+	if _, _, err := s.AlbumFor(ctx, "/photos/x", "a3", "a\nb"); err == nil {
+		t.Error("a title of two lines was taken")
+	}
+	if _, _, err := s.AlbumFor(ctx, "/photos/y", "a1", "Y"); err == nil {
+		t.Error("an id taken twice")
+	}
+}
+
+func TestSetTitleAndPublished(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	if _, _, err := s.AlbumFor(ctx, "/f", "a1", "F"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPublished(ctx, "a1", true); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := s.Album(ctx, "a1"); !a.Published {
+		t.Error("not published")
+	}
+	if err := s.SetPublished(ctx, "a1", false); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := s.Album(ctx, "a1"); a.Published {
+		t.Error("still published")
+	}
+	if err := s.SetTitle(ctx, "a1", ""); err == nil {
+		t.Error("an empty title was taken")
+	}
+	if a, _ := s.Album(ctx, "a1"); a.Title != "F" {
+		t.Errorf("title %q", a.Title)
+	}
+	for _, err := range []error{s.SetTitle(ctx, "nope", "T"), s.SetPublished(ctx, "nope", true), func() error { _, err := s.Album(ctx, "nope"); return err }()} {
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("err = %v, want ErrNotFound", err)
+		}
+	}
+}
+
+func TestAddPhoto(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	p := photo("p1", "pix1", Size{40, 30}, Size{20, 15})
+	p.Profile = []byte("profile")
+	id, added, err := s.AddPhoto(ctx, p, "file1")
+	if err != nil || !added || id != "p1" {
+		t.Fatalf("%s, %v, %v", id, added, err)
+	}
+	got, err := s.Photo(ctx, "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Renditions = []Size{{20, 15}, {40, 30}}
+	if !equal(got, p) {
+		t.Errorf("got %+v, want %+v", got, p)
+	}
+	if id, err := s.PhotoOfFile(ctx, "file1"); err != nil || id != "p1" {
+		t.Errorf("PhotoOfFile: %s, %v", id, err)
+	}
+	if _, err := s.PhotoOfFile(ctx, "file2"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("PhotoOfFile of another: %v", err)
+	}
+
+	// The same pixels from another file: the photo there already, and the
+	// file now known as it.
+	id, added, err = s.AddPhoto(ctx, photo("p2", "pix1", Size{1, 1}), "file2")
+	if err != nil || added || id != "p1" {
+		t.Fatalf("%s, %v, %v", id, added, err)
+	}
+	if id, err := s.PhotoOfFile(ctx, "file2"); err != nil || id != "p1" {
+		t.Errorf("PhotoOfFile: %s, %v", id, err)
+	}
+	if _, err := s.Photo(ctx, "p2"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("p2 was recorded: %v", err)
+	}
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM renditions`).Scan(&n)
+	if n != 2 {
+		t.Errorf("%d renditions, want 2", n)
+	}
+
+	if _, _, err := s.AddPhoto(ctx, photo("p3", "pix3"), "file3"); err == nil {
+		t.Error("a photo with no renditions was taken")
+	}
+}
+
+func equal(a, b Photo) bool {
+	return a.ID == b.ID && a.Width == b.Width && a.Height == b.Height && a.PixelHash == b.PixelHash &&
+		slices.Equal(a.ThumbHash, b.ThumbHash) && a.Space == b.Space && slices.Equal(a.Profile, b.Profile) &&
+		a.AsStored == b.AsStored && slices.Equal(a.Renditions, b.Renditions)
+}
+
+// No profile is NULL, not an empty one: sRGB.
+func TestAddPhotoWithNoProfile(t *testing.T) {
+	s, _ := open(t)
+	if _, _, err := s.AddPhoto(t.Context(), photo("p1", "pix1", Size{4, 3}), "f"); err != nil {
+		t.Fatal(err)
+	}
+	var null bool
+	s.db.QueryRow(`SELECT profile IS NULL FROM photos`).Scan(&null)
+	if !null {
+		t.Error("profile is not NULL")
+	}
+	p, _ := s.Photo(t.Context(), "p1")
+	if p.Profile != nil {
+		t.Errorf("profile %v", p.Profile)
+	}
+}
+
+func TestAddToAlbum(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	for _, a := range []string{"a1", "a2"} {
+		if _, _, err := s.AlbumFor(ctx, "/"+a, a, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{"p1", "p2", "p3"} {
+		if _, _, err := s.AddPhoto(ctx, photo(p, "pix"+p, Size{4, 3}), "f"+p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct {
+		album, photo string
+		added        bool
+	}{{"a1", "p2", true}, {"a1", "p1", true}, {"a1", "p2", false}, {"a2", "p2", true}, {"a1", "p3", true}} {
+		added, err := s.AddToAlbum(ctx, step.album, step.photo)
+		if err != nil || added != step.added {
+			t.Errorf("%s in %s: %v, %v; want %v", step.photo, step.album, added, err, step.added)
+		}
+	}
+	if got, err := s.AlbumPhotos(ctx, "a1"); err != nil || !slices.Equal(got, []string{"p2", "p1", "p3"}) {
+		t.Errorf("a1: %v, %v", got, err)
+	}
+	if got, err := s.AlbumPhotos(ctx, "a2"); err != nil || !slices.Equal(got, []string{"p2"}) {
+		t.Errorf("a2: %v, %v", got, err)
+	}
+	if _, err := s.AlbumPhotos(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("AlbumPhotos of none: %v", err)
+	}
+	albums, err := s.Albums(ctx)
+	if err != nil || !slices.Equal(albums, []Album{{ID: "a1", Title: "a1", Photos: 3}, {ID: "a2", Title: "a2", Photos: 1}}) {
+		t.Errorf("albums %+v, %v", albums, err)
+	}
+	// The keys hold: no photo or album that is not there.
+	if _, err := s.AddToAlbum(ctx, "a1", "nope"); err == nil {
+		t.Error("a photo that is not there was put in an album")
+	}
+	if _, err := s.AddToAlbum(ctx, "nope", "p1"); err == nil {
+		t.Error("a photo was put in an album that is not there")
+	}
+}
+
+func TestAlbumsByTitle(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	for i, title := range []string{"b", "a", "c"} {
+		id := string(rune('x' + i))
+		if _, _, err := s.AlbumFor(ctx, "/"+id, id, title); err != nil {
+			t.Fatal(err)
+		}
+	}
+	albums, _ := s.Albums(ctx)
+	var titles []string
+	for _, a := range albums {
+		titles = append(titles, a.Title)
+	}
+	if !slices.Equal(titles, []string{"a", "b", "c"}) {
+		t.Errorf("titles %v", titles)
+	}
+}

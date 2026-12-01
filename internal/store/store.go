@@ -1,0 +1,440 @@
+// Package store is Shoebox's database: its albums, its photos and what each
+// photo was made into. Nothing outside it writes SQL (docs/plan.md,
+// "Decision 3"), so that PostgreSQL can be added behind it later.
+//
+// SQLite, through modernc.org/sqlite: a pure-Go translation of SQLite's C,
+// so the binary stays one static file with no C toolchain to build it
+// (DEPENDENCIES.md). WAL mode, so that the server's reads never wait for an
+// import's writes.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite" // the "sqlite" driver
+)
+
+// ErrNotFound is an album or photo that is not there.
+var ErrNotFound = errors.New("not found")
+
+// Store is an open database.
+type Store struct {
+	db *sql.DB
+}
+
+// migrations are the schema, as numbered steps: 0001.sql, 0002.sql, … Each
+// is run once, in order, in a transaction of its own, and the database
+// records the last it ran. One is never edited once released: a change is a
+// new step.
+//
+//go:embed migrations/sqlite/*.sql
+var migrations embed.FS
+
+// Open opens the database at path, creating it if it is not there, and
+// brings its schema up to date. A database of a newer schema than this
+// build knows is refused, not used: an older Shoebox would not know what
+// the newer one's tables mean.
+func Open(ctx context.Context, path string) (*Store, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	// Created by us, readable by its owner alone, as it will hold where and
+	// when each photo was taken: SQLite would create it by the umask, and
+	// gives its WAL and shared-memory files the database's own mode.
+	f, err := os.OpenFile(abs, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	// A file: URI, so that a ? or # in the path is escaped, not taken for
+	// the start of the options. busy_timeout before anything else, so a
+	// second process waits for the first rather than failing; immediate
+	// transactions, so a transaction that writes takes the write lock when
+	// it begins, not when it first writes (which, in WAL mode, fails at once
+	// if another wrote in between, busy_timeout or not).
+	q := url.Values{}
+	q.Set("_busy_timeout", "10000")
+	q.Set("_foreign_keys", "1")
+	q.Set("_journal_mode", "WAL")
+	q.Set("_synchronous", "NORMAL")
+	q.Set("_txlock", "immediate")
+	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: q.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db}
+	if err := s.migrate(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return s, nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// steps are the migrations, by number, in order.
+func steps() ([]int, error) {
+	names, err := fs.Glob(migrations, "migrations/sqlite/*.sql")
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, name := range names {
+		base := strings.TrimSuffix(filepath.Base(name), ".sql")
+		n, err := strconv.Atoi(base)
+		if err != nil || n < 1 || len(base) != 4 {
+			return nil, fmt.Errorf("migration %s: not named 0001.sql to 9999.sql", name)
+		}
+		out = append(out, n)
+	}
+	slices.Sort(out)
+	for i, n := range out {
+		if n != i+1 {
+			return nil, fmt.Errorf("migration %04d: expected %04d (none may be missing)", n, i+1)
+		}
+	}
+	return out, nil
+}
+
+// migrate runs each migration the database has not run.
+func (s *Store) migrate(ctx context.Context) error {
+	all, err := steps()
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	for {
+		done, err := s.step(ctx, len(all))
+		if err != nil || done {
+			return err
+		}
+	}
+}
+
+// step runs the next migration, of the last of which is latest, and
+// reports whether there was none to run. Each is its own transaction: one
+// that fails leaves the database as the one before it left it. Two
+// processes opening one database at once each run a step only after
+// reading, inside their transaction, which step it is at.
+func (s *Store) step(ctx context.Context, latest int) (done bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var at int
+	var rows int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(version), 0) FROM schema_version`).Scan(&rows, &at); err != nil {
+		return false, err
+	}
+	switch {
+	case rows > 1:
+		return false, fmt.Errorf("schema_version has %d rows, not one", rows)
+	case at > latest:
+		return false, fmt.Errorf("its schema is at version %d, newer than this Shoebox knows (%d): use a newer Shoebox", at, latest)
+	case at == latest:
+		return true, nil
+	}
+	sqlText, err := migrations.ReadFile(fmt.Sprintf("migrations/sqlite/%04d.sql", at+1))
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, string(sqlText)); err != nil {
+		return false, fmt.Errorf("migration %04d: %w", at+1, err)
+	}
+	if rows == 0 {
+		_, err = tx.ExecContext(ctx, `INSERT INTO schema_version (version) VALUES (?)`, at+1)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE schema_version SET version = ?`, at+1)
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
+}
+
+// MaxTitle is the most characters an album's title may have.
+const MaxTitle = 200
+
+// CheckTitle reports what is wrong with t as an album's title, if anything.
+// A title is shown to every visitor of the album, as text: one line of
+// valid UTF-8, of something besides spaces, with no control characters and
+// none of the marks that turn the direction text is shown in, which could
+// make it read as something it is not.
+func CheckTitle(t string) error {
+	switch {
+	case !utf8.ValidString(t):
+		return errors.New("a title must be valid UTF-8")
+	case strings.TrimSpace(t) == "":
+		return errors.New("a title must not be empty")
+	case utf8.RuneCountInString(t) > MaxTitle:
+		return fmt.Errorf("a title must be at most %d characters", MaxTitle)
+	}
+	for _, r := range t {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return fmt.Errorf("a title must not hold the control character %U", r)
+		}
+	}
+	return nil
+}
+
+// Album is an album, with the number of photos it holds.
+type Album struct {
+	ID        string
+	Title     string
+	Published bool
+	Photos    int
+}
+
+// AlbumFor returns the album imported from the folder source, making it if
+// there is none, with the id id and the title title, unpublished. made
+// reports whether it was made now. An album found keeps its own title:
+// one given it since its first import is not undone by the next.
+func (s *Store) AlbumFor(ctx context.Context, source, id, title string) (a Album, made bool, err error) {
+	if err := CheckTitle(title); err != nil {
+		return Album{}, false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Album{}, false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO albums (id, title, source) VALUES (?, ?, ?) ON CONFLICT (source) DO NOTHING`, id, title, source)
+	if err != nil {
+		return Album{}, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Album{}, false, err
+	}
+	if a, err = album(ctx, tx, `a.source = ?`, source); err != nil {
+		return Album{}, false, err
+	}
+	return a, n == 1, tx.Commit()
+}
+
+// querier is what a transaction and the database both do.
+type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// albumColumns are an Album's, from albums a.
+const albumColumns = `a.id, a.title, a.published, (SELECT COUNT(*) FROM album_photos p WHERE p.album_id = a.id)`
+
+// album is the one album where is true of, with the argument arg.
+func album(ctx context.Context, q querier, where string, arg any) (Album, error) {
+	var a Album
+	err := q.QueryRowContext(ctx, `SELECT `+albumColumns+` FROM albums a WHERE `+where, arg).Scan(&a.ID, &a.Title, &a.Published, &a.Photos)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Album{}, ErrNotFound
+	}
+	return a, err
+}
+
+// Album returns the album id.
+func (s *Store) Album(ctx context.Context, id string) (Album, error) {
+	return album(ctx, s.db, `a.id = ?`, id)
+}
+
+// Albums returns every album, published or not, by title.
+func (s *Store) Albums(ctx context.Context) ([]Album, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+` FROM albums a ORDER BY a.title, a.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Album
+	for rows.Next() {
+		var a Album
+		if err := rows.Scan(&a.ID, &a.Title, &a.Published, &a.Photos); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// SetTitle gives the album id the title title.
+func (s *Store) SetTitle(ctx context.Context, id, title string) error {
+	if err := CheckTitle(title); err != nil {
+		return err
+	}
+	return s.update(ctx, `UPDATE albums SET title = ? WHERE id = ?`, title, id)
+}
+
+// SetPublished publishes the album id, or takes it back.
+func (s *Store) SetPublished(ctx context.Context, id string, published bool) error {
+	return s.update(ctx, `UPDATE albums SET published = ? WHERE id = ?`, published, id)
+}
+
+// update runs a statement that changes one row, which is not there if it
+// changes none.
+func (s *Store) update(ctx context.Context, query string, args ...any) error {
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Size is a rendition's size.
+type Size struct{ Width, Height int }
+
+// Photo is what Shoebox keeps of a photo (media.Result, but the renditions'
+// bytes, which are files: package library).
+type Photo struct {
+	ID            string
+	Width, Height int
+	PixelHash     string
+	ThumbHash     []byte
+	Space         string
+	Profile       []byte
+	AsStored      bool
+	Renditions    []Size
+}
+
+// PhotoOfFile returns the id of the photo imported from a file whose bytes'
+// SHA-256 is fileHash, or ErrNotFound.
+func (s *Store) PhotoOfFile(ctx context.Context, fileHash string) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT photo_id FROM sources WHERE file_hash = ?`, fileHash).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return id, err
+}
+
+// AddPhoto records p, imported from a file whose bytes' SHA-256 is
+// fileHash, and returns its id. If a photo of the same pixels is there
+// already, p is not recorded, and the id is that photo's; added reports
+// which. Either way, the file is recorded as the photo's.
+func (s *Store) AddPhoto(ctx context.Context, p Photo, fileHash string) (id string, added bool, err error) {
+	if len(p.Renditions) == 0 {
+		return "", false, errors.New("a photo with no renditions")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO photos (id, width, height, pixel_hash, thumbhash, space, profile, as_stored)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (pixel_hash) DO NOTHING`,
+		p.ID, p.Width, p.Height, p.PixelHash, p.ThumbHash, p.Space, p.Profile, p.AsStored)
+	if err != nil {
+		return "", false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", false, err
+	}
+	id, added = p.ID, n == 1
+	if added {
+		for _, r := range p.Renditions {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO renditions (photo_id, width, height) VALUES (?, ?, ?)`, id, r.Width, r.Height); err != nil {
+				return "", false, err
+			}
+		}
+	} else if err := tx.QueryRowContext(ctx, `SELECT id FROM photos WHERE pixel_hash = ?`, p.PixelHash).Scan(&id); err != nil {
+		return "", false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sources (file_hash, photo_id) VALUES (?, ?) ON CONFLICT (file_hash) DO NOTHING`, fileHash, id); err != nil {
+		return "", false, err
+	}
+	return id, added, tx.Commit()
+}
+
+// AddToAlbum puts the photo photoID last in the album albumID, unless it is
+// in it already; added reports whether it was put there now.
+func (s *Store) AddToAlbum(ctx context.Context, albumID, photoID string) (added bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO album_photos (album_id, photo_id, position)
+		SELECT ?, ?, COALESCE(MAX(position), -1) + 1 FROM album_photos WHERE album_id = ?
+		ON CONFLICT (album_id, photo_id) DO NOTHING`, albumID, photoID, albumID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, tx.Commit()
+}
+
+// Photo returns the photo id.
+func (s *Store) Photo(ctx context.Context, id string) (Photo, error) {
+	p := Photo{ID: id}
+	err := s.db.QueryRowContext(ctx, `SELECT width, height, pixel_hash, thumbhash, space, profile, as_stored FROM photos WHERE id = ?`, id).
+		Scan(&p.Width, &p.Height, &p.PixelHash, &p.ThumbHash, &p.Space, &p.Profile, &p.AsStored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Photo{}, ErrNotFound
+	}
+	if err != nil {
+		return Photo{}, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT width, height FROM renditions WHERE photo_id = ? ORDER BY width, height`, id)
+	if err != nil {
+		return Photo{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r Size
+		if err := rows.Scan(&r.Width, &r.Height); err != nil {
+			return Photo{}, err
+		}
+		p.Renditions = append(p.Renditions, r)
+	}
+	return p, rows.Err()
+}
+
+// AlbumPhotos returns the ids of the photos in the album id, in order.
+func (s *Store) AlbumPhotos(ctx context.Context, id string) ([]string, error) {
+	if _, err := s.Album(ctx, id); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT photo_id FROM album_photos WHERE album_id = ? ORDER BY position`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}

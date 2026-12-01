@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -221,6 +222,7 @@ func cmdGates(ctx context.Context, args []string) error {
 		{"toolchain", sameToolchain},
 		{"go mod tidy", func() error { return eachModule(ctx, "go", "mod", "tidy", "-diff") }},
 		{"go mod verify", func() error { return eachModule(ctx, "go", "mod", "verify") }},
+		{"notices", func() error { return notices(ctx) }},
 		{"go vet", func() error { return eachModule(ctx, "go", "vet", "./...") }},
 		{"go test", func() error { return eachModule(ctx, "go", "test", "./...") }},
 		// On a Mac, the media tests again as if elsewhere, where sips is
@@ -378,6 +380,72 @@ func sameToolchain() error {
 		return fmt.Errorf("the toolchain is pinned unalike: %v", seen)
 	}
 	return nil
+}
+
+// linkedOn are the systems the shoebox binary is checked for: what it
+// links differs between them (go-isatty, on macOS and Windows alone).
+var linkedOn = []string{"darwin", "linux", "windows"}
+
+// notices checks that each module built into the shoebox binary, for each
+// of linkedOn, has its licences in NOTICE at the version built, and a row
+// in DEPENDENCIES.md's server table; and that NOTICE holds no module not
+// built: so that a dependency added, or moved to another version, cannot
+// leave either behind. NOTICE heads each module's texts with a line of
+// its path, its version and a colon; the server table names it in
+// backquotes.
+func notices(ctx context.Context) error {
+	linked := map[string]string{}
+	for _, goos := range linkedOn {
+		cmd := exec.CommandContext(ctx, "go", "list", "-deps", "-f", "{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}{{end}}{{end}}", "./cmd/shoebox")
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOOS="+goos, "GOARCH=amd64", "CGO_ENABLED=0")
+		cmd.Stderr = os.Stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return fmt.Errorf("go list (GOOS=%s): %w", goos, err)
+		}
+		for line := range strings.Lines(string(out)) {
+			if path, version, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+				linked[path] = version
+			}
+		}
+	}
+	notice, err := os.ReadFile("NOTICE")
+	if err != nil {
+		return err
+	}
+	deps, err := os.ReadFile("DEPENDENCIES.md")
+	if err != nil {
+		return err
+	}
+	if problems := checkNotices(linked, string(notice), string(deps)); len(problems) > 0 {
+		return errors.New(strings.Join(problems, "\n"))
+	}
+	return nil
+}
+
+// noticeHead is the line NOTICE heads a module's licences with.
+var noticeHead = regexp.MustCompile(`(?m)^(\S+) (v\S+): `)
+
+// checkNotices is notices' check of NOTICE and DEPENDENCIES.md, given the
+// modules linked, by path, at their versions.
+func checkNotices(linked map[string]string, notice, deps string) []string {
+	_, server, _ := strings.Cut(deps, "\n## The server")
+	server, _, _ = strings.Cut(server, "\n## ")
+	var problems []string
+	for _, path := range slices.Sorted(maps.Keys(linked)) {
+		if !strings.Contains(notice, "\n"+path+" "+linked[path]+": ") {
+			problems = append(problems, fmt.Sprintf("NOTICE: no licences of %s %s, which shoebox links", path, linked[path]))
+		}
+		if !strings.Contains(server, "`"+path+"`") {
+			problems = append(problems, fmt.Sprintf("DEPENDENCIES.md: %s, which shoebox links, is not in the server's table", path))
+		}
+	}
+	for _, m := range noticeHead.FindAllStringSubmatch(notice, -1) {
+		if v, ok := linked[m[1]]; !ok || v != m[2] {
+			problems = append(problems, fmt.Sprintf("NOTICE: licences of %s %s, which shoebox does not link", m[1], m[2]))
+		}
+	}
+	return problems
 }
 
 // inModule runs the command in the module in dir, in that module's own

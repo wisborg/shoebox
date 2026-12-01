@@ -1,0 +1,125 @@
+package library
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/wisborg/shoebox/internal/media"
+)
+
+func TestNewID(t *testing.T) {
+	seen := map[string]bool{}
+	for range 1000 {
+		id := NewID()
+		if err := checkID(id); err != nil {
+			t.Fatal(err)
+		}
+		if seen[id] {
+			t.Fatalf("%s twice", id)
+		}
+		seen[id] = true
+	}
+}
+
+func TestCheckID(t *testing.T) {
+	for _, bad := range []string{"", "abc", strings.Repeat("a", 25), strings.Repeat("a", 27), strings.Repeat("A", 26),
+		strings.Repeat("a", 25) + "1", strings.Repeat("a", 25) + "8", strings.Repeat("a", 24) + "/a", "../" + strings.Repeat("a", 23)} {
+		if checkID(bad) == nil {
+			t.Errorf("%q taken", bad)
+		}
+	}
+}
+
+func TestName(t *testing.T) {
+	for _, c := range []struct {
+		w, h int
+		want string
+	}{{320, 240, "320.jpg"}, {240, 320, "320.jpg"}, {1024, 1024, "1024.jpg"}} {
+		if got := Name(c.w, c.h); got != c.want {
+			t.Errorf("Name(%d, %d) = %s, want %s", c.w, c.h, got, c.want)
+		}
+	}
+}
+
+func open(t *testing.T) (*Library, string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "media")
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	return l, dir
+}
+
+func TestPutOpenRemove(t *testing.T) {
+	l, dir := open(t)
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("media: %v, %v", info, err)
+	}
+	id := NewID()
+	rs := []media.Rendition{{Width: 320, Height: 240, JPEG: []byte("small")}, {Width: 480, Height: 640, JPEG: []byte("large")}}
+	if err := l.Put(id, rs); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rs {
+		f, err := l.Open(id, r.Width, r.Height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(f)
+		f.Close()
+		if string(b) != string(r.JPEG) {
+			t.Errorf("%dx%d: %q", r.Width, r.Height, b)
+		}
+	}
+	// Where the plan says: media/ab/cd/<id>/, each file its owner's alone,
+	// and nothing left beside it.
+	p := filepath.Join(dir, id[:2], id[2:4], id, "640.jpg")
+	if info, err := os.Stat(p); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("%s: %v, %v", p, info, err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, id[:2], id[2:4])); len(entries) != 1 || entries[0].Name() != id {
+		t.Errorf("beside the photo: %v", entries)
+	}
+	if _, err := l.Open(id, 1, 1); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a size not made: %v", err)
+	}
+	if _, err := l.Open("../"+id[3:], 320, 240); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("an id not made by NewID: %v", err)
+	}
+
+	if err := l.Remove(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Open(id, 320, 240); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("after Remove: %v", err)
+	}
+}
+
+// A photo whose renditions cannot all be written leaves nothing behind,
+// and no directory of its own.
+func TestPutFails(t *testing.T) {
+	l, dir := open(t)
+	id := NewID()
+	// Two of one size: the second's file is there already.
+	rs := []media.Rendition{{Width: 320, Height: 240, JPEG: []byte("a")}, {Width: 240, Height: 320, JPEG: []byte("b")}}
+	if err := l.Put(id, rs); err == nil {
+		t.Fatal("two renditions of one name were taken")
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, id[:2], id[2:4]))
+	if err != nil || len(entries) != 0 {
+		t.Errorf("left: %v, %v", entries, err)
+	}
+	if err := l.Put("bad", rs); err == nil {
+		t.Error("an id not made by NewID was taken")
+	}
+	if err := l.Remove("../.."); err == nil {
+		t.Error("Remove took an id not made by NewID")
+	}
+}
