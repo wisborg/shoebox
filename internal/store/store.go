@@ -564,7 +564,7 @@ func (s *Store) AlbumPhotos(ctx context.Context, id string) ([]string, error) {
 // album, and its first photo, its cover (none if it holds none).
 type Published struct {
 	Album
-	Cover *Photo
+	Cover *Shown
 }
 
 // PublishedAlbums returns every published album, by title (byTitle), with
@@ -607,30 +607,49 @@ func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
 			if err != nil {
 				return nil, err
 			}
-			out[i].Cover = &ph
+			out[i].Cover = &Shown{ID: ph.ID, Width: ph.Width, Height: ph.Height, ThumbHash: ph.ThumbHash, Renditions: ph.Renditions}
 		}
 	}
 	return out, nil
 }
 
-// AlbumPhotoList returns the photos of the album id, in order, each with
-// its renditions: in one query, not one a photo.
-func (s *Store) AlbumPhotoList(ctx context.Context, id string) ([]Photo, error) {
+// PhotoPublished reports whether the photo id is in a published album:
+// whether its files may be served to anyone.
+func (s *Store) PhotoPublished(ctx context.Context, id string) (bool, error) {
+	var yes bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM album_photos ap JOIN albums a ON a.id = ap.album_id
+		WHERE ap.photo_id = ? AND a.published = 1)`, id).Scan(&yes)
+	return yes, err
+}
+
+// Shown is a photo as a page shows it: its size, its renditions, and its
+// ThumbHash; not the rest of what is kept of it (its profile, its pixel
+// hash), which a page has no use for.
+type Shown struct {
+	ID            string
+	Width, Height int
+	ThumbHash     []byte
+	Renditions    []Size
+}
+
+// AlbumShown returns the photos of the album id, in order, as a page shows
+// them: in one query, not one a photo.
+func (s *Store) AlbumShown(ctx context.Context, id string) ([]Shown, error) {
 	if _, err := s.Album(ctx, id); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.width, p.height, p.pixel_hash, p.thumbhash, p.space, p.profile, p.as_stored, r.width, r.height
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.width, p.height, p.thumbhash, r.width, r.height
 		FROM album_photos ap JOIN photos p ON p.id = ap.photo_id JOIN renditions r ON r.photo_id = p.id
 		WHERE ap.album_id = ? ORDER BY ap.position, r.width, r.height`, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Photo
+	var out []Shown
 	for rows.Next() {
-		var p Photo
+		var p Shown
 		var r Size
-		if err := rows.Scan(&p.ID, &p.Width, &p.Height, &p.PixelHash, &p.ThumbHash, &p.Space, &p.Profile, &p.AsStored, &r.Width, &r.Height); err != nil {
+		if err := rows.Scan(&p.ID, &p.Width, &p.Height, &p.ThumbHash, &r.Width, &r.Height); err != nil {
 			return nil, err
 		}
 		if n := len(out); n > 0 && out[n-1].ID == p.ID {
@@ -643,11 +662,39 @@ func (s *Store) AlbumPhotoList(ctx context.Context, id string) ([]Photo, error) 
 	return out, rows.Err()
 }
 
-// PhotoPublished reports whether the photo id is in a published album:
-// whether its files may be served to anyone.
-func (s *Store) PhotoPublished(ctx context.Context, id string) (bool, error) {
-	var yes bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM album_photos ap JOIN albums a ON a.id = ap.album_id
-		WHERE ap.photo_id = ? AND a.published = 1)`, id).Scan(&yes)
-	return yes, err
+// Place is a photo in an album: the photo, as a page shows it, its
+// position (from 1) among the album's Total, and the ids of the photos
+// before and after it ("" at either end).
+type Place struct {
+	Photo           Shown
+	Position, Total int
+	Previous, Next  string
+}
+
+// PhotoIn returns the photo photoID in the album albumID, and its place
+// there, or ErrNotFound if it is not in it: by its position, not by reading
+// the album.
+func (s *Store) PhotoIn(ctx context.Context, albumID, photoID string) (Place, error) {
+	var pl Place
+	var at int
+	err := s.db.QueryRowContext(ctx, `SELECT ap.position,
+		(SELECT COUNT(*) FROM album_photos c WHERE c.album_id = ap.album_id AND c.position < ap.position),
+		(SELECT COUNT(*) FROM album_photos c WHERE c.album_id = ap.album_id),
+		COALESCE((SELECT c.photo_id FROM album_photos c WHERE c.album_id = ap.album_id AND c.position < ap.position ORDER BY c.position DESC LIMIT 1), ''),
+		COALESCE((SELECT c.photo_id FROM album_photos c WHERE c.album_id = ap.album_id AND c.position > ap.position ORDER BY c.position LIMIT 1), '')
+		FROM album_photos ap WHERE ap.album_id = ? AND ap.photo_id = ?`, albumID, photoID).
+		Scan(&at, &pl.Position, &pl.Total, &pl.Previous, &pl.Next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Place{}, ErrNotFound
+	}
+	if err != nil {
+		return Place{}, err
+	}
+	pl.Position++
+	p, err := s.Photo(ctx, photoID)
+	if err != nil {
+		return Place{}, err
+	}
+	pl.Photo = Shown{ID: p.ID, Width: p.Width, Height: p.Height, ThumbHash: p.ThumbHash, Renditions: p.Renditions}
+	return pl, nil
 }

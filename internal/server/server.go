@@ -71,7 +71,8 @@ type asset struct {
 func New(st *store.Store, lib *library.Library, logger *log.Logger) (*Server, error) {
 	s := &Server{st: st, lib: lib, pages: map[string]*template.Template{}, static: map[string]asset{}, log: logger}
 	for _, page := range []string{"home", "album", "photo", "slideshow", "error"} {
-		t, err := template.ParseFS(web.Templates, "templates/layout.html", "templates/"+page+".html")
+		t, err := template.New(page).Funcs(template.FuncMap{"add": func(a, b int) int { return a + b }}).
+			ParseFS(web.Templates, "templates/layout.html", "templates/"+page+".html")
 		if err != nil {
 			return nil, err
 		}
@@ -187,26 +188,47 @@ func mediaURL(id string, w, h int) string {
 	return "/media/" + id + "/" + library.Name(w, h)
 }
 
-// view is p as a page shows it, the n'th of total in an album titled
-// album.
-func view(p store.Photo, n, total int, album string) photoView {
-	v := photoView{ID: p.ID, Width: p.Width, Height: p.Height}
-	var set []string
+// rowRem is the height, in rem, an album's grid's rows are laid out at:
+// --row, which grid.css sets from it.
+const rowRem = 15
+
+// renditions are p's renditions, but one of a width another has too, of
+// which the larger is kept: a photo many hundred times as tall as it is wide
+// has renditions of one width, as each is rounded on its own, and a srcset,
+// or a manifest's sources, of two of one width is no srcset (Clack refuses
+// such a manifest whole).
+func renditions(p store.Shown) []store.Size {
+	var out []store.Size
 	for _, r := range p.Renditions {
+		if n := len(out); n > 0 && out[n-1].Width == r.Width {
+			out[n-1] = r
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// view is p as a page shows it, the n'th of total in its album.
+func view(p store.Shown, n, total int) photoView {
+	v := photoView{ID: p.ID, Width: p.Width, Height: p.Height}
+	rs := renditions(p)
+	var set []string
+	for _, r := range rs {
 		set = append(set, mediaURL(p.ID, r.Width, r.Height)+" "+strconv.Itoa(r.Width)+"w")
 	}
-	if len(p.Renditions) > 0 {
-		r := p.Renditions[0]
-		v.Src = mediaURL(p.ID, r.Width, r.Height)
+	if len(rs) > 0 {
+		v.Src = mediaURL(p.ID, rs[0].Width, rs[0].Height)
 	}
 	v.Srcset = strings.Join(set, ", ")
 	ratio := float64(p.Width) / float64(p.Height)
 	v.CoverSizes = fmt.Sprintf("calc(min(100vw - 2rem, 41.5rem) * %.4f)", max(1, ratio/1.5))
-	v.TileSizes = fmt.Sprintf("min(calc(100vw - 2rem), %.2frem)", 2*15*ratio)
+	v.TileSizes = fmt.Sprintf("min(calc(100vw - 2rem), %.2frem)", 2*rowRem*ratio)
 	v.PageSizes = fmt.Sprintf("min(calc(100vw - 2rem), calc((100vh - 10rem) * %.4f), %dpx)", ratio, p.Width)
 	// No caption yet (the metadata parsers are to come): its place in its
-	// album, so that a screen reader says which photo it is.
-	v.Alt = fmt.Sprintf("Photo %d of %d, %s", n, total, album)
+	// album, so that a screen reader says which photo it is. Not the album's
+	// title: the page says that, as does a manifest, once.
+	v.Alt = fmt.Sprintf("Photo %d of %d", n, total)
 	return v
 }
 
@@ -265,7 +287,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	for _, a := range albums {
 		c := card{ID: a.ID, Title: a.Title, Count: count(a.Photos)}
 		if a.Cover != nil {
-			v := view(*a.Cover, 1, a.Photos, a.Title)
+			v := view(*a.Cover, 1, a.Photos)
 			c.Cover = &v
 		}
 		cards = append(cards, c)
@@ -275,7 +297,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 
 // published is the album named by the request's {album}, and its photos,
 // if it is published; ok is false, and the request answered, if not.
-func (s *Server) published(w http.ResponseWriter, r *http.Request) (store.Album, []store.Photo, bool) {
+func (s *Server) published(w http.ResponseWriter, r *http.Request) (store.Album, []store.Shown, bool) {
 	a, err := s.st.Album(r.Context(), r.PathValue("album"))
 	if errors.Is(err, store.ErrNotFound) || err == nil && !a.Published {
 		s.notFound(w, r)
@@ -285,7 +307,7 @@ func (s *Server) published(w http.ResponseWriter, r *http.Request) (store.Album,
 		s.failed(w, r, err)
 		return store.Album{}, nil, false
 	}
-	photos, err := s.st.AlbumPhotoList(r.Context(), a.ID)
+	photos, err := s.st.AlbumShown(r.Context(), a.ID)
 	if err != nil {
 		s.failed(w, r, err)
 		return store.Album{}, nil, false
@@ -299,11 +321,11 @@ func (s *Server) published(w http.ResponseWriter, r *http.Request) (store.Album,
 // variable for tests.
 var maxSlides = 20000
 
-// views are photos as a page of the album titled album shows them.
-func views(photos []store.Photo, album string) []photoView {
+// views are photos as an album's page shows them.
+func views(photos []store.Shown) []photoView {
 	out := make([]photoView, len(photos))
 	for i, p := range photos {
-		out[i] = view(p, i+1, len(photos), album)
+		out[i] = view(p, i+1, len(photos))
 	}
 	return out
 }
@@ -314,13 +336,17 @@ func (s *Server) album(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, http.StatusOK, "album", map[string]any{
-		"ID": a.ID, "Title": a.Title, "Count": count(len(photos)), "Photos": views(photos, a.Title),
+		"ID": a.ID, "Title": a.Title, "Count": count(len(photos)), "Photos": views(photos),
 	})
 }
 
 // grid is an album's grid's stylesheet: a rule for each tile, which grows
 // in proportion to its photo's width to its height, so that a row fills the
-// width at one height whatever its photos' shapes (shoebox.css). A
+// width at one height whatever its photos' shapes (shoebox.css), and at most
+// to twice its share of a row, the most its srcset's sizes ask for (a tile
+// left alone on a row by a panorama after it would grow to the whole row's
+// width, and be drawn soft). Each rule is the tile's by its id, which a
+// browser matches at once, not by its place among the album's thousands. A
 // stylesheet, not style attributes, which the policy refuses.
 func (s *Server) grid(w http.ResponseWriter, r *http.Request) {
 	_, photos, ok := s.published(w, r)
@@ -328,36 +354,50 @@ func (s *Server) grid(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b strings.Builder
+	fmt.Fprintf(&b, ".grid{--row:%drem}\n", rowRem)
 	for i, p := range photos {
 		ratio := float64(p.Width) / float64(p.Height)
-		fmt.Fprintf(&b, ".tile:nth-child(%d){flex-grow:%.4f;flex-basis:calc(%.4f * var(--row))}\n", i+1, ratio, ratio)
+		fmt.Fprintf(&b, "#t%d{flex-grow:%.4f;flex-basis:calc(%.4f * var(--row));max-width:calc(%.4f * var(--row))}\n", i+1, ratio, ratio, 2*ratio)
 	}
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	s.serve(w, r, "text/css; charset=utf-8", []byte(b.String()))
+}
+
+// serve answers r with data, of the type typ, revalidated by its ETag each
+// time it is asked for again: made anew, but sent only if it changed.
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, typ string, data []byte) {
+	sum := sha256.Sum256(data)
+	w.Header().Set("Content-Type", typ)
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Write([]byte(b.String()))
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:16])+`"`)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 
 func (s *Server) photo(w http.ResponseWriter, r *http.Request) {
-	a, photos, ok := s.published(w, r)
-	if !ok {
-		return
-	}
-	i := slices.IndexFunc(photos, func(p store.Photo) bool { return p.ID == r.PathValue("photo") })
-	if i < 0 {
+	a, err := s.st.Album(r.Context(), r.PathValue("album"))
+	if errors.Is(err, store.ErrNotFound) || err == nil && !a.Published {
 		s.notFound(w, r)
 		return
 	}
-	data := map[string]any{
-		"Title": fmt.Sprintf("Photo %d of %d · %s", i+1, len(photos), a.Title), "Album": a,
-		"Photo": view(photos[i], i+1, len(photos), a.Title), "Position": i + 1, "Total": len(photos),
+	if err != nil {
+		s.failed(w, r, err)
+		return
 	}
-	if i > 0 {
-		data["Previous"] = photos[i-1].ID
+	// By its place, not by reading the album.
+	pl, err := s.st.PhotoIn(r.Context(), a.ID, r.PathValue("photo"))
+	if errors.Is(err, store.ErrNotFound) {
+		s.notFound(w, r)
+		return
 	}
-	if i+1 < len(photos) {
-		data["Next"] = photos[i+1].ID
+	if err != nil {
+		s.failed(w, r, err)
+		return
 	}
-	s.render(w, http.StatusOK, "photo", data)
+	// Previous and Next are "" at either end, which the page takes for none.
+	s.render(w, http.StatusOK, "photo", map[string]any{
+		"Title": fmt.Sprintf("Photo %d of %d · %s", pl.Position, pl.Total, a.Title), "Album": a,
+		"Photo": view(pl.Photo, pl.Position, pl.Total), "Position": pl.Position, "Total": pl.Total,
+		"Previous": pl.Previous, "Next": pl.Next,
+	})
 }
 
 func (s *Server) slideshow(w http.ResponseWriter, r *http.Request) {
@@ -365,7 +405,7 @@ func (s *Server) slideshow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	vs := views(photos, a.Title)
+	vs := views(photos)
 	data := map[string]any{"ID": a.ID, "Title": "Slideshow · " + a.Title, "Album": a.Title, "Photos": vs}
 	if len(vs) > maxSlides {
 		data["Photos"], data["Of"] = vs[:maxSlides], fmt.Sprintf("The first %d of the album's %d photos.", maxSlides, len(vs))
@@ -407,9 +447,10 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 		Slides []slide `json:"slides"`
 	}{Format: "clack-manifest/1", Title: a.Title, Lang: "en", Slides: []slide{}}
 	for i, p := range photos[:min(len(photos), maxSlides)] {
-		v := view(p, i+1, len(photos), a.Title)
-		sl := slide{ID: p.ID, Alt: v.Alt, Width: p.Width, Height: p.Height, Page: "/albums/" + a.ID + "/photos/" + p.ID}
-		for _, rd := range p.Renditions {
+		v := view(p, i+1, len(photos))
+		w, h := fitManifest(p.Width, p.Height)
+		sl := slide{ID: p.ID, Alt: v.Alt, Width: w, Height: h, Page: "/albums/" + a.ID + "/photos/" + p.ID}
+		for _, rd := range renditions(p) {
 			sl.Sources = append(sl.Sources, source{mediaURL(p.ID, rd.Width, rd.Height), rd.Width, rd.Height, "image/jpeg"})
 		}
 		if len(p.ThumbHash) > 0 {
@@ -417,14 +458,31 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 		}
 		m.Slides = append(m.Slides, sl)
 	}
-	data, err := json.Marshal(m)
-	if err != nil {
+	// Not escaping <, > and &, which a manifest has no need of (it is not
+	// HTML), and which would make a title of them six times its length.
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
 		s.failed(w, r, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Write(data)
+	s.serve(w, r, "application/json", b.Bytes())
+}
+
+// maxPixels is the most pixels a side of a photo may have in a manifest
+// (clack-manifest/1's pixels), which an import allows more of.
+const maxPixels = 100000
+
+// fitManifest is w by h, made to fit maxPixels a side, its shape kept: a
+// slide's size says its shape, its sources its pixels, and Clack refuses a
+// manifest whole for one side too many.
+func fitManifest(w, h int) (int, int) {
+	long := max(w, h)
+	if long <= maxPixels {
+		return w, h
+	}
+	return max(1, w*maxPixels/long), max(1, h*maxPixels/long)
 }
 
 // media serves a photo's rendition, if the photo is in a published album:

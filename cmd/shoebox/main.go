@@ -456,13 +456,18 @@ func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", addr)
+	// Resolved, checked, and then listened on, as resolved: never bound,
+	// even for a moment, to an address that is not loopback.
+	tcp, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
 		return err
 	}
-	if tcp, ok := ln.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
-		ln.Close()
+	if !tcp.IP.IsLoopback() {
 		return fmt.Errorf("%s is not a loopback address: Shoebox serves this machine alone until it has accounts", addr)
+	}
+	ln, err := net.ListenTCP("tcp", tcp)
+	if err != nil {
+		return err
 	}
 	fmt.Fprintf(stdout, "Serving the published albums on http://%s/ (Ctrl-C to stop)\n", ln.Addr())
 	hs := &http.Server{

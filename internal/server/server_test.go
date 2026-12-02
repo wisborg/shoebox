@@ -205,7 +205,7 @@ func TestAlbum(t *testing.T) {
 	}
 	// Each photo a tile, in order, linking to its page, sized before it
 	// arrives, its srcset its renditions.
-	tiles := regexp.MustCompile(`<a class="tile" href="/albums/`+f.pub+`/photos/([a-z2-7]+)"><img src="[^"]+" srcset="([^"]+)" sizes="min\(calc\(100vw - 2rem\), ([\d.]+)rem\)" width="(\d+)" height="(\d+)" alt="([^"]*)" loading="lazy"></a>`).FindAllStringSubmatch(body, -1)
+	tiles := regexp.MustCompile(`<a class="tile" id="t\d+" href="/albums/`+f.pub+`/photos/([a-z2-7]+)"><img src="[^"]+" srcset="([^"]+)" sizes="min\(calc\(100vw - 2rem\), ([\d.]+)rem\)" width="(\d+)" height="(\d+)" alt="([^"]*)" loading="lazy"></a>`).FindAllStringSubmatch(body, -1)
 	if len(tiles) != 3 {
 		t.Fatalf("%d tiles:\n%s", len(tiles), body)
 	}
@@ -233,11 +233,64 @@ func TestAlbum(t *testing.T) {
 func TestGrid(t *testing.T) {
 	f := setUp(t)
 	resp, body := f.get(t, "/albums/"+f.pub+"/grid.css")
-	want := ".tile:nth-child(1){flex-grow:1.5000;flex-basis:calc(1.5000 * var(--row))}\n" +
-		".tile:nth-child(2){flex-grow:0.7500;flex-basis:calc(0.7500 * var(--row))}\n" +
-		".tile:nth-child(3){flex-grow:1.0000;flex-basis:calc(1.0000 * var(--row))}\n"
+	want := ".grid{--row:15rem}\n" +
+		"#t1{flex-grow:1.5000;flex-basis:calc(1.5000 * var(--row));max-width:calc(3.0000 * var(--row))}\n" +
+		"#t2{flex-grow:0.7500;flex-basis:calc(0.7500 * var(--row));max-width:calc(1.5000 * var(--row))}\n" +
+		"#t3{flex-grow:1.0000;flex-basis:calc(1.0000 * var(--row));max-width:calc(2.0000 * var(--row))}\n"
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/css; charset=utf-8" || body != want {
 		t.Errorf("%d %s:\n%s", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	}
+	// Its tiles are those its rules name.
+	_, page := f.get(t, "/albums/"+f.pub)
+	for i, id := range f.pubPhotos {
+		if !strings.Contains(page, fmt.Sprintf(`<a class="tile" id="t%d" href="/albums/%s/photos/%s">`, i+1, f.pub, id)) {
+			t.Errorf("no tile t%d for %s", i+1, id)
+		}
+	}
+}
+
+// grid.css and the manifest, made anew each time, are sent again only if
+// they changed.
+func TestRevalidated(t *testing.T) {
+	f := setUp(t)
+	for _, path := range []string{"/albums/" + f.pub + "/grid.css", "/albums/" + f.pub + "/manifest.json"} {
+		resp, _ := f.get(t, path)
+		etag := resp.Header.Get("ETag")
+		if etag == "" || resp.Header.Get("Cache-Control") != "no-cache" {
+			t.Errorf("%s: %v", path, resp.Header)
+			continue
+		}
+		req, _ := http.NewRequest("GET", f.srv.URL+path, nil)
+		req.Header.Set("If-None-Match", etag)
+		again, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again.Body.Close()
+		if again.StatusCode != http.StatusNotModified {
+			t.Errorf("%s again: %d", path, again.StatusCode)
+		}
+	}
+}
+
+// A photo so thin its renditions share a width: one of each width, the
+// larger, in its srcset and its sources.
+func TestRenditionsOfOneWidth(t *testing.T) {
+	p := store.Shown{ID: "p", Width: 3, Height: 1500, Renditions: []store.Size{{Width: 1, Height: 320}, {Width: 1, Height: 640}, {Width: 2, Height: 1280}, {Width: 3, Height: 1500}}}
+	got := renditions(p)
+	if !slices.Equal(got, []store.Size{{Width: 1, Height: 640}, {Width: 2, Height: 1280}, {Width: 3, Height: 1500}}) {
+		t.Errorf("%v", got)
+	}
+	if v := view(p, 1, 1); strings.Count(v.Srcset, " 1w") != 1 || !strings.Contains(v.Srcset, "/640.jpg 1w") {
+		t.Errorf("srcset %q", v.Srcset)
+	}
+}
+
+func TestFitManifest(t *testing.T) {
+	for _, c := range [][4]int{{4000, 3000, 4000, 3000}, {100000, 50, 100000, 50}, {110000, 1000, 100000, 909}, {500, 200000, 250, 100000}} {
+		if w, h := fitManifest(c[0], c[1]); w != c[2] || h != c[3] {
+			t.Errorf("%dx%d: %dx%d, want %dx%d", c[0], c[1], w, h, c[2], c[3])
+		}
 	}
 }
 
@@ -316,12 +369,13 @@ func TestManifest(t *testing.T) {
 	if err := dec.Decode(&m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Format != "clack-manifest/1" || m.Title != pubTitle || m.Lang != "en" || len(m.Slides) != 3 {
+	if m.Format != "clack-manifest/1" || m.Title != pubTitle || m.Lang != "en" || len(m.Slides) != 3 ||
+		!strings.Contains(body, `"title":"Trip <script>`) {
 		t.Fatalf("%+v", m)
 	}
 	for i, sl := range m.Slides {
 		p, _ := f.st.Photo(t.Context(), f.pubPhotos[i])
-		if sl.ID != p.ID || sl.Width != p.Width || sl.Height != p.Height || sl.Page != "/albums/"+f.pub+"/photos/"+p.ID || sl.Alt == "" {
+		if sl.ID != p.ID || sl.Width != p.Width || sl.Height != p.Height || sl.Page != "/albums/"+f.pub+"/photos/"+p.ID || sl.Alt != fmt.Sprintf("Photo %d of 3", i+1) {
 			t.Errorf("slide %d: %+v", i, sl)
 		}
 		if len(sl.Sources) != len(p.Renditions) {
@@ -488,7 +542,7 @@ func TestSlideshowOfMany(t *testing.T) {
 	}
 	_, body = f.get(t, "/albums/"+f.pub+"/manifest.json")
 	var m struct{ Slides []struct{ Alt string } }
-	if err := json.Unmarshal([]byte(body), &m); err != nil || len(m.Slides) != 2 || m.Slides[1].Alt != "Photo 2 of 3, "+pubTitle {
+	if err := json.Unmarshal([]byte(body), &m); err != nil || len(m.Slides) != 2 || m.Slides[1].Alt != "Photo 2 of 3" {
 		t.Errorf("%+v, %v", m, err)
 	}
 }
@@ -502,7 +556,7 @@ func TestSizes(t *testing.T) {
 		// A panorama, cropped to 3:2 as a cover: fetched twice as wide.
 		{3000, 1000, "calc(min(100vw - 2rem, 41.5rem) * 2.0000)", "min(calc(100vw - 2rem), 90.00rem)", "min(calc(100vw - 2rem), calc((100vh - 10rem) * 3.0000), 3000px)"},
 	} {
-		v := view(store.Photo{ID: "p", Width: c.w, Height: c.h}, 1, 1, "A")
+		v := view(store.Shown{ID: "p", Width: c.w, Height: c.h}, 1, 1)
 		if v.CoverSizes != c.cover || v.TileSizes != c.tile || v.PageSizes != c.onPage {
 			t.Errorf("%dx%d: %q %q %q", c.w, c.h, v.CoverSizes, v.TileSizes, v.PageSizes)
 		}
@@ -520,13 +574,19 @@ func TestRunStops(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, &http.Server{Handler: http.NotFoundHandler()}, ln) }()
+	accepted := make(chan struct{}, 1)
+	srv := &http.Server{Handler: http.NotFoundHandler(), ConnState: func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			accepted <- struct{}{}
+		}
+	}}
+	go func() { done <- Run(ctx, srv, ln) }()
 	idle, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer idle.Close()
-	time.Sleep(50 * time.Millisecond)
+	<-accepted // the server holds it, with no request on it
 	cancel()
 	select {
 	case err := <-done:

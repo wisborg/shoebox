@@ -4,7 +4,6 @@
   --text: #1d1c1a;
   --muted: #6b6862;
   --line: #d9d6cf;
-  --row: 15rem;
   --gap: 0.5rem;
   font-family: system-ui, sans-serif;
 }
@@ -34,15 +33,16 @@ img { display: block; max-width: 100%; }
 .albums { list-style: none; margin: 0; padding: 0; display: grid; gap: 1.5rem;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); }
 .albums a { display: grid; gap: 0.25rem; text-decoration: none; }
-.albums img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; background: var(--line); }
+.albums img { width: 100%; height: auto; aspect-ratio: 3 / 2; object-fit: cover; background: var(--line); }
 .albums .title { font-size: 1.1rem; }
 
 /* An album: a justified grid. Each tile grows in proportion to its
-   photo's shape (its album's grid.css), so that rows fill the width at
-   one height, and every box is sized before its photo arrives. */
+   photo's shape, from its share of a row of --row's height (both its
+   album's grid.css), so that rows fill the width at one height, and every
+   box is sized before its photo arrives. */
 .grid { display: flex; flex-wrap: wrap; gap: var(--gap); margin-top: 1rem; }
 .grid::after { content: ""; flex-grow: 1000000; }
-.tile { display: block; flex-grow: 1.5; flex-basis: calc(1.5 * var(--row)); }
+.tile { display: block; }
 .tile img { width: 100%; height: 100%; object-fit: cover; background: var(--line); }
 
 /* A photo. Its height is its own (its height attribute), at most what the
@@ -56,7 +56,11 @@ img { display: block; max-width: 100%; }
   max-height: calc(100vh - 10rem); max-height: calc(100svh - 10rem); }
 .steps { display: flex; gap: 1rem; justify-content: center; padding: 1rem; color: var(--muted); }
 
-/* A slideshow. Its photos, without script, a list of them, each as wide as
-   the page allows. */
-clack-show { display: block; height: calc(100vh - 6rem); height: calc(100svh - 6rem); }
+/* A slideshow: as high as the window allows under the header, less a line
+   saying it holds only so many, if it says so. Its photos, without script,
+   a list of them, each as wide as the page allows. svh, where it is known:
+   the window's height with a phone's toolbars shown. */
+.slideshow { display: flex; flex-direction: column; height: calc(100vh - 6rem); height: calc(100svh - 6rem); }
+.slideshow .meta { margin: 0 0 0.5rem; }
+clack-show { display: block; flex: 1; min-height: 0; }
 clack-show img { height: auto; }

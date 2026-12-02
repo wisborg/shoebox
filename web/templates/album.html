@@ -3,6 +3,6 @@
 <h1>{{.Title}}</h1>
 <p class="meta">{{.Count}}{{if .Photos}} · <a href="/albums/{{.ID}}/slideshow">Slideshow</a>{{end}}</p>
 <div class="grid">
-{{range .Photos}}<a class="tile" href="/albums/{{$.ID}}/photos/{{.ID}}"><img src="{{.Src}}" srcset="{{.Srcset}}" sizes="{{.TileSizes}}" width="{{.Width}}" height="{{.Height}}" alt="{{.Alt}}" loading="lazy"></a>
+{{range $i, $p := .Photos}}{{with $p}}<a class="tile" id="t{{add $i 1}}" href="/albums/{{$.ID}}/photos/{{.ID}}"><img src="{{.Src}}" srcset="{{.Srcset}}" sizes="{{.TileSizes}}" width="{{.Width}}" height="{{.Height}}" alt="{{.Alt}}" loading="lazy"></a>{{end}}
 {{end}}</div>
 {{end}}

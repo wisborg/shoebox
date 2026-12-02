@@ -520,36 +520,6 @@ func TestPublishedAlbums(t *testing.T) {
 	}
 }
 
-func TestAlbumPhotoList(t *testing.T) {
-	s, _ := open(t)
-	ctx := t.Context()
-	_, _, err := s.AddPhoto(ctx, photo("p1", "pix1", Size{4, 3}, Size{40, 30}), "f1")
-	noErr(t, err)
-	_, _, err = s.AddPhoto(ctx, photo("p2", "pix2", Size{3, 4}), "f2")
-	noErr(t, err)
-	_, _, err = albumOf(t, s, "/a", "a", "A")
-	noErr(t, err)
-	_, _, err = albumOf(t, s, "/e", "e", "E")
-	noErr(t, err)
-	ok(t)(s.AddToAlbum(ctx, "a", "p2"))
-	ok(t)(s.AddToAlbum(ctx, "a", "p1"))
-	got, err := s.AlbumPhotoList(ctx, "a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want1, _ := s.Photo(ctx, "p1")
-	want2, _ := s.Photo(ctx, "p2")
-	if len(got) != 2 || !equal(got[0], want2) || !equal(got[1], want1) {
-		t.Errorf("got %+v", got)
-	}
-	if got, err := s.AlbumPhotoList(ctx, "e"); err != nil || len(got) != 0 {
-		t.Errorf("empty: %v, %v", got, err)
-	}
-	if _, err := s.AlbumPhotoList(ctx, "nope"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("none: %v", err)
-	}
-}
-
 func TestPhotoPublished(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
@@ -616,5 +586,47 @@ func noErr(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAlbumShownAndPhotoIn(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	for _, p := range []string{"p1", "p2", "p3"} {
+		_, _, err := s.AddPhoto(ctx, photo(p, "pix"+p, Size{4, 3}, Size{40, 30}), "f"+p)
+		noErr(t, err)
+	}
+	_, _, err := albumOf(t, s, "/a", "a", "A")
+	noErr(t, err)
+	for _, p := range []string{"p2", "p3", "p1"} {
+		ok(t)(s.AddToAlbum(ctx, "a", p))
+	}
+	shown, err := s.AlbumShown(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shown) != 3 || shown[0].ID != "p2" || shown[2].ID != "p1" || len(shown[1].Renditions) != 2 ||
+		shown[0].Width != 40 || !slices.Equal(shown[0].ThumbHash, []byte{1, 2, 3}) {
+		t.Errorf("%+v", shown)
+	}
+	for _, c := range []struct {
+		id         string
+		pos        int
+		prev, next string
+	}{{"p2", 1, "", "p3"}, {"p3", 2, "p2", "p1"}, {"p1", 3, "p3", ""}} {
+		pl, err := s.PhotoIn(ctx, "a", c.id)
+		if err != nil || pl.Photo.ID != c.id || pl.Position != c.pos || pl.Total != 3 || pl.Previous != c.prev || pl.Next != c.next ||
+			len(pl.Photo.Renditions) != 2 {
+			t.Errorf("%s: %+v, %v", c.id, pl, err)
+		}
+	}
+	if _, err := s.PhotoIn(ctx, "a", "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("not in it: %v", err)
+	}
+	if _, err := s.PhotoIn(ctx, "nope", "p1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("no album: %v", err)
+	}
+	if _, err := s.AlbumShown(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("no album: %v", err)
 	}
 }
