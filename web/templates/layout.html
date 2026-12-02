@@ -1,0 +1,17 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{if .Title}}{{.Title}} · {{end}}Shoebox</title>
+<link rel="stylesheet" href="/static/shoebox.css">
+{{block "head" .}}{{end}}
+</head>
+<body>
+<header class="site"><a href="/">Shoebox</a>{{block "crumbs" .}}{{end}}</header>
+<main>
+{{template "main" .}}
+</main>
+</body>
+</html>
+{{end}}

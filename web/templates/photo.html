@@ -1,0 +1,11 @@
+{{define "crumbs"}} › <a href="/albums/{{.Album.ID}}">{{.Album.Title}}</a>{{end}}
+{{define "main"}}
+<figure class="photo">
+<img src="{{.Photo.Src}}" srcset="{{.Photo.Srcset}}" sizes="{{.Photo.PageSizes}}" width="{{.Photo.Width}}" height="{{.Photo.Height}}" alt="{{.Photo.Alt}}">
+</figure>
+<nav class="steps">
+{{with .Previous}}<a rel="prev" href="/albums/{{$.Album.ID}}/photos/{{.}}">Previous</a>{{end}}
+<span>{{.Position}} of {{.Total}}</span>
+{{with .Next}}<a rel="next" href="/albums/{{$.Album.ID}}/photos/{{.}}">Next</a>{{end}}
+</nav>
+{{end}}

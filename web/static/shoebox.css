@@ -1,0 +1,50 @@
+:root {
+  color-scheme: light dark;
+  --canvas: #f6f5f2;
+  --text: #1d1c1a;
+  --muted: #6b6862;
+  --line: #d9d6cf;
+  --row: 15rem;
+  --gap: 0.5rem;
+  font-family: system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #161513;
+    --text: #ecebe7;
+    --muted: #a19d95;
+    --line: #34322e;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--canvas); color: var(--text); }
+a { color: inherit; }
+header.site { padding: 1rem; border-bottom: 1px solid var(--line); }
+header.site a { text-decoration: none; }
+main { padding: 1rem; }
+h1 { font-weight: 500; margin: 0 0 0.25rem; }
+.meta, .count, .empty { color: var(--muted); }
+img { display: block; max-width: 100%; height: auto; }
+
+/* Home: the albums, as cards. */
+.albums { list-style: none; margin: 0; padding: 0; display: grid; gap: 1.5rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); }
+.albums a { display: grid; gap: 0.25rem; text-decoration: none; }
+.albums img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; background: var(--line); }
+.albums .title { font-size: 1.1rem; }
+
+/* An album: a justified grid. Each tile grows in proportion to its
+   photo's shape (its album's grid.css), so that rows fill the width at
+   one height, and every box is sized before its photo arrives. */
+.grid { display: flex; flex-wrap: wrap; gap: var(--gap); margin-top: 1rem; }
+.grid::after { content: ""; flex-grow: 1000000; }
+.tile { display: block; flex-grow: 1.5; flex-basis: calc(1.5 * var(--row)); }
+.tile img { width: 100%; height: 100%; object-fit: cover; background: var(--line); }
+
+/* A photo. */
+.photo { margin: 0; display: flex; justify-content: center; }
+.photo img { max-height: calc(100vh - 10rem); width: auto; }
+.steps { display: flex; gap: 1rem; justify-content: center; padding: 1rem; color: var(--muted); }
+
+/* A slideshow. */
+clack-show { display: block; height: calc(100vh - 6rem); }

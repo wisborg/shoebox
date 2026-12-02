@@ -539,3 +539,84 @@ func (s *Store) AlbumPhotos(ctx context.Context, id string) ([]string, error) {
 	}
 	return out, rows.Err()
 }
+
+// Published is a published album, as a visitor's home page lists it: the
+// album, and its first photo, its cover (none if it holds none).
+type Published struct {
+	Album
+	Cover *Photo
+}
+
+// PublishedAlbums returns every published album, by title, with its cover.
+func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+`,
+		(SELECT p.photo_id FROM album_photos p WHERE p.album_id = a.id ORDER BY p.position LIMIT 1)
+		FROM albums a WHERE a.published = 1 ORDER BY a.title, a.id`)
+	if err != nil {
+		return nil, err
+	}
+	var out []Published
+	var covers []sql.NullString
+	for rows.Next() {
+		var p Published
+		var cover sql.NullString
+		if err := rows.Scan(&p.ID, &p.Title, &p.Published, &p.Photos, &cover); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, p)
+		covers = append(covers, cover)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	for i, c := range covers {
+		if c.Valid {
+			ph, err := s.Photo(ctx, c.String)
+			if err != nil {
+				return nil, err
+			}
+			out[i].Cover = &ph
+		}
+	}
+	return out, nil
+}
+
+// AlbumPhotoList returns the photos of the album id, in order, each with
+// its renditions: in one query, not one a photo.
+func (s *Store) AlbumPhotoList(ctx context.Context, id string) ([]Photo, error) {
+	if _, err := s.Album(ctx, id); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.width, p.height, p.pixel_hash, p.thumbhash, p.space, p.profile, p.as_stored, r.width, r.height
+		FROM album_photos ap JOIN photos p ON p.id = ap.photo_id JOIN renditions r ON r.photo_id = p.id
+		WHERE ap.album_id = ? ORDER BY ap.position, r.width, r.height`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Photo
+	for rows.Next() {
+		var p Photo
+		var r Size
+		if err := rows.Scan(&p.ID, &p.Width, &p.Height, &p.PixelHash, &p.ThumbHash, &p.Space, &p.Profile, &p.AsStored, &r.Width, &r.Height); err != nil {
+			return nil, err
+		}
+		if n := len(out); n > 0 && out[n-1].ID == p.ID {
+			out[n-1].Renditions = append(out[n-1].Renditions, r)
+			continue
+		}
+		p.Renditions = []Size{r}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// PhotoPublished reports whether the photo id is in a published album:
+// whether its files may be served to anyone.
+func (s *Store) PhotoPublished(ctx context.Context, id string) (bool, error) {
+	var yes bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM album_photos ap JOIN albums a ON a.id = ap.album_id
+		WHERE ap.photo_id = ? AND a.published = 1)`, id).Scan(&yes)
+	return yes, err
+}

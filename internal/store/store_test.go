@@ -488,3 +488,76 @@ func TestAddToFolder(t *testing.T) {
 		t.Error("an empty title was taken")
 	}
 }
+
+func TestPublishedAlbums(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	for _, p := range []string{"p1", "p2"} {
+		if _, _, err := s.AddPhoto(ctx, photo(p, "pix"+p, Size{4, 3}, Size{40, 30}), "f"+p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// b: published, two photos, p2 first; a: published, empty; c: not.
+	for _, a := range []struct{ id, title string }{{"b", "Beta"}, {"a", "Alpha"}, {"c", "Gamma"}} {
+		if _, _, err := albumOf(t, s, "/"+a.id, a.id, a.title); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.AddToAlbum(ctx, "b", "p2")
+	s.AddToAlbum(ctx, "b", "p1")
+	s.AddToAlbum(ctx, "c", "p1")
+	s.SetPublished(ctx, "a", true)
+	s.SetPublished(ctx, "b", true)
+	got, err := s.PublishedAlbums(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != "a" || got[0].Cover != nil || got[1].ID != "b" || got[1].Photos != 2 ||
+		got[1].Cover == nil || got[1].Cover.ID != "p2" || len(got[1].Cover.Renditions) != 2 {
+		t.Errorf("%+v", got)
+	}
+}
+
+func TestAlbumPhotoList(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	s.AddPhoto(ctx, photo("p1", "pix1", Size{4, 3}, Size{40, 30}), "f1")
+	s.AddPhoto(ctx, photo("p2", "pix2", Size{3, 4}), "f2")
+	albumOf(t, s, "/a", "a", "A")
+	albumOf(t, s, "/e", "e", "E")
+	s.AddToAlbum(ctx, "a", "p2")
+	s.AddToAlbum(ctx, "a", "p1")
+	got, err := s.AlbumPhotoList(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want1, _ := s.Photo(ctx, "p1")
+	want2, _ := s.Photo(ctx, "p2")
+	if len(got) != 2 || !equal(got[0], want2) || !equal(got[1], want1) {
+		t.Errorf("got %+v", got)
+	}
+	if got, err := s.AlbumPhotoList(ctx, "e"); err != nil || len(got) != 0 {
+		t.Errorf("empty: %v, %v", got, err)
+	}
+	if _, err := s.AlbumPhotoList(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("none: %v", err)
+	}
+}
+
+func TestPhotoPublished(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	s.AddPhoto(ctx, photo("p1", "pix1", Size{4, 3}), "f1")
+	s.AddPhoto(ctx, photo("p2", "pix2", Size{4, 3}), "f2")
+	albumOf(t, s, "/a", "a", "A")
+	albumOf(t, s, "/b", "b", "B")
+	s.AddToAlbum(ctx, "a", "p1")
+	s.AddToAlbum(ctx, "b", "p1")
+	s.AddToAlbum(ctx, "b", "p2")
+	s.SetPublished(ctx, "a", true)
+	for id, want := range map[string]bool{"p1": true, "p2": false, "nope": false} {
+		if got, err := s.PhotoPublished(ctx, id); err != nil || got != want {
+			t.Errorf("%s: %v, %v; want %v", id, got, err, want)
+		}
+	}
+}

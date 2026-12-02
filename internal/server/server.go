@@ -1,0 +1,456 @@
+// Package server serves Shoebox's pages: the home page of published albums,
+// each album's index, each photo's page, and each album's slideshow, which
+// is Clack (docs/plan.md, "Pages"). The first version's: published albums
+// only, to anyone; on loopback, by the command (cmd/shoebox), until there
+// are accounts and the hardening phase 5 asks for.
+//
+// Every page is complete without script: the slideshow's markup is the
+// album's photos, which Clack takes over. Every response carries a strict
+// Content-Security-Policy -- Clack's own test page's -- so that no script,
+// style or image comes from anywhere but Shoebox, and nothing inline runs.
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wisborg/shoebox/internal/library"
+	"github.com/wisborg/shoebox/internal/store"
+	"github.com/wisborg/shoebox/web"
+)
+
+// ContentSecurityPolicy is what every response is served under: Clack's own
+// test page's (tools/internal/browsertest in Clack), so that Clack is used
+// as it is tested. Scripts, styles and requests of Shoebox's own origin
+// only; images too, and the data: and blob: URLs Clack paints its
+// placeholders with; no inline script or style, no eval, no Trusted Types
+// policy, so that no string can become markup.
+const ContentSecurityPolicy = "default-src 'none'; " +
+	"script-src 'self'; " +
+	"style-src 'self'; " +
+	"img-src 'self' data: blob:; " +
+	"connect-src 'self'; " +
+	"base-uri 'none'; " +
+	"form-action 'none'; " +
+	"frame-ancestors 'none'; " +
+	"require-trusted-types-for 'script'; " +
+	"trusted-types 'none'"
+
+// Server serves a Shoebox: its database, and its photos' files.
+type Server struct {
+	st     *store.Store
+	lib    *library.Library
+	pages  map[string]*template.Template
+	static map[string]asset
+	log    *log.Logger
+}
+
+// asset is a file served from the binary: its bytes, type and ETag.
+type asset struct {
+	data []byte
+	typ  string
+	etag string
+}
+
+// New is a server of st and lib, logging what fails to logger.
+func New(st *store.Store, lib *library.Library, logger *log.Logger) (*Server, error) {
+	s := &Server{st: st, lib: lib, pages: map[string]*template.Template{}, static: map[string]asset{}, log: logger}
+	for _, page := range []string{"home", "album", "photo", "slideshow", "error"} {
+		t, err := template.ParseFS(web.Templates, "templates/layout.html", "templates/"+page+".html")
+		if err != nil {
+			return nil, err
+		}
+		s.pages[page] = t
+	}
+	for name, src := range map[string]struct {
+		fsys fs.FS
+		path string
+		typ  string
+	}{
+		"/static/shoebox.css":            {web.Static, "static/shoebox.css", "text/css; charset=utf-8"},
+		"/static/clack/clack.min.js":     {web.Clack, "clack/clack.min.js", "text/javascript; charset=utf-8"},
+		"/static/clack/clack.min.js.map": {web.Clack, "clack/clack.min.js.map", "application/json"},
+	} {
+		data, err := fs.ReadFile(src.fsys, src.path)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(data)
+		s.static[name] = asset{data, src.typ, `"` + hex.EncodeToString(sum[:16]) + `"`}
+	}
+	return s, nil
+}
+
+// Handler is the server's routes, each response with the headers every one
+// carries (headers). GET alone (HEAD with it): nothing here changes
+// anything, so there is nothing for a request from elsewhere to forge.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.home)
+	mux.HandleFunc("GET /albums/{album}", s.album)
+	mux.HandleFunc("GET /albums/{album}/grid.css", s.grid)
+	mux.HandleFunc("GET /albums/{album}/photos/{photo}", s.photo)
+	mux.HandleFunc("GET /albums/{album}/slideshow", s.slideshow)
+	mux.HandleFunc("GET /albums/{album}/manifest.json", s.manifest)
+	mux.HandleFunc("GET /media/{photo}/{file}", s.media)
+	mux.HandleFunc("GET /static/", s.asset)
+	mux.HandleFunc("/", s.notFound)
+	return headers(mux)
+}
+
+// headers sets what every response carries: the policy, no sniffing of
+// types, no referrer sent elsewhere, no use of the visitor's devices, and
+// no other origin's taking Shoebox's window or resources.
+func headers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", ContentSecurityPolicy)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// photoView is a photo as a page shows it.
+type photoView struct {
+	ID            string
+	Width, Height int
+	// Src is its smallest rendition (as a browser without srcset takes it),
+	// Srcset every one.
+	Src, Srcset string
+	// TileSizes is the width its tile in an album's grid is drawn at, and
+	// PageSizes the width it is drawn at on its own page: as wide as the
+	// window, less the page's margins, or as the window's height allows
+	// (shoebox.css's .photo img), whichever is less.
+	TileSizes, PageSizes string
+	Alt                  string
+}
+
+// rowHeight is the height, in CSS pixels, an album's grid's rows are
+// laid out at (shoebox.css's --row, 15rem).
+const rowHeight = 240
+
+// mediaURL is the URL of the photo id's rendition of w by h.
+func mediaURL(id string, w, h int) string {
+	return "/media/" + id + "/" + library.Name(w, h)
+}
+
+// view is p as a page shows it, the n'th of total in an album titled
+// album.
+func view(p store.Photo, n, total int, album string) photoView {
+	v := photoView{ID: p.ID, Width: p.Width, Height: p.Height}
+	var set []string
+	for _, r := range p.Renditions {
+		set = append(set, mediaURL(p.ID, r.Width, r.Height)+" "+strconv.Itoa(r.Width)+"w")
+	}
+	if len(p.Renditions) > 0 {
+		r := p.Renditions[0]
+		v.Src = mediaURL(p.ID, r.Width, r.Height)
+	}
+	v.Srcset = strings.Join(set, ", ")
+	v.TileSizes = strconv.Itoa((p.Width*rowHeight+p.Height-1)/p.Height) + "px"
+	v.PageSizes = fmt.Sprintf("min(calc(100vw - 2rem), calc((100vh - 10rem) * %.4f))", float64(p.Width)/float64(p.Height))
+	// No caption yet (the metadata parsers are to come): its place in its
+	// album, so that a screen reader says which photo it is.
+	v.Alt = fmt.Sprintf("Photo %d of %d, %s", n, total, album)
+	return v
+}
+
+// count is n photos, in words.
+func count(n int) string {
+	if n == 1 {
+		return "1 photo"
+	}
+	return strconv.Itoa(n) + " photos"
+}
+
+// render writes the page named page with data, as HTML, or a server error
+// if it cannot be made. Pages are written whole or not at all: rendered
+// into a buffer first, so that one that fails part-way is not half sent.
+func (s *Server) render(w http.ResponseWriter, status int, page string, data any) {
+	var b bytes.Buffer
+	if err := s.pages[page].ExecuteTemplate(&b, "layout", data); err != nil {
+		s.log.Printf("page %s: %v", page, err)
+		http.Error(w, "Something went wrong.", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(status)
+	w.Write(b.Bytes())
+}
+
+// failed answers a request that went wrong on Shoebox's side: logged, and
+// said without saying why, which is the operator's to know.
+func (s *Server) failed(w http.ResponseWriter, r *http.Request, err error) {
+	s.log.Printf("%s %s: %v", r.Method, r.URL.Path, err)
+	s.render(w, http.StatusInternalServerError, "error", map[string]string{
+		"Title": "Something went wrong", "Message": "The page could not be made. Try again in a moment.",
+	})
+}
+
+// notFound answers a request for what is not there, or not published:
+// alike, so that what is not published cannot be told from what is not.
+func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
+	s.render(w, http.StatusNotFound, "error", map[string]string{
+		"Title": "Not found", "Message": "There is nothing here.",
+	})
+}
+
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	albums, err := s.st.PublishedAlbums(r.Context())
+	if err != nil {
+		s.failed(w, r, err)
+		return
+	}
+	type card struct {
+		ID, Title, Count string
+		Cover            *photoView
+	}
+	var cards []card
+	for _, a := range albums {
+		c := card{ID: a.ID, Title: a.Title, Count: count(a.Photos)}
+		if a.Cover != nil {
+			v := view(*a.Cover, 1, a.Photos, a.Title)
+			c.Cover = &v
+		}
+		cards = append(cards, c)
+	}
+	s.render(w, http.StatusOK, "home", map[string]any{"Title": "", "Albums": cards})
+}
+
+// published is the album named by the request's {album}, and its photos,
+// if it is published; ok is false, and the request answered, if not.
+func (s *Server) published(w http.ResponseWriter, r *http.Request) (store.Album, []store.Photo, bool) {
+	a, err := s.st.Album(r.Context(), r.PathValue("album"))
+	if errors.Is(err, store.ErrNotFound) || err == nil && !a.Published {
+		s.notFound(w, r)
+		return store.Album{}, nil, false
+	}
+	if err != nil {
+		s.failed(w, r, err)
+		return store.Album{}, nil, false
+	}
+	photos, err := s.st.AlbumPhotoList(r.Context(), a.ID)
+	if err != nil {
+		s.failed(w, r, err)
+		return store.Album{}, nil, false
+	}
+	return a, photos, true
+}
+
+// views are photos as a page of the album titled album shows them.
+func views(photos []store.Photo, album string) []photoView {
+	out := make([]photoView, len(photos))
+	for i, p := range photos {
+		out[i] = view(p, i+1, len(photos), album)
+	}
+	return out
+}
+
+func (s *Server) album(w http.ResponseWriter, r *http.Request) {
+	a, photos, ok := s.published(w, r)
+	if !ok {
+		return
+	}
+	s.render(w, http.StatusOK, "album", map[string]any{
+		"ID": a.ID, "Title": a.Title, "Count": count(len(photos)), "Photos": views(photos, a.Title),
+	})
+}
+
+// grid is an album's grid's stylesheet: a rule for each tile, which grows
+// in proportion to its photo's width to its height, so that a row fills the
+// width at one height whatever its photos' shapes (shoebox.css). A
+// stylesheet, not style attributes, which the policy refuses.
+func (s *Server) grid(w http.ResponseWriter, r *http.Request) {
+	_, photos, ok := s.published(w, r)
+	if !ok {
+		return
+	}
+	var b strings.Builder
+	for i, p := range photos {
+		ratio := float64(p.Width) / float64(p.Height)
+		fmt.Fprintf(&b, ".tile:nth-child(%d){flex-grow:%.4f;flex-basis:calc(%.4f * var(--row))}\n", i+1, ratio, ratio)
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Write([]byte(b.String()))
+}
+
+func (s *Server) photo(w http.ResponseWriter, r *http.Request) {
+	a, photos, ok := s.published(w, r)
+	if !ok {
+		return
+	}
+	i := slices.IndexFunc(photos, func(p store.Photo) bool { return p.ID == r.PathValue("photo") })
+	if i < 0 {
+		s.notFound(w, r)
+		return
+	}
+	data := map[string]any{
+		"Title": a.Title, "Album": a, "Photo": view(photos[i], i+1, len(photos), a.Title),
+		"Position": i + 1, "Total": len(photos),
+	}
+	if i > 0 {
+		data["Previous"] = photos[i-1].ID
+	}
+	if i+1 < len(photos) {
+		data["Next"] = photos[i+1].ID
+	}
+	s.render(w, http.StatusOK, "photo", data)
+}
+
+func (s *Server) slideshow(w http.ResponseWriter, r *http.Request) {
+	a, photos, ok := s.published(w, r)
+	if !ok {
+		return
+	}
+	s.render(w, http.StatusOK, "slideshow", map[string]any{
+		"ID": a.ID, "Title": a.Title, "Photos": views(photos, a.Title),
+	})
+}
+
+// manifest is an album's slides, as Clack reads them (clack-manifest/1,
+// Clack's docs/manifest.md): each photo's renditions, its size and its
+// placeholder, and nothing of where, when or with what it was taken --
+// there is nothing of that in Shoebox yet to leave out.
+func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
+	a, photos, ok := s.published(w, r)
+	if !ok {
+		return
+	}
+	type source struct {
+		URL    string `json:"url"`
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+		Type   string `json:"type"`
+	}
+	type placeholder struct {
+		ThumbHash string `json:"thumbhash"`
+	}
+	type slide struct {
+		ID          string       `json:"id"`
+		Alt         string       `json:"alt"`
+		Width       int          `json:"width"`
+		Height      int          `json:"height"`
+		Sources     []source     `json:"sources"`
+		Page        string       `json:"page"`
+		Placeholder *placeholder `json:"placeholder,omitempty"`
+	}
+	m := struct {
+		Format string  `json:"format"`
+		Title  string  `json:"title"`
+		Lang   string  `json:"lang"`
+		Slides []slide `json:"slides"`
+	}{Format: "clack-manifest/1", Title: a.Title, Lang: "en", Slides: []slide{}}
+	for i, p := range photos {
+		v := view(p, i+1, len(photos), a.Title)
+		sl := slide{ID: p.ID, Alt: v.Alt, Width: p.Width, Height: p.Height, Page: "/albums/" + a.ID + "/photos/" + p.ID}
+		for _, rd := range p.Renditions {
+			sl.Sources = append(sl.Sources, source{mediaURL(p.ID, rd.Width, rd.Height), rd.Width, rd.Height, "image/jpeg"})
+		}
+		if len(p.ThumbHash) > 0 {
+			sl.Placeholder = &placeholder{base64.StdEncoding.EncodeToString(p.ThumbHash)}
+		}
+		m.Slides = append(m.Slides, sl)
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		s.failed(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Write(data)
+}
+
+// media serves a photo's rendition, if the photo is in a published album:
+// by its id and the file name of one of its renditions, nothing else. Its
+// files never change once made (a photo made again has a new id), so they
+// are cached for good.
+func (s *Server) media(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, file := r.PathValue("photo"), r.PathValue("file")
+	p, err := s.st.Photo(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		s.notFound(w, r)
+		return
+	}
+	if err != nil {
+		s.failed(w, r, err)
+		return
+	}
+	ok, err := s.st.PhotoPublished(ctx, id)
+	if err != nil {
+		s.failed(w, r, err)
+		return
+	}
+	i := slices.IndexFunc(p.Renditions, func(rd store.Size) bool { return library.Name(rd.Width, rd.Height) == file })
+	if !ok || i < 0 {
+		s.notFound(w, r)
+		return
+	}
+	rd := p.Renditions[i]
+	f, err := s.lib.Open(id, rd.Width, rd.Height)
+	if err != nil {
+		s.failed(w, r, err)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, "", time.Time{}, f)
+}
+
+// asset serves a file of Shoebox's own (Static, and Clack), revalidated by
+// its ETag each time, so that a new build is seen at once.
+func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.static[r.URL.Path]
+	if !ok {
+		s.notFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", a.typ)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", a.etag)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(a.data))
+}
+
+// Run serves srv on ln until ctx is done, then shuts it down, letting
+// requests under way finish for a few seconds.
+func Run(ctx context.Context, srv *http.Server, ln net.Listener) error {
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	shut, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shut); err != nil {
+		return err
+	}
+	if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}

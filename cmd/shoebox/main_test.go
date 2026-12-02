@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +17,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/store"
@@ -431,5 +435,90 @@ func TestReportUnread(t *testing.T) {
 		if !strings.HasSuffix(b.String(), c.want) || strings.Contains(b.String(), "no album was made") {
 			t.Errorf("%q, want ...%q", b.String(), c.want)
 		}
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe to write from one goroutine and read
+// from another.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// imported is a data directory with an album of one photo, published.
+func imported(t *testing.T) string {
+	t.Helper()
+	data := filepath.Join(t.TempDir(), "data")
+	folder := t.TempDir()
+	writePhoto(t, filepath.Join(folder, "p.jpg"))
+	out, _, err := shoebox(t, "import", "-data", data, folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := regexp.MustCompile(`-publish ([a-z2-7]{26})`).FindStringSubmatch(out)[1]
+	if _, _, err := shoebox(t, "album", "-data", data, "-publish", id); err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// serve serves on loopback alone, until it is stopped.
+func TestServe(t *testing.T) {
+	data := imported(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	var out, errs syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, []string{"serve", "-data", data, "-addr", "127.0.0.1:0"}, &out, &errs) }()
+	var url string
+	for deadline := time.Now().Add(10 * time.Second); url == ""; time.Sleep(10 * time.Millisecond) {
+		if m := regexp.MustCompile(`http://127\.0\.0\.1:\d+/`).FindString(out.String()); m != "" {
+			url = m
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not serving: %q %q", out.String(), errs.String())
+		}
+	}
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "1 photo") {
+		t.Errorf("%d:\n%s", resp.StatusCode, body)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("stopped: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not stop")
+	}
+}
+
+func TestServeOnLoopbackAlone(t *testing.T) {
+	data := imported(t)
+	for _, addr := range []string{"0.0.0.0:0", ":0"} {
+		_, _, err := shoebox(t, "serve", "-data", data, "-addr", addr)
+		if err == nil || !strings.Contains(err.Error(), "not a loopback address") {
+			t.Errorf("%s: %v", addr, err)
+		}
+	}
+	if _, _, err := shoebox(t, "serve", "-data", filepath.Join(t.TempDir(), "none")); err == nil || !strings.Contains(err.Error(), "no Shoebox in") {
+		t.Errorf("no data: %v", err)
 	}
 }

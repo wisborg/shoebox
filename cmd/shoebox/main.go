@@ -15,6 +15,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,6 +34,7 @@ import (
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/realpath"
+	"github.com/wisborg/shoebox/internal/server"
 	"github.com/wisborg/shoebox/internal/store"
 )
 
@@ -39,6 +43,8 @@ const usage = `usage:
   shoebox albums [-data dir]             list the albums
   shoebox album  [-data dir] [-title title] [-publish | -unpublish] <album>
                                          retitle, publish or unpublish an album
+  shoebox serve  [-data dir] [-addr 127.0.0.1:8080]
+                                         serve the published albums, on this machine alone
 
 The data directory (-data, ./data by default) holds the database and every
 photo's files.
@@ -135,6 +141,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return runImport(ctx, *data, fs.Arg(0), stdout, stderr)
+	case "serve":
+		addr := fs.String("addr", "127.0.0.1:8080", "the `address` to serve on: a loopback one")
+		if err := parse(fs, args, 0); err != nil {
+			return err
+		}
+		return runServe(ctx, *data, *addr, stdout, stderr)
 	case "albums":
 		if err := parse(fs, args, 0); err != nil {
 			return err
@@ -420,6 +432,47 @@ func hidden(rs []rune, bad []bool, i int) bool {
 	r := rs[i]
 	return bad[i] || unicode.IsControl(r) || r == '\u2800' || r != ' ' && r != '\u00a0' && r != '\u202f' && unicode.Is(unicode.Zs, r) ||
 		unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
+// runServe serves the data directory's published albums on addr, until ctx
+// is done. Only on a loopback address: Shoebox has no accounts yet, nor the
+// hardening it is to have before it faces a network (docs/plan.md, phase
+// 5), so it refuses to be reached from anywhere but this machine. The
+// address is checked as the system listens on it, not as it is written:
+// "localhost" is whatever it resolves to.
+func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) error {
+	st, dir, err := openStore(ctx, data, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	lib, err := library.Open(filepath.Join(dir, "media"))
+	if err != nil {
+		return err
+	}
+	defer lib.Close()
+	logger := log.New(stderr, "shoebox: ", log.LstdFlags)
+	srv, err := server.New(st, lib, logger)
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	if tcp, ok := ln.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
+		ln.Close()
+		return fmt.Errorf("%s is not a loopback address: Shoebox serves this machine alone until it has accounts", addr)
+	}
+	fmt.Fprintf(stdout, "Serving the published albums on http://%s/ (Ctrl-C to stop)\n", ln.Addr())
+	hs := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          logger,
+	}
+	return server.Run(ctx, hs, ln)
 }
 
 func runAlbums(ctx context.Context, data string, stdout io.Writer) error {

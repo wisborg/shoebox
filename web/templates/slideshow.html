@@ -1,0 +1,7 @@
+{{define "head"}}<script type="module" src="/static/clack/clack.min.js"></script>{{end}}
+{{define "crumbs"}} › <a href="/albums/{{.ID}}">{{.Title}}</a>{{end}}
+{{define "main"}}
+<clack-show src="/albums/{{.ID}}/manifest.json" label="{{.Title}}">
+{{range .Photos}}<figure id="{{.ID}}"><img src="{{.Src}}" srcset="{{.Srcset}}" width="{{.Width}}" height="{{.Height}}" alt="{{.Alt}}" loading="lazy"></figure>
+{{end}}</clack-show>
+{{end}}

@@ -31,9 +31,9 @@ status, so **never append your own `echo "$?"`**.
 - Clack is served from `web/clack/`, a build of a named commit (`web/clack/PIN`, with each
   file's SHA-256). It is never edited by hand: pin again. The gates check the hashes.
 - Session output goes in the gitignored `.scratch/`.
-- Shoebox itself is `go run ./cmd/shoebox` (`import`, `albums`, `album`; `-data`, `./data` by
-  default: it holds what is made of real photos). `.gitignore` refuses its database and its
-  renditions wherever they are made, and `/data/` at the root whole.
+- Shoebox itself is `go run ./cmd/shoebox` (`import`, `albums`, `album`, `serve`; `-data`,
+  `./data` by default: it holds what is made of real photos). `.gitignore` refuses its
+  database and its renditions wherever they are made, and `/data/` at the root whole.
 
 ## Photos and privacy
 

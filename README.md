@@ -25,7 +25,12 @@ album, into `./data`:
 go run ./cmd/shoebox import ~/Pictures/Rome
 go run ./cmd/shoebox albums
 go run ./cmd/shoebox album -title "Rome, 2019" -publish <album>
+go run ./cmd/shoebox serve
 ```
+
+`serve` shows the published albums at http://127.0.0.1:8080/: each album's photos, each
+photo's own page, and a slideshow. It serves this machine alone (a loopback address) until
+Shoebox has accounts.
 
 An album is imported unpublished, titled after its folder: a folder's name can say more than
 its owner meant to show, so look at the title before publishing. Importing the folder again
