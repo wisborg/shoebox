@@ -3,7 +3,7 @@
 <ul class="albums">
 {{range .Albums}}
 <li><a href="/albums/{{.ID}}">
-{{with .Cover}}<img src="{{.Src}}" srcset="{{.Srcset}}" sizes="(max-width: 40rem) 100vw, 20rem" width="{{.Width}}" height="{{.Height}}" alt="" loading="lazy">{{end}}
+{{with .Cover}}<img src="{{.Src}}" srcset="{{.Srcset}}" sizes="{{.CoverSizes}}" width="{{.Width}}" height="{{.Height}}" alt="" loading="lazy">{{end}}
 <span class="title">{{.Title}}</span>
 <span class="count">{{.Count}}</span>
 </a></li>

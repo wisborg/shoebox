@@ -1,5 +1,6 @@
 {{define "crumbs"}} › <a href="/albums/{{.Album.ID}}">{{.Album.Title}}</a>{{end}}
 {{define "main"}}
+<h1 class="unseen">Photo {{.Position}} of {{.Total}}, {{.Album.Title}}</h1>
 <figure class="photo">
 <img src="{{.Photo.Src}}" srcset="{{.Photo.Srcset}}" sizes="{{.Photo.PageSizes}}" width="{{.Photo.Width}}" height="{{.Photo.Height}}" alt="{{.Photo.Alt}}">
 </figure>

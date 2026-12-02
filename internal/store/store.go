@@ -353,7 +353,7 @@ func (s *Store) Album(ctx context.Context, id string) (Album, error) {
 	return album(ctx, s.db, `a.id = ?`, id)
 }
 
-// Albums returns every album, published or not, by title.
+// Albums returns every album, published or not, by title (byTitle).
 func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+` FROM albums a ORDER BY a.title, a.id`)
 	if err != nil {
@@ -368,7 +368,27 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(out, func(a, b Album) int { return byTitle(a, b) })
+	return out, nil
+}
+
+// byTitle orders albums by title, letter case aside (strings.ToLower, so
+// past ASCII too), then as written, then by id. Not by a language's
+// alphabet: Å and Æ come after z, by their code points, as telling where
+// they belong in which language takes a collator the standard library has
+// not (golang.org/x/text/collate, a dependency to decide on). SQL's ORDER BY
+// is not used for it: SQLite's own lower() knows ASCII alone.
+func byTitle(a, b Album) int {
+	if c := strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title)); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Title, b.Title); c != 0 {
+		return c
+	}
+	return strings.Compare(a.ID, b.ID)
 }
 
 // SetTitle gives the album id the title title.
@@ -547,11 +567,12 @@ type Published struct {
 	Cover *Photo
 }
 
-// PublishedAlbums returns every published album, by title, with its cover.
+// PublishedAlbums returns every published album, by title (byTitle), with
+// its cover.
 func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+`,
 		(SELECT p.photo_id FROM album_photos p WHERE p.album_id = a.id ORDER BY p.position LIMIT 1)
-		FROM albums a WHERE a.published = 1 ORDER BY a.title, a.id`)
+		FROM albums a WHERE a.published = 1`)
 	if err != nil {
 		return nil, err
 	}
@@ -570,6 +591,16 @@ func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
+	order := make([]int, len(out))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(i, j int) int { return byTitle(out[i].Album, out[j].Album) })
+	sorted, sortedCovers := make([]Published, len(out)), make([]sql.NullString, len(out))
+	for k, i := range order {
+		sorted[k], sortedCovers[k] = out[i], covers[i]
+	}
+	out, covers = sorted, sortedCovers
 	for i, c := range covers {
 		if c.Valid {
 			ph, err := s.Photo(ctx, c.String)

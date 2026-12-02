@@ -24,7 +24,11 @@ header.site a { text-decoration: none; }
 main { padding: 1rem; }
 h1 { font-weight: 500; margin: 0 0 0.25rem; }
 .meta, .count, .empty { color: var(--muted); }
-img { display: block; max-width: 100%; height: auto; }
+img { display: block; max-width: 100%; }
+/* Read by a screen reader, not shown: a page's heading where the page shows
+   its subject otherwise. */
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; }
 
 /* Home: the albums, as cards. */
 .albums { list-style: none; margin: 0; padding: 0; display: grid; gap: 1.5rem;
@@ -41,10 +45,18 @@ img { display: block; max-width: 100%; height: auto; }
 .tile { display: block; flex-grow: 1.5; flex-basis: calc(1.5 * var(--row)); }
 .tile img { width: 100%; height: 100%; object-fit: cover; background: var(--line); }
 
-/* A photo. */
+/* A photo. Its height is its own (its height attribute), at most what the
+   window allows, and its width follows from its shape, so that its box has
+   its size before it arrives and it is never drawn larger than it is; if
+   the window is too narrow for that, the box narrows and the photo is
+   drawn within it, its shape kept. svh, where it is known: the window's
+   height with a phone's toolbars shown. */
 .photo { margin: 0; display: flex; justify-content: center; }
-.photo img { max-height: calc(100vh - 10rem); width: auto; }
+.photo img { width: auto; max-width: 100%; object-fit: contain;
+  max-height: calc(100vh - 10rem); max-height: calc(100svh - 10rem); }
 .steps { display: flex; gap: 1rem; justify-content: center; padding: 1rem; color: var(--muted); }
 
-/* A slideshow. */
-clack-show { display: block; height: calc(100vh - 6rem); }
+/* A slideshow. Its photos, without script, a list of them, each as wide as
+   the page allows. */
+clack-show { display: block; height: calc(100vh - 6rem); height: calc(100svh - 6rem); }
+clack-show img { height: auto; }

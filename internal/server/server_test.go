@@ -2,13 +2,17 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"html/template"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
@@ -68,9 +73,13 @@ func setUp(t *testing.T) *fixture {
 	t.Cleanup(func() { lib.Close() })
 	folder := func(name string, photos map[string][]byte) string {
 		dir := filepath.Join(t.TempDir(), name)
-		os.Mkdir(dir, 0o700)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
 		for n, b := range photos {
-			os.WriteFile(filepath.Join(dir, n), b, 0o600)
+			if err := os.WriteFile(filepath.Join(dir, n), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		sum, err := importer.Folder(ctx, st, lib, dir, nil)
 		if err != nil {
@@ -176,7 +185,6 @@ func TestNotPublished(t *testing.T) {
 		"/albums/" + f.pub + "/photos/" + f.onlyHidden, // a photo not in this album
 		"/media/" + f.onlyHidden + "/40.jpg",           // a photo in no published album
 		"/media/" + f.pubPhotos[0] + "/41.jpg",         // a rendition it has not
-		"/media/" + f.pubPhotos[0] + "/../../shoebox.db",
 		"/media/nope/40.jpg", "/static/nope", "/nope",
 	} {
 		resp, body := f.get(t, path)
@@ -197,7 +205,7 @@ func TestAlbum(t *testing.T) {
 	}
 	// Each photo a tile, in order, linking to its page, sized before it
 	// arrives, its srcset its renditions.
-	tiles := regexp.MustCompile(`<a class="tile" href="/albums/`+f.pub+`/photos/([a-z2-7]+)"><img src="[^"]+" srcset="([^"]+)" sizes="(\d+)px" width="(\d+)" height="(\d+)" alt="([^"]*)" loading="lazy"></a>`).FindAllStringSubmatch(body, -1)
+	tiles := regexp.MustCompile(`<a class="tile" href="/albums/`+f.pub+`/photos/([a-z2-7]+)"><img src="[^"]+" srcset="([^"]+)" sizes="min\(calc\(100vw - 2rem\), ([\d.]+)rem\)" width="(\d+)" height="(\d+)" alt="([^"]*)" loading="lazy"></a>`).FindAllStringSubmatch(body, -1)
 	if len(tiles) != 3 {
 		t.Fatalf("%d tiles:\n%s", len(tiles), body)
 	}
@@ -209,8 +217,9 @@ func TestAlbum(t *testing.T) {
 			t.Errorf("tile %d: %v", i, m)
 		}
 	}
-	// The second, 30 by 40, is drawn 180 wide in a row 240 high.
-	if tiles[1][3] != "180" || tiles[1][4] != "30" || tiles[1][5] != "40" {
+	// The second, 30 by 40, is 11.25rem wide in a row 15rem high: fetched
+	// for twice that, as it may grow to fill its row.
+	if tiles[1][3] != "22.50" || tiles[1][4] != "30" || tiles[1][5] != "40" {
 		t.Errorf("tile 2: %v", tiles[1])
 	}
 	if !strings.Contains(body, `<link rel="stylesheet" href="/albums/`+f.pub+`/grid.css">`) || !strings.Contains(body, "/slideshow") {
@@ -247,8 +256,17 @@ func TestPhotoPage(t *testing.T) {
 		if i > 0 && !strings.Contains(body, `rel="prev" href="/albums/`+f.pub+`/photos/`+f.pubPhotos[i-1]+`"`) {
 			t.Errorf("photo %d: previous is not %s", i, f.pubPhotos[i-1])
 		}
-		if !strings.Contains(body, "/media/"+id+"/") || !strings.Contains(body, `sizes="min(calc(100vw - 2rem), calc((100vh - 10rem) * `) {
+		p, _ := f.st.Photo(t.Context(), id)
+		if !strings.Contains(body, "/media/"+id+"/") || !strings.Contains(body, `sizes="min(calc(100vw - 2rem), calc((100vh - 10rem) * `) ||
+			!strings.Contains(body, fmt.Sprintf(`), %dpx)"`, p.Width)) {
 			t.Errorf("photo %d:\n%s", i, body)
+		}
+		// Its own title and heading, its place in its album.
+		if want := fmt.Sprintf("Photo %d of 3, %s", i+1, template.HTMLEscapeString(pubTitle)); !strings.Contains(body, `<h1 class="unseen">`+want+`</h1>`) {
+			t.Errorf("photo %d: no heading %q", i, want)
+		}
+		if want := fmt.Sprintf("<title>Photo %d of 3 · ", i+1); !strings.Contains(body, want) {
+			t.Errorf("photo %d: no title %q", i, want)
 		}
 	}
 }
@@ -265,6 +283,9 @@ func TestSlideshow(t *testing.T) {
 		`<script type="module" src="/static/clack/clack.min.js"></script>`,
 		`<clack-show src="/albums/` + f.pub + `/manifest.json" label="Trip &lt;script&gt;`,
 		`<figure id="` + f.pubPhotos[2] + `">`,
+		`<h1 class="unseen">Slideshow of Trip &lt;script&gt;`,
+		`<title>Slideshow · Trip &lt;script&gt;`,
+		`› <a href="/albums/` + f.pub + `">Trip &lt;script&gt;`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("no %q:\n%s", want, body)
@@ -366,18 +387,22 @@ func TestStatic(t *testing.T) {
 	}
 }
 
-// Nothing but GET (and HEAD): nothing here changes anything.
+// Nothing but GET (and HEAD): nothing here changes anything. Another
+// method is answered 405, with what is allowed.
 func TestOnlyGet(t *testing.T) {
 	f := setUp(t)
 	for _, method := range []string{"POST", "PUT", "DELETE"} {
-		req, _ := http.NewRequest(method, f.srv.URL+"/albums/"+f.pub, nil)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode == 200 {
-			t.Errorf("%s: %d", method, resp.StatusCode)
+		for _, path := range []string{"/albums/" + f.pub, "/nope"} {
+			req, _ := http.NewRequest(method, f.srv.URL+path, nil)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusMethodNotAllowed || !strings.Contains(resp.Header.Get("Allow"), "GET") ||
+				resp.Header.Get("Content-Security-Policy") != ContentSecurityPolicy {
+				t.Errorf("%s %s: %d, Allow %q", method, path, resp.StatusCode, resp.Header.Get("Allow"))
+			}
 		}
 	}
 	req, _ := http.NewRequest("HEAD", f.srv.URL+"/albums/"+f.pub, nil)
@@ -391,10 +416,124 @@ func TestFailed(t *testing.T) {
 	f := setUp(t)
 	f.st.Close()
 	resp, body := f.get(t, "/")
-	if resp.StatusCode != 500 || strings.Contains(body, "sql") || !strings.Contains(f.logged.String(), "GET /") {
+	if resp.StatusCode != 500 || strings.Contains(body, "sql") || !strings.Contains(f.logged.String(), `GET "/"`) {
 		t.Errorf("%d, logged %q:\n%s", resp.StatusCode, f.logged, body)
 	}
 	if !slices.Contains([]string{"text/html; charset=utf-8"}, resp.Header.Get("Content-Type")) {
 		t.Errorf("type %s", resp.Header.Get("Content-Type"))
+	}
+}
+
+// A file name of the media route is a rendition's name, or nothing: one
+// with slashes in it, encoded so that the mux does not clean them away,
+// reaches the handler as itself, and is not one.
+func TestMediaFileName(t *testing.T) {
+	f := setUp(t)
+	_, nothing := f.get(t, "/nope")
+	for _, file := range []string{"..%2F..%2Fshoebox.db", "%2E%2E%2Fx", "40.jpg%00"} {
+		resp, body := f.get(t, "/media/"+f.pubPhotos[0]+"/"+file)
+		if resp.StatusCode != 404 || body != nothing {
+			t.Errorf("%s: %d", file, resp.StatusCode)
+		}
+	}
+}
+
+// A request named for another host than this machine is refused: a page
+// of another site, its name made to resolve to 127.0.0.1, cannot read
+// Shoebox as its own origin's.
+func TestHostsOfThisMachine(t *testing.T) {
+	f := setUp(t)
+	for host, want := range map[string]int{
+		"evil.example":           421,
+		"evil.example:8080":      421,
+		"127.0.0.1.evil.example": 421,
+		"localhost.evil.example": 421,
+		"10.0.0.1:8080":          421,
+		"localhost":              200,
+		"LOCALHOST:8080":         200,
+		"127.0.0.1:8080":         200,
+		"127.1.2.3":              200,
+		"[::1]:8080":             200,
+		"[::1]":                  200,
+	} {
+		req, _ := http.NewRequest("GET", f.srv.URL+"/", nil)
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%s: %d, want %d", host, resp.StatusCode, want)
+		}
+		if want == 421 && strings.Contains(string(body), "/albums/") {
+			t.Errorf("%s: albums told:\n%s", host, body)
+		}
+		if resp.Header.Get("Content-Security-Policy") != ContentSecurityPolicy {
+			t.Errorf("%s: refused without the policy", host)
+		}
+	}
+}
+
+// An album of more photos than a manifest may hold: its slideshow of the
+// first so many, and saying so; its manifest of as many.
+func TestSlideshowOfMany(t *testing.T) {
+	defer func(n int) { maxSlides = n }(maxSlides)
+	maxSlides = 2
+	f := setUp(t)
+	_, body := f.get(t, "/albums/"+f.pub+"/slideshow")
+	if strings.Count(body, "<figure id=") != 2 || !strings.Contains(body, "The first 2 of the album&#39;s 3 photos.") {
+		t.Errorf("%s", body)
+	}
+	_, body = f.get(t, "/albums/"+f.pub+"/manifest.json")
+	var m struct{ Slides []struct{ Alt string } }
+	if err := json.Unmarshal([]byte(body), &m); err != nil || len(m.Slides) != 2 || m.Slides[1].Alt != "Photo 2 of 3, "+pubTitle {
+		t.Errorf("%+v, %v", m, err)
+	}
+}
+
+func TestSizes(t *testing.T) {
+	for _, c := range []struct {
+		w, h                int
+		cover, tile, onPage string
+	}{
+		{300, 200, "calc(min(100vw - 2rem, 41.5rem) * 1.0000)", "min(calc(100vw - 2rem), 45.00rem)", "min(calc(100vw - 2rem), calc((100vh - 10rem) * 1.5000), 300px)"},
+		// A panorama, cropped to 3:2 as a cover: fetched twice as wide.
+		{3000, 1000, "calc(min(100vw - 2rem, 41.5rem) * 2.0000)", "min(calc(100vw - 2rem), 90.00rem)", "min(calc(100vw - 2rem), calc((100vh - 10rem) * 3.0000), 3000px)"},
+	} {
+		v := view(store.Photo{ID: "p", Width: c.w, Height: c.h}, 1, 1, "A")
+		if v.CoverSizes != c.cover || v.TileSizes != c.tile || v.PageSizes != c.onPage {
+			t.Errorf("%dx%d: %q %q %q", c.w, c.h, v.CoverSizes, v.TileSizes, v.PageSizes)
+		}
+	}
+}
+
+// Stopping, with a connection open and no request on it -- as a browser
+// keeps one -- is stopping, not failing.
+func TestRunStops(t *testing.T) {
+	defer func(d time.Duration) { grace = d }(grace)
+	grace = 100 * time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, &http.Server{Handler: http.NotFoundHandler()}, ln) }()
+	idle, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("stopped with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
 	}
 }

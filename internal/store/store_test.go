@@ -497,22 +497,24 @@ func TestPublishedAlbums(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// b: published, two photos, p2 first; a: published, empty; c: not.
-	for _, a := range []struct{ id, title string }{{"b", "Beta"}, {"a", "Alpha"}, {"c", "Gamma"}} {
+	// b: published, two photos, p2 first; z: published, empty; c: not. Their
+	// ids not in their titles' order, so that their covers must follow them
+	// as they are put in order.
+	for _, a := range []struct{ id, title string }{{"b", "Beta"}, {"z", "Alpha"}, {"c", "Gamma"}} {
 		if _, _, err := albumOf(t, s, "/"+a.id, a.id, a.title); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s.AddToAlbum(ctx, "b", "p2")
-	s.AddToAlbum(ctx, "b", "p1")
-	s.AddToAlbum(ctx, "c", "p1")
-	s.SetPublished(ctx, "a", true)
-	s.SetPublished(ctx, "b", true)
+	ok(t)(s.AddToAlbum(ctx, "b", "p2"))
+	ok(t)(s.AddToAlbum(ctx, "b", "p1"))
+	ok(t)(s.AddToAlbum(ctx, "c", "p1"))
+	noErr(t, s.SetPublished(ctx, "z", true))
+	noErr(t, s.SetPublished(ctx, "b", true))
 	got, err := s.PublishedAlbums(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].ID != "a" || got[0].Cover != nil || got[1].ID != "b" || got[1].Photos != 2 ||
+	if len(got) != 2 || got[0].ID != "z" || got[0].Cover != nil || got[1].ID != "b" || got[1].Photos != 2 ||
 		got[1].Cover == nil || got[1].Cover.ID != "p2" || len(got[1].Cover.Renditions) != 2 {
 		t.Errorf("%+v", got)
 	}
@@ -521,12 +523,16 @@ func TestPublishedAlbums(t *testing.T) {
 func TestAlbumPhotoList(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
-	s.AddPhoto(ctx, photo("p1", "pix1", Size{4, 3}, Size{40, 30}), "f1")
-	s.AddPhoto(ctx, photo("p2", "pix2", Size{3, 4}), "f2")
-	albumOf(t, s, "/a", "a", "A")
-	albumOf(t, s, "/e", "e", "E")
-	s.AddToAlbum(ctx, "a", "p2")
-	s.AddToAlbum(ctx, "a", "p1")
+	_, _, err := s.AddPhoto(ctx, photo("p1", "pix1", Size{4, 3}, Size{40, 30}), "f1")
+	noErr(t, err)
+	_, _, err = s.AddPhoto(ctx, photo("p2", "pix2", Size{3, 4}), "f2")
+	noErr(t, err)
+	_, _, err = albumOf(t, s, "/a", "a", "A")
+	noErr(t, err)
+	_, _, err = albumOf(t, s, "/e", "e", "E")
+	noErr(t, err)
+	ok(t)(s.AddToAlbum(ctx, "a", "p2"))
+	ok(t)(s.AddToAlbum(ctx, "a", "p1"))
 	got, err := s.AlbumPhotoList(ctx, "a")
 	if err != nil {
 		t.Fatal(err)
@@ -547,17 +553,68 @@ func TestAlbumPhotoList(t *testing.T) {
 func TestPhotoPublished(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
-	s.AddPhoto(ctx, photo("p1", "pix1", Size{4, 3}), "f1")
-	s.AddPhoto(ctx, photo("p2", "pix2", Size{4, 3}), "f2")
-	albumOf(t, s, "/a", "a", "A")
-	albumOf(t, s, "/b", "b", "B")
-	s.AddToAlbum(ctx, "a", "p1")
-	s.AddToAlbum(ctx, "b", "p1")
-	s.AddToAlbum(ctx, "b", "p2")
-	s.SetPublished(ctx, "a", true)
+	_, _, err := s.AddPhoto(ctx, photo("p1", "pix1", Size{4, 3}), "f1")
+	noErr(t, err)
+	_, _, err = s.AddPhoto(ctx, photo("p2", "pix2", Size{4, 3}), "f2")
+	noErr(t, err)
+	_, _, err = albumOf(t, s, "/a", "a", "A")
+	noErr(t, err)
+	_, _, err = albumOf(t, s, "/b", "b", "B")
+	noErr(t, err)
+	ok(t)(s.AddToAlbum(ctx, "a", "p1"))
+	ok(t)(s.AddToAlbum(ctx, "b", "p1"))
+	ok(t)(s.AddToAlbum(ctx, "b", "p2"))
+	noErr(t, s.SetPublished(ctx, "a", true))
 	for id, want := range map[string]bool{"p1": true, "p2": false, "nope": false} {
 		if got, err := s.PhotoPublished(ctx, id); err != nil || got != want {
 			t.Errorf("%s: %v, %v; want %v", id, got, err, want)
 		}
+	}
+}
+
+// By title, letter case aside, past ASCII too; then as written.
+func TestAlbumsByTitleCaseAside(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	for i, title := range []string{"Zanzibar", "anniversary", "\u00c5rhus", "\u00e5rhus", "Anniversary", "beach"} {
+		id := string(rune('a' + i))
+		if _, _, err := albumOf(t, s, "/"+id, id, title); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetPublished(ctx, id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"Anniversary", "anniversary", "beach", "Zanzibar", "\u00c5rhus", "\u00e5rhus"}
+	albums, err := s.Albums(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := s.PublishedAlbums(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, w := range want {
+		if albums[i].Title != w || pub[i].Title != w {
+			t.Errorf("%d: %q, %q; want %q", i, albums[i].Title, pub[i].Title, w)
+		}
+	}
+}
+
+// ok fails the test if a step of setting up that says whether it did
+// something (AddToAlbum) fails.
+func ok(t *testing.T) func(bool, error) {
+	t.Helper()
+	return func(_ bool, err error) {
+		t.Helper()
+		noErr(t, err)
+	}
+}
+
+// noErr fails the test on err, for a step of setting up.
+func noErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

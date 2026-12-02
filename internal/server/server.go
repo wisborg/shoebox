@@ -109,8 +109,41 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /albums/{album}/manifest.json", s.manifest)
 	mux.HandleFunc("GET /media/{photo}/{file}", s.media)
 	mux.HandleFunc("GET /static/", s.asset)
-	mux.HandleFunc("/", s.notFound)
-	return headers(mux)
+	// GET too: a request of another method answers 405, with what is
+	// allowed, by the mux.
+	mux.HandleFunc("GET /", s.notFound)
+	return headers(loopback(mux))
+}
+
+// loopback refuses a request named for any host but this machine's own: an
+// address of loopback, or localhost, with any port. Shoebox listens on
+// loopback alone (cmd/shoebox), but that is not enough: a page on another
+// site, its name made to resolve to 127.0.0.1 (DNS rebinding), could ask
+// for Shoebox's pages as its own origin's, and read them. The name it asks
+// by is its own, not one of these, so it is refused (421, Misdirected
+// Request).
+func loopback(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !LoopbackHost(r.Host) {
+			http.Error(w, "Shoebox answers only to this machine's own names.", http.StatusMisdirectedRequest)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// LoopbackHost reports whether host, a request's Host (with or without its
+// port), names this machine: "localhost", or a loopback address.
+func LoopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // headers sets what every response carries: the policy, no sniffing of
@@ -136,17 +169,18 @@ type photoView struct {
 	// Src is its smallest rendition (as a browser without srcset takes it),
 	// Srcset every one.
 	Src, Srcset string
-	// TileSizes is the width its tile in an album's grid is drawn at, and
-	// PageSizes the width it is drawn at on its own page: as wide as the
-	// window, less the page's margins, or as the window's height allows
-	// (shoebox.css's .photo img), whichever is less.
-	TileSizes, PageSizes string
-	Alt                  string
+	// The widths it is drawn at, for its srcset's sizes, each the most it
+	// can be, as one fetched too small is drawn soft. CoverSizes: as an
+	// album's cover, a card of up to two columns' width (shoebox.css's
+	// .albums), cropped to 3:2, so wider by as much as a photo wider than
+	// that is cropped. TileSizes: as a tile of an album's grid, of a row's
+	// height (--row, 15rem) and the photo's shape, grown, at the most, to
+	// twice that to fill its row. PageSizes: on its own page, as wide as the
+	// window less its margins, or as its height allows, or as the photo is
+	// (shoebox.css's .photo img: never drawn larger than it is).
+	CoverSizes, TileSizes, PageSizes string
+	Alt                              string
 }
-
-// rowHeight is the height, in CSS pixels, an album's grid's rows are
-// laid out at (shoebox.css's --row, 15rem).
-const rowHeight = 240
 
 // mediaURL is the URL of the photo id's rendition of w by h.
 func mediaURL(id string, w, h int) string {
@@ -166,8 +200,10 @@ func view(p store.Photo, n, total int, album string) photoView {
 		v.Src = mediaURL(p.ID, r.Width, r.Height)
 	}
 	v.Srcset = strings.Join(set, ", ")
-	v.TileSizes = strconv.Itoa((p.Width*rowHeight+p.Height-1)/p.Height) + "px"
-	v.PageSizes = fmt.Sprintf("min(calc(100vw - 2rem), calc((100vh - 10rem) * %.4f))", float64(p.Width)/float64(p.Height))
+	ratio := float64(p.Width) / float64(p.Height)
+	v.CoverSizes = fmt.Sprintf("calc(min(100vw - 2rem, 41.5rem) * %.4f)", max(1, ratio/1.5))
+	v.TileSizes = fmt.Sprintf("min(calc(100vw - 2rem), %.2frem)", 2*15*ratio)
+	v.PageSizes = fmt.Sprintf("min(calc(100vw - 2rem), calc((100vh - 10rem) * %.4f), %dpx)", ratio, p.Width)
 	// No caption yet (the metadata parsers are to come): its place in its
 	// album, so that a screen reader says which photo it is.
 	v.Alt = fmt.Sprintf("Photo %d of %d, %s", n, total, album)
@@ -201,7 +237,7 @@ func (s *Server) render(w http.ResponseWriter, status int, page string, data any
 // failed answers a request that went wrong on Shoebox's side: logged, and
 // said without saying why, which is the operator's to know.
 func (s *Server) failed(w http.ResponseWriter, r *http.Request, err error) {
-	s.log.Printf("%s %s: %v", r.Method, r.URL.Path, err)
+	s.log.Printf("%s %q: %v", r.Method, r.URL.Path, err) // quoted: a path is the visitor's to choose
 	s.render(w, http.StatusInternalServerError, "error", map[string]string{
 		"Title": "Something went wrong", "Message": "The page could not be made. Try again in a moment.",
 	})
@@ -257,6 +293,12 @@ func (s *Server) published(w http.ResponseWriter, r *http.Request) (store.Album,
 	return a, photos, true
 }
 
+// maxSlides is the most photos a slideshow holds: a clack-manifest/1's
+// most (Clack's schema), past which Clack refuses a manifest whole. An
+// album of more shows its first so many in its slideshow, and says so. A
+// variable for tests.
+var maxSlides = 20000
+
 // views are photos as a page of the album titled album shows them.
 func views(photos []store.Photo, album string) []photoView {
 	out := make([]photoView, len(photos))
@@ -306,8 +348,8 @@ func (s *Server) photo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := map[string]any{
-		"Title": a.Title, "Album": a, "Photo": view(photos[i], i+1, len(photos), a.Title),
-		"Position": i + 1, "Total": len(photos),
+		"Title": fmt.Sprintf("Photo %d of %d · %s", i+1, len(photos), a.Title), "Album": a,
+		"Photo": view(photos[i], i+1, len(photos), a.Title), "Position": i + 1, "Total": len(photos),
 	}
 	if i > 0 {
 		data["Previous"] = photos[i-1].ID
@@ -323,9 +365,12 @@ func (s *Server) slideshow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.render(w, http.StatusOK, "slideshow", map[string]any{
-		"ID": a.ID, "Title": a.Title, "Photos": views(photos, a.Title),
-	})
+	vs := views(photos, a.Title)
+	data := map[string]any{"ID": a.ID, "Title": "Slideshow · " + a.Title, "Album": a.Title, "Photos": vs}
+	if len(vs) > maxSlides {
+		data["Photos"], data["Of"] = vs[:maxSlides], fmt.Sprintf("The first %d of the album's %d photos.", maxSlides, len(vs))
+	}
+	s.render(w, http.StatusOK, "slideshow", data)
 }
 
 // manifest is an album's slides, as Clack reads them (clack-manifest/1,
@@ -361,7 +406,7 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 		Lang   string  `json:"lang"`
 		Slides []slide `json:"slides"`
 	}{Format: "clack-manifest/1", Title: a.Title, Lang: "en", Slides: []slide{}}
-	for i, p := range photos {
+	for i, p := range photos[:min(len(photos), maxSlides)] {
 		v := view(p, i+1, len(photos), a.Title)
 		sl := slide{ID: p.ID, Alt: v.Alt, Width: p.Width, Height: p.Height, Page: "/albums/" + a.ID + "/photos/" + p.ID}
 		for _, rd := range p.Renditions {
@@ -435,7 +480,8 @@ func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 }
 
 // Run serves srv on ln until ctx is done, then shuts it down, letting
-// requests under way finish for a few seconds.
+// requests under way finish for a few seconds (grace), then closing what is
+// left.
 func Run(ctx context.Context, srv *http.Server, ln net.Listener) error {
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
@@ -444,13 +490,20 @@ func Run(ctx context.Context, srv *http.Server, ln net.Listener) error {
 		return err
 	case <-ctx.Done():
 	}
-	shut, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	shut, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
 	defer cancel()
-	if err := srv.Shutdown(shut); err != nil {
-		return err
+	// Its time up -- a connection open with no request on it, as a
+	// browser keeps one, counts as busy until then -- what is left is
+	// closed: stopping when asked to is no failure.
+	if srv.Shutdown(shut) != nil {
+		srv.Close()
 	}
 	if err := <-done; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
 }
+
+// grace is how long requests under way have to finish as the server stops.
+// A variable for tests.
+var grace = 5 * time.Second

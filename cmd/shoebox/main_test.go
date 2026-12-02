@@ -513,7 +513,12 @@ func TestServe(t *testing.T) {
 func TestServeOnLoopbackAlone(t *testing.T) {
 	data := imported(t)
 	for _, addr := range []string{"0.0.0.0:0", ":0"} {
-		_, _, err := shoebox(t, "serve", "-data", data, "-addr", addr)
+		// With a deadline: a serve that wrongly starts fails the test when
+		// it stops, rather than holding it until go test's own timeout.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		var out, errs bytes.Buffer
+		err := run(ctx, []string{"serve", "-data", data, "-addr", addr}, &out, &errs)
+		cancel()
 		if err == nil || !strings.Contains(err.Error(), "not a loopback address") {
 			t.Errorf("%s: %v", addr, err)
 		}
