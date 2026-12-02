@@ -570,46 +570,55 @@ type Published struct {
 // PublishedAlbums returns every published album, by title (byTitle), with
 // its cover.
 func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+`,
-		(SELECT p.photo_id FROM album_photos p WHERE p.album_id = a.id ORDER BY p.position LIMIT 1)
-		FROM albums a WHERE a.published = 1`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+` FROM albums a WHERE a.published = 1`)
 	if err != nil {
 		return nil, err
 	}
 	var out []Published
-	var covers []sql.NullString
 	for rows.Next() {
 		var p Published
-		var cover sql.NullString
-		if err := rows.Scan(&p.ID, &p.Title, &p.Published, &p.Photos, &cover); err != nil {
+		if err := rows.Scan(&p.ID, &p.Title, &p.Published, &p.Photos); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		out = append(out, p)
-		covers = append(covers, cover)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
-	order := make([]int, len(out))
-	for i := range order {
-		order[i] = i
+	// Their covers, each with its renditions, in one query, not one an
+	// album: each album's first photo.
+	rows, err = s.db.QueryContext(ctx, `SELECT a.id, p.id, p.width, p.height, p.thumbhash, r.width, r.height
+		FROM albums a
+		JOIN photos p ON p.id = (SELECT c.photo_id FROM album_photos c WHERE c.album_id = a.id ORDER BY c.position LIMIT 1)
+		JOIN renditions r ON r.photo_id = p.id
+		WHERE a.published = 1 ORDER BY a.id, r.width, r.height`)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortStableFunc(order, func(i, j int) int { return byTitle(out[i].Album, out[j].Album) })
-	sorted, sortedCovers := make([]Published, len(out)), make([]sql.NullString, len(out))
-	for k, i := range order {
-		sorted[k], sortedCovers[k] = out[i], covers[i]
-	}
-	out, covers = sorted, sortedCovers
-	for i, c := range covers {
-		if c.Valid {
-			ph, err := s.Photo(ctx, c.String)
-			if err != nil {
-				return nil, err
-			}
-			out[i].Cover = &Shown{ID: ph.ID, Width: ph.Width, Height: ph.Height, ThumbHash: ph.ThumbHash, Renditions: ph.Renditions}
+	defer rows.Close()
+	covers := map[string]*Shown{}
+	for rows.Next() {
+		var album string
+		var p Shown
+		var r Size
+		if err := rows.Scan(&album, &p.ID, &p.Width, &p.Height, &p.ThumbHash, &r.Width, &r.Height); err != nil {
+			return nil, err
 		}
+		if c := covers[album]; c != nil {
+			c.Renditions = append(c.Renditions, r)
+			continue
+		}
+		p.Renditions = []Size{r}
+		covers[album] = &p
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Cover = covers[out[i].ID]
+	}
+	slices.SortStableFunc(out, func(a, b Published) int { return byTitle(a.Album, b.Album) })
 	return out, nil
 }
 

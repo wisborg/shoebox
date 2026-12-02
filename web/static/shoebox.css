@@ -45,15 +45,13 @@ img { display: block; max-width: 100%; }
 .tile { display: block; }
 .tile img { width: 100%; height: 100%; object-fit: cover; background: var(--line); }
 
-/* A photo. Its height is its own (its height attribute), at most what the
-   window allows, and its width follows from its shape, so that its box has
-   its size before it arrives and it is never drawn larger than it is; if
-   the window is too narrow for that, the box narrows and the photo is
-   drawn within it, its shape kept. svh, where it is known: the window's
-   height with a phone's toolbars shown. */
+/* A photo. Its width is its page's own stylesheet's (photo.css): the
+   least of the page's, its own, and what the window's height allows for its
+   shape; its height follows, so that its box has its size before it
+   arrives, and fits it at any window's shape. No minimum of its own, as a
+   flex item's would be its content's, wider than a phone. */
 .photo { margin: 0; display: flex; justify-content: center; }
-.photo img { width: auto; max-width: 100%; object-fit: contain;
-  max-height: calc(100vh - 10rem); max-height: calc(100svh - 10rem); }
+.photo img { height: auto; min-width: 0; max-width: 100%; }
 .steps { display: flex; gap: 1rem; justify-content: center; padding: 1rem; color: var(--muted); }
 
 /* A slideshow: as high as the window allows under the header, less a line

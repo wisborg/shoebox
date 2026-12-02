@@ -1,3 +1,4 @@
+{{define "head"}}<link rel="stylesheet" href="/albums/{{.Album.ID}}/photos/{{.Photo.ID}}/photo.css">{{end}}
 {{define "crumbs"}} › <a href="/albums/{{.Album.ID}}">{{.Album.Title}}</a>{{end}}
 {{define "main"}}
 <h1 class="unseen">Photo {{.Position}} of {{.Total}}, {{.Album.Title}}</h1>

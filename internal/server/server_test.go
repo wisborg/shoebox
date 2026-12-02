@@ -286,14 +286,6 @@ func TestRenditionsOfOneWidth(t *testing.T) {
 	}
 }
 
-func TestFitManifest(t *testing.T) {
-	for _, c := range [][4]int{{4000, 3000, 4000, 3000}, {100000, 50, 100000, 50}, {110000, 1000, 100000, 909}, {500, 200000, 250, 100000}} {
-		if w, h := fitManifest(c[0], c[1]); w != c[2] || h != c[3] {
-			t.Errorf("%dx%d: %dx%d, want %dx%d", c[0], c[1], w, h, c[2], c[3])
-		}
-	}
-}
-
 func TestPhotoPage(t *testing.T) {
 	f := setUp(t)
 	for i, id := range f.pubPhotos {
@@ -556,7 +548,7 @@ func TestSizes(t *testing.T) {
 		// A panorama, cropped to 3:2 as a cover: fetched twice as wide.
 		{3000, 1000, "calc(min(100vw - 2rem, 41.5rem) * 2.0000)", "min(calc(100vw - 2rem), 90.00rem)", "min(calc(100vw - 2rem), calc((100vh - 10rem) * 3.0000), 3000px)"},
 	} {
-		v := view(store.Shown{ID: "p", Width: c.w, Height: c.h}, 1, 1)
+		v := view(store.Shown{ID: "p", Width: c.w, Height: c.h, Renditions: []store.Size{{Width: c.w, Height: c.h}}}, 1, 1)
 		if v.CoverSizes != c.cover || v.TileSizes != c.tile || v.PageSizes != c.onPage {
 			t.Errorf("%dx%d: %q %q %q", c.w, c.h, v.CoverSizes, v.TileSizes, v.PageSizes)
 		}
@@ -586,7 +578,13 @@ func TestRunStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer idle.Close()
-	<-accepted // the server holds it, with no request on it
+	select { // the server holds it, with no request on it
+	case <-accepted:
+	case err := <-done:
+		t.Fatalf("Run returned before stopping: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection was never taken")
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -595,5 +593,114 @@ func TestRunStops(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not stop")
+	}
+}
+
+// A photo larger than what is served of it is given as what is served: its
+// own pixels can say what camera took it.
+func TestServedSize(t *testing.T) {
+	p := store.Shown{ID: "p", Width: 6000, Height: 4000, Renditions: []store.Size{{Width: 320, Height: 213}, {Width: 3840, Height: 2560}}}
+	v := view(p, 1, 1)
+	if v.Width != 3840 || v.Height != 2560 || !strings.HasSuffix(v.PageSizes, ", 3840px)") || strings.Contains(v.PageSizes+v.Srcset, "6000") {
+		t.Errorf("%+v", v)
+	}
+}
+
+// A photo's page's stylesheet: its photo's width, the least of the page's,
+// its own, and the window's height's for its shape.
+func TestPhotoCSS(t *testing.T) {
+	f := setUp(t)
+	id := f.pubPhotos[1] // 30 by 40
+	resp, body := f.get(t, "/albums/"+f.pub+"/photos/"+id+"/photo.css")
+	want := ".photo img{width:min(100%, 30px, calc((100vh - 10rem) * 0.7500))}\n" +
+		".photo img{width:min(100%, 30px, calc((100svh - 10rem) * 0.7500))}\n"
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/css; charset=utf-8" || body != want {
+		t.Errorf("%d:\n%s", resp.StatusCode, body)
+	}
+	_, page := f.get(t, "/albums/"+f.pub+"/photos/"+id)
+	if !strings.Contains(page, `<link rel="stylesheet" href="/albums/`+f.pub+`/photos/`+id+`/photo.css">`) {
+		t.Errorf("not linked:\n%s", page)
+	}
+	for _, path := range []string{"/albums/" + f.hidden + "/photos/" + f.onlyHidden + "/photo.css", "/albums/" + f.pub + "/photos/" + f.onlyHidden + "/photo.css"} {
+		if resp, _ := f.get(t, path); resp.StatusCode != 404 {
+			t.Errorf("%s: %d", path, resp.StatusCode)
+		}
+	}
+}
+
+// Stopping, a handler still running when the grace is up: Run returns only
+// when it is done, so that what it uses can be closed after.
+func TestRunWaitsForHandlers(t *testing.T) {
+	defer func(d time.Duration) { grace = d }(grace)
+	grace = 50 * time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	started, release := make(chan struct{}), make(chan struct{})
+	var finished bool
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		time.Sleep(50 * time.Millisecond)
+		finished = true
+	})}
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, srv, ln) }()
+	go http.Get("http://" + ln.Addr().String() + "/")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never began")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("returned with a handler running: %v", err)
+	case <-time.After(300 * time.Millisecond): // past the grace
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil || !finished {
+			t.Errorf("%v, finished %v", err, finished)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
+	}
+}
+
+// A photo larger than its largest rendition: its slide gives the
+// rendition's size, not its own.
+func TestManifestServedSize(t *testing.T) {
+	f := setUp(t)
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "wide")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "w.jpg"), jpegOf(t, 4000, 40, 5), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := library.Open(filepath.Join(t.TempDir(), "media"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lib.Close()
+	sum, err := importer.Folder(ctx, f.st, lib, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.SetPublished(ctx, sum.Album.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	_, body := f.get(t, "/albums/"+sum.Album.ID+"/manifest.json")
+	var m struct{ Slides []struct{ Width, Height int } }
+	if err := json.Unmarshal([]byte(body), &m); err != nil || len(m.Slides) != 1 || m.Slides[0].Width != 3840 || m.Slides[0].Height != 38 {
+		t.Errorf("%+v, %v", m, err)
+	}
+	if strings.Contains(body, "4000") {
+		t.Errorf("its own size given:\n%s", body)
 	}
 }

@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wisborg/shoebox/internal/library"
@@ -106,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /albums/{album}", s.album)
 	mux.HandleFunc("GET /albums/{album}/grid.css", s.grid)
 	mux.HandleFunc("GET /albums/{album}/photos/{photo}", s.photo)
+	mux.HandleFunc("GET /albums/{album}/photos/{photo}/photo.css", s.photoCSS)
 	mux.HandleFunc("GET /albums/{album}/slideshow", s.slideshow)
 	mux.HandleFunc("GET /albums/{album}/manifest.json", s.manifest)
 	mux.HandleFunc("GET /media/{photo}/{file}", s.media)
@@ -209,9 +211,22 @@ func renditions(p store.Shown) []store.Size {
 	return out
 }
 
+// served is the size of p's largest rendition: the size a page and a
+// manifest give, not the photo's own. Its shape is the photo's, but not its
+// pixels, which can say what camera took it (CLAUDE.md: what a photo was
+// taken with is not given away, not in page source); and nothing larger is
+// served anyway.
+func served(p store.Shown) store.Size {
+	if len(p.Renditions) == 0 {
+		return store.Size{Width: 1, Height: 1} // none is recorded without one
+	}
+	return p.Renditions[len(p.Renditions)-1]
+}
+
 // view is p as a page shows it, the n'th of total in its album.
 func view(p store.Shown, n, total int) photoView {
-	v := photoView{ID: p.ID, Width: p.Width, Height: p.Height}
+	size := served(p)
+	v := photoView{ID: p.ID, Width: size.Width, Height: size.Height}
 	rs := renditions(p)
 	var set []string
 	for _, r := range rs {
@@ -221,10 +236,10 @@ func view(p store.Shown, n, total int) photoView {
 		v.Src = mediaURL(p.ID, rs[0].Width, rs[0].Height)
 	}
 	v.Srcset = strings.Join(set, ", ")
-	ratio := float64(p.Width) / float64(p.Height)
+	ratio := float64(size.Width) / float64(size.Height)
 	v.CoverSizes = fmt.Sprintf("calc(min(100vw - 2rem, 41.5rem) * %.4f)", max(1, ratio/1.5))
 	v.TileSizes = fmt.Sprintf("min(calc(100vw - 2rem), %.2frem)", 2*rowRem*ratio)
-	v.PageSizes = fmt.Sprintf("min(calc(100vw - 2rem), calc((100vh - 10rem) * %.4f), %dpx)", ratio, p.Width)
+	v.PageSizes = fmt.Sprintf("min(calc(100vw - 2rem), calc((100vh - 10rem) * %.4f), %dpx)", ratio, size.Width)
 	// No caption yet (the metadata parsers are to come): its place in its
 	// album, so that a screen reader says which photo it is. Not the album's
 	// title: the page says that, as does a manifest, once.
@@ -356,7 +371,8 @@ func (s *Server) grid(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	fmt.Fprintf(&b, ".grid{--row:%drem}\n", rowRem)
 	for i, p := range photos {
-		ratio := float64(p.Width) / float64(p.Height)
+		size := served(p)
+		ratio := float64(size.Width) / float64(size.Height)
 		fmt.Fprintf(&b, "#t%d{flex-grow:%.4f;flex-basis:calc(%.4f * var(--row));max-width:calc(%.4f * var(--row))}\n", i+1, ratio, ratio, 2*ratio)
 	}
 	s.serve(w, r, "text/css; charset=utf-8", []byte(b.String()))
@@ -372,24 +388,57 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, typ string, data 
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 
-func (s *Server) photo(w http.ResponseWriter, r *http.Request) {
+// placed is the photo named by the request's {photo} in the album named by
+// its {album}, and its place there, if the album is published and holds it;
+// ok is false, and the request answered, if not. By its place, not by
+// reading the album.
+func (s *Server) placed(w http.ResponseWriter, r *http.Request) (store.Album, store.Place, bool) {
 	a, err := s.st.Album(r.Context(), r.PathValue("album"))
 	if errors.Is(err, store.ErrNotFound) || err == nil && !a.Published {
 		s.notFound(w, r)
-		return
+		return store.Album{}, store.Place{}, false
 	}
 	if err != nil {
 		s.failed(w, r, err)
-		return
+		return store.Album{}, store.Place{}, false
 	}
-	// By its place, not by reading the album.
 	pl, err := s.st.PhotoIn(r.Context(), a.ID, r.PathValue("photo"))
 	if errors.Is(err, store.ErrNotFound) {
 		s.notFound(w, r)
-		return
+		return store.Album{}, store.Place{}, false
 	}
 	if err != nil {
 		s.failed(w, r, err)
+		return store.Album{}, store.Place{}, false
+	}
+	return a, pl, true
+}
+
+// photoCSS is a photo's page's stylesheet: its photo's width, as wide as
+// the page allows, as the photo is (never drawn larger than it is), or as
+// the window's height allows for its shape, whichever is least, its height
+// following from its shape (shoebox.css). So its box has its size before it
+// arrives, and fits it at any window's shape: a narrow window narrows it,
+// and its height with it. A stylesheet, as the policy refuses style
+// attributes. svh where it is known: the window's height with a phone's
+// toolbars shown.
+func (s *Server) photoCSS(w http.ResponseWriter, r *http.Request) {
+	_, pl, ok := s.placed(w, r)
+	if !ok {
+		return
+	}
+	size := served(pl.Photo)
+	ratio := float64(size.Width) / float64(size.Height)
+	var b strings.Builder
+	for _, vh := range []string{"vh", "svh"} {
+		fmt.Fprintf(&b, ".photo img{width:min(100%%, %dpx, calc((100%s - 10rem) * %.4f))}\n", size.Width, vh, ratio)
+	}
+	s.serve(w, r, "text/css; charset=utf-8", []byte(b.String()))
+}
+
+func (s *Server) photo(w http.ResponseWriter, r *http.Request) {
+	a, pl, ok := s.placed(w, r)
+	if !ok {
 		return
 	}
 	// Previous and Next are "" at either end, which the page takes for none.
@@ -448,8 +497,7 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 	}{Format: "clack-manifest/1", Title: a.Title, Lang: "en", Slides: []slide{}}
 	for i, p := range photos[:min(len(photos), maxSlides)] {
 		v := view(p, i+1, len(photos))
-		w, h := fitManifest(p.Width, p.Height)
-		sl := slide{ID: p.ID, Alt: v.Alt, Width: w, Height: h, Page: "/albums/" + a.ID + "/photos/" + p.ID}
+		sl := slide{ID: p.ID, Alt: v.Alt, Width: v.Width, Height: v.Height, Page: "/albums/" + a.ID + "/photos/" + p.ID}
 		for _, rd := range renditions(p) {
 			sl.Sources = append(sl.Sources, source{mediaURL(p.ID, rd.Width, rd.Height), rd.Width, rd.Height, "image/jpeg"})
 		}
@@ -468,21 +516,6 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serve(w, r, "application/json", b.Bytes())
-}
-
-// maxPixels is the most pixels a side of a photo may have in a manifest
-// (clack-manifest/1's pixels), which an import allows more of.
-const maxPixels = 100000
-
-// fitManifest is w by h, made to fit maxPixels a side, its shape kept: a
-// slide's size says its shape, its sources its pixels, and Clack refuses a
-// manifest whole for one side too many.
-func fitManifest(w, h int) (int, int) {
-	long := max(w, h)
-	if long <= maxPixels {
-		return w, h
-	}
-	return max(1, w*maxPixels/long), max(1, h*maxPixels/long)
 }
 
 // media serves a photo's rendition, if the photo is in a published album:
@@ -539,12 +572,20 @@ func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 
 // Run serves srv on ln until ctx is done, then shuts it down, letting
 // requests under way finish for a few seconds (grace), then closing what is
-// left.
+// left; and returns only when no handler is running, so that what they use
+// (the store, the library) can be closed after it.
 func Run(ctx context.Context, srv *http.Server, ln net.Listener) error {
+	var h handlers
+	h.next = srv.Handler
+	if h.next == nil {
+		h.next = http.DefaultServeMux
+	}
+	srv.Handler = &h
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
 	select {
 	case err := <-done:
+		h.stop()
 		return err
 	case <-ctx.Done():
 	}
@@ -552,14 +593,59 @@ func Run(ctx context.Context, srv *http.Server, ln net.Listener) error {
 	defer cancel()
 	// Its time up -- a connection open with no request on it, as a
 	// browser keeps one, counts as busy until then -- what is left is
-	// closed: stopping when asked to is no failure.
+	// closed: stopping when asked to is no failure. Close does not wait for
+	// handlers still running; stop does.
 	if srv.Shutdown(shut) != nil {
 		srv.Close()
 	}
+	h.stop()
 	if err := <-done; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// handlers counts the handlers running, so that Run can wait for them.
+// Not a sync.WaitGroup: one may begin just as the server stops, and a
+// WaitGroup's Wait may not begin while it might.
+type handlers struct {
+	next    http.Handler
+	mu      sync.Mutex
+	idle    *sync.Cond
+	running int
+	stopped bool
+}
+
+func (h *handlers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		http.Error(w, "Shoebox is stopping.", http.StatusServiceUnavailable)
+		return
+	}
+	h.running++
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		if h.running--; h.running == 0 && h.idle != nil {
+			h.idle.Broadcast()
+		}
+		h.mu.Unlock()
+	}()
+	h.next.ServeHTTP(w, r)
+}
+
+// stop refuses handlers from now on, and waits for those running.
+func (h *handlers) stop() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stopped = true
+	if h.idle == nil {
+		h.idle = sync.NewCond(&h.mu)
+	}
+	for h.running > 0 {
+		h.idle.Wait()
+	}
 }
 
 // grace is how long requests under way have to finish as the server stops.
