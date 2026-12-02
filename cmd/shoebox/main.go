@@ -3,8 +3,9 @@
 //	shoebox import [-data dir] <folder>
 //	shoebox albums [-data dir]
 //	shoebox album  [-data dir] [-title title] [-publish | -unpublish] <album>
+//	shoebox serve  [-data dir] [-addr 127.0.0.1:8080]
 //
-// The standard library's flag package, not a CLI framework: three commands
+// The standard library's flag package, not a CLI framework: four commands
 // of a few flags each need none, and every dependency of the binary is one
 // more to hold to account (DEPENDENCIES.md).
 package main
@@ -43,6 +44,8 @@ const usage = `usage:
   shoebox albums [-data dir]             list the albums
   shoebox album  [-data dir] [-title title] [-publish | -unpublish] <album>
                                          retitle, publish or unpublish an album
+                                         (unpublished, its photos are no longer served;
+                                         what a browser has kept of them, it keeps)
   shoebox serve  [-data dir] [-addr 127.0.0.1:8080]
                                          serve the published albums, on this machine alone
 
@@ -54,7 +57,9 @@ func main() {
 	// The first Ctrl-C stops what is being done, as cleanly as it can be
 	// stopped; then Ctrl-C is the system's again, so that a second stops
 	// shoebox at once if winding down takes long (a database another holds).
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM and SIGHUP too: serve runs until stopped, by kill, a service
+	// manager or the terminal's closing, as well as Ctrl-C.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		<-ctx.Done()
 		stop()
@@ -441,6 +446,15 @@ func hidden(rs []rune, bad []bool, i int) bool {
 // address is checked as the system listens on it, not as it is written:
 // "localhost" is whatever it resolves to.
 func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) error {
+	// The address first, so that one refused changes nothing: not the
+	// database's schema, not media/.
+	tcp, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		return err
+	}
+	if !tcp.IP.IsLoopback() {
+		return fmt.Errorf("%s is not a loopback address: Shoebox serves this machine alone until it has accounts", addr)
+	}
 	st, dir, err := openStore(ctx, data, false)
 	if err != nil {
 		return err
@@ -456,15 +470,8 @@ func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	// Resolved, checked, and then listened on, as resolved: never bound,
-	// even for a moment, to an address that is not loopback.
-	tcp, err := net.ResolveTCPAddr("tcp", addr)
-	if err != nil {
-		return err
-	}
-	if !tcp.IP.IsLoopback() {
-		return fmt.Errorf("%s is not a loopback address: Shoebox serves this machine alone until it has accounts", addr)
-	}
+	// Listened on as resolved and checked: never bound, even for a moment,
+	// to an address that is not loopback.
 	ln, err := net.ListenTCP("tcp", tcp)
 	if err != nil {
 		return err

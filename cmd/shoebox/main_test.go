@@ -523,7 +523,21 @@ func TestServeOnLoopbackAlone(t *testing.T) {
 			t.Errorf("%s: %v", addr, err)
 		}
 	}
-	if _, _, err := shoebox(t, "serve", "-data", filepath.Join(t.TempDir(), "none")); err == nil || !strings.Contains(err.Error(), "no Shoebox in") {
+	// Refused, it changed nothing: not media/, which it would have made.
+	if err := os.RemoveAll(filepath.Join(data, "media")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := shoebox(t, "serve", "-data", data, "-addr", "0.0.0.0:0"); err == nil {
+		t.Fatal("served")
+	}
+	if _, err := os.Stat(filepath.Join(data, "media")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("media/ made: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var out, errs bytes.Buffer
+	err := run(ctx, []string{"serve", "-data", filepath.Join(t.TempDir(), "none"), "-addr", "127.0.0.1:0"}, &out, &errs)
+	if err == nil || !strings.Contains(err.Error(), "no Shoebox in") {
 		t.Errorf("no data: %v", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"image"
@@ -501,6 +502,11 @@ func TestHostsOfThisMachine(t *testing.T) {
 		"127.1.2.3":              200,
 		"[::1]:8080":             200,
 		"[::1]":                  200,
+		"localhost.":             200,
+		"localhost.:8080":        200,
+		"shoebox.localhost:8080": 200,
+		"evillocalhost":          421,
+		"localhost..evil":        421,
 	} {
 		req, _ := http.NewRequest("GET", f.srv.URL+"/", nil)
 		req.Host = host
@@ -702,5 +708,72 @@ func TestManifestServedSize(t *testing.T) {
 	}
 	if strings.Contains(body, "4000") {
 		t.Errorf("its own size given:\n%s", body)
+	}
+}
+
+// Stopping: a request then is refused, with the headers every response
+// carries.
+func TestStoppingRefuses(t *testing.T) {
+	h := &handlers{next: http.NotFoundHandler()}
+	h.stop()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Content-Security-Policy") != ContentSecurityPolicy ||
+		rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("%d %v", rec.Code, rec.Header())
+	}
+}
+
+// failing is a listener whose Accept fails, once told to, as a listener can
+// of itself.
+type failing struct {
+	net.Listener
+	fail chan struct{}
+}
+
+func (f *failing) Accept() (net.Conn, error) {
+	type got struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan got, 1)
+	go func() { c, err := f.Listener.Accept(); ch <- got{c, err} }()
+	select {
+	case g := <-ch:
+		return g.c, g.err
+	case <-f.fail:
+		return nil, errors.New("the listener failed")
+	}
+}
+
+// The listener failing of itself, a request under way that would run for
+// ever: Run closes its connection, so that the request ends, and returns.
+func TestRunWhenTheListenerFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &failing{Listener: ln, fail: make(chan struct{})}
+	started := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done() // until its connection is closed
+	})}
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), srv, f) }()
+	go http.Get("http://" + ln.Addr().String() + "/")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never began")
+	}
+	close(f.fail)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "the listener failed") {
+			t.Errorf("%v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
 	}
 }

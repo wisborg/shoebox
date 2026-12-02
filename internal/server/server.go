@@ -136,13 +136,17 @@ func loopback(next http.Handler) http.Handler {
 }
 
 // LoopbackHost reports whether host, a request's Host (with or without its
-// port), names this machine: "localhost", or a loopback address.
+// port), names this machine: "localhost" or a name under it (which browsers
+// resolve to loopback themselves, never asking a resolver), with its final
+// dot or without, or a loopback address. No other site's page can be made
+// to send one of these for itself.
 func LoopbackHost(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	if strings.EqualFold(host, "localhost") {
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
@@ -154,15 +158,20 @@ func LoopbackHost(host string) bool {
 // no other origin's taking Shoebox's window or resources.
 func headers(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("Content-Security-Policy", ContentSecurityPolicy)
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
-		h.Set("Cross-Origin-Opener-Policy", "same-origin")
-		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		setHeaders(w.Header())
 		next.ServeHTTP(w, r)
 	})
+}
+
+// setHeaders sets headers' headers on h: for a response made outside the
+// handler they wrap (Run's, as it stops).
+func setHeaders(h http.Header) {
+	h.Set("Content-Security-Policy", ContentSecurityPolicy)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 }
 
 // photoView is a photo as a page shows it.
@@ -215,7 +224,10 @@ func renditions(p store.Shown) []store.Size {
 // manifest give, not the photo's own. Its shape is the photo's, but not its
 // pixels, which can say what camera took it (CLAUDE.md: what a photo was
 // taken with is not given away, not in page source); and nothing larger is
-// served anyway.
+// served anyway. A photo that fits the ladder's largest square has a
+// rendition at its own size, whose pixels give its size away whatever a page
+// says: decided so, rather than serve it smaller than it is (docs/plan.md,
+// The media pipeline, step 5).
 func served(p store.Shown) store.Size {
 	if len(p.Renditions) == 0 {
 		return store.Size{Width: 1, Height: 1} // none is recorded without one
@@ -552,6 +564,9 @@ func (s *Server) media(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "image/jpeg")
+	// Cached for good, as public images are (docs/plan.md, Access): an album
+	// unpublished is no longer served, but what a browser has kept of it, it
+	// keeps (album -unpublish says so).
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	http.ServeContent(w, r, "", time.Time{}, f)
 }
@@ -585,6 +600,10 @@ func Run(ctx context.Context, srv *http.Server, ln net.Listener) error {
 	go func() { done <- srv.Serve(ln) }()
 	select {
 	case err := <-done:
+		// The listener failed of itself: its connections are closed too, as
+		// a handler writing to one no one reads from would hold stop for
+		// ever (there is no write timeout).
+		srv.Close()
 		h.stop()
 		return err
 	case <-ctx.Done():
@@ -620,6 +639,7 @@ func (h *handlers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	if h.stopped {
 		h.mu.Unlock()
+		setHeaders(w.Header())
 		http.Error(w, "Shoebox is stopping.", http.StatusServiceUnavailable)
 		return
 	}

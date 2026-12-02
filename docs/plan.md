@@ -283,7 +283,12 @@ For each photo:
    side that long, so that a tall photo's are no larger, and cost no more to make, than a wide
    one's: a screen of 3840 shows no more of it), with a high-quality Lanczos filter we
    write, and a light post-resize sharpen. Every rendition is a newly encoded image, so it
-   carries no metadata by construction.
+   carries no metadata by construction. A photo that fits the largest square has one more,
+   at its own size, so it is never shown smaller than it is: its pixel size is then given
+   away, by that rendition's own pixels as by the pages that name it, and with it a hint of
+   the camera. *(Decided 2026-12-03, with the user: served at its own size rather than only
+   at the ladder's sizes below it, which would show a 1024 × 768 photo at 640 at most.)* A
+   photo larger than that is given as its largest rendition's size, never its own.
 6. **Make the full-size file by stripping, not re-encoding**, where the photo's profile is
    kept (step 4) and the profile its renditions carry describes its values as they are stored
    (`AsStored`): a curve of no known form is served as sRGB's, and a grey photo's curve as
@@ -820,6 +825,7 @@ parallel import, duplicates, albums within albums, site themes.*
 | scale | a handful of users; a few albums of ~100 photos first, a collection of 125,000+ eventually | [A collection that starts in 1999](#a-collection-that-starts-in-1999) |
 | sources | topic folders and Apple Photos, mostly JPEG and HEIC | [HEIC, and Apple Photos](#heic-and-apple-photos) |
 | albums within albums | one kind of album, holding photos, albums or both; access inherited by default | [Albums within albums](#albums-within-albums) |
+| a small photo's size | served at its own size, which gives its pixel size away, rather than only below it | [The media pipeline](#the-media-pipeline) |
 
 Still to be settled by measurement rather than preference: the SQLite driver (phase 2), whether
 `tsgo` replaces the `typescript` package (phase 0), whether HEIC needs the Swift helper
