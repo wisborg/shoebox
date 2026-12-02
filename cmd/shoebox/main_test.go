@@ -229,11 +229,14 @@ func TestProgressIsPrintable(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(folder, "Caf\u00e9.txt"), []byte("notes"), 0o600)
 	os.WriteFile(filepath.Join(folder, joins), []byte("notes"), 0o600)
+	screenshot := "Screenshot 2026-11-30 at 10.00.00\u202fAM.txt"
+	os.WriteFile(filepath.Join(folder, screenshot), []byte("notes"), 0o600)
 	_, progress, err := shoebox(t, "import", "-data", data, folder)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") || !strings.Contains(progress, "\U0001F469\\u200d\U0001F469") {
+	if strings.ContainsAny(progress, "\x1b\x07\r\u202e") || !strings.Contains(progress, `x\x1b]0;owned\a\r\u202eDONE.txt`) || !strings.Contains(progress, "Caf\u00e9.txt") || !strings.Contains(progress, "\U0001F469\\u200d\U0001F469") ||
+		!regexp.MustCompile(`(?m)^\d+/\d+  `+regexp.QuoteMeta(screenshot)+`  `).MatchString(progress) {
 		t.Errorf("progress: %q", progress)
 	}
 }
@@ -363,7 +366,9 @@ func TestPrintable(t *testing.T) {
 		{"\u2800.jpg", `"\u2800.jpg"`},
 		{"a\u00a0b.jpg", "a\u00a0b.jpg"}, // the no-break spaces, shown as they are
 		{"Screenshot 2026-11-30 at 10.00.00\u202fAM.png", "Screenshot 2026-11-30 at 10.00.00\u202fAM.png"},
-		{"a\u2009b.jpg", `"a\u2009b.jpg"`}, // other spaces that are not U+0020
+		{"a\u2009b.jpg", `"a\u2009b.jpg"`},                  // other spaces that are not U+0020
+		{"a\u2007b.jpg", `"a\u2007b.jpg"`},                  // a no-break space, but not one of the two
+		{"x\u200b\u202fAM.png", "\"x\\u200b\u202fAM.png\""}, // quoted for another: still as it is
 		{"a\u3000b.jpg", `"a\u3000b.jpg"`},
 		{"a b.jpg", "a b.jpg"},
 		{"a\x1b[2Jb\r", `"a\x1b[2Jb\r"`},
@@ -375,7 +380,7 @@ func TestPrintable(t *testing.T) {
 		{`say "hi".jpg`, `"say \"hi\".jpg"`},
 	} {
 		if got := printable(c.in); got != c.want {
-			t.Errorf("printable(%q) = %s, want %s", c.in, got, c.want)
+			t.Errorf("printable(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }

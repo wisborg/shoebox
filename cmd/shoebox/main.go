@@ -326,10 +326,13 @@ func report(w io.Writer, sum importer.Summary, data, goos string) {
 // escaped -- with each character it would act on or show as nothing
 // (hidden) written as Go writes it (\x1b, \r, \n, \u200b), and each byte
 // that is not UTF-8 as \x and its value. So a file's name cannot move the
-// cursor, retitle the window, pass for other lines, or look like
-// another's: a name written as it is holds no quote mark, so one quoted is
-// known for one, and in it, a backslash is a backslash only if doubled.
-// (A Windows path, with its backslashes, is shown as it is.)
+// cursor, retitle the window, pass for other lines, or look like another's
+// but as hidden says it may: a name written as it is holds no quote mark,
+// so one quoted is known for one, and in it, a backslash is a backslash only
+// if doubled. (A Windows path, with its backslashes, is shown as it is.)
+// All this on a terminal that reads UTF-8: one that reads 8-bit control
+// codes (xterm in a Latin-1 locale) can take bytes of a character written
+// as it is for one of them.
 func printable(s string) string {
 	rs, bad := decode(s)
 	quote := strings.ContainsRune(s, '"')
@@ -382,8 +385,8 @@ func decode(s string) (rs []rune, bad []bool) {
 // (Cf: U+200B, the joiners, the marks that turn the direction of text),
 // those Unicode says to show as nothing (Other_Default_Ignorable_Code_Point:
 // the Hangul fillers, U+034F), variation selectors, the tags, U+2800, the
-// braille pattern of no dots, and every space but U+0020 and the two
-// no-break spaces (U+3000, U+2009...), which shows as one.
+// braille pattern of no dots, and every space but U+0020, U+00A0 and
+// U+202F (U+2009, U+3000...), which shows as one.
 //
 // Wherever it is, even where it draws something with what is beside it --
 // a joiner in an emoji of several or a Persian or Sinhala word, a variation
@@ -402,11 +405,17 @@ func decode(s string) (rs []rune, bad []bool) {
 // library has not either, and quoting every accent kept apart would quote
 // every name in a script that keeps them so.
 //
-// Nor the no-break spaces, U+00A0 and U+202F, from a space: they are shown
-// as they are, as macOS puts U+202F before the AM or PM of every
-// screenshot's name, and quoting each of those was the price of telling
-// "IMG 1.jpg" from "IMG\u202f1.jpg", which a folder seldom holds both of
-// (decided with the user, 2026-12-02).
+// Nor U+00A0 and U+202F, the no-break spaces macOS and editors put in
+// names, from a space: they are shown as they are, as macOS puts U+202F
+// before the AM or PM of every screenshot's name, and quoting each of
+// those was the price of telling "IMG 1.jpg" from "IMG\u202f1.jpg", which
+// a folder seldom holds both of (decided with the user, 2026-12-02). Other
+// spaces that do not break, as U+2007, are escaped as any other.
+//
+// Nor names whose letters run right to left, shown in a terminal that
+// orders them so: their letters move the digits and spaces beside them, so
+// that two names in another order can show alike. Telling that takes the
+// bidirectional algorithm, which the standard library has not either.
 func hidden(rs []rune, bad []bool, i int) bool {
 	r := rs[i]
 	return bad[i] || unicode.IsControl(r) || r == '\u2800' || r != ' ' && r != '\u00a0' && r != '\u202f' && unicode.Is(unicode.Zs, r) ||
