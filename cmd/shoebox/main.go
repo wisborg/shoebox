@@ -382,8 +382,8 @@ func decode(s string) (rs []rune, bad []bool) {
 // (Cf: U+200B, the joiners, the marks that turn the direction of text),
 // those Unicode says to show as nothing (Other_Default_Ignorable_Code_Point:
 // the Hangul fillers, U+034F), variation selectors, the tags, U+2800, the
-// braille pattern of no dots, and every space but U+0020 (U+00A0, U+3000...),
-// which shows as one.
+// braille pattern of no dots, and every space but U+0020 and the two
+// no-break spaces (U+3000, U+2009...), which shows as one.
 //
 // Wherever it is, even where it draws something with what is beside it --
 // a joiner in an emoji of several or a Persian or Sinhala word, a variation
@@ -401,9 +401,15 @@ func decode(s string) (rs []rune, bad []bool) {
 // telling them apart takes Unicode's normalisation, which the standard
 // library has not either, and quoting every accent kept apart would quote
 // every name in a script that keeps them so.
+//
+// Nor the no-break spaces, U+00A0 and U+202F, from a space: they are shown
+// as they are, as macOS puts U+202F before the AM or PM of every
+// screenshot's name, and quoting each of those was the price of telling
+// "IMG 1.jpg" from "IMG\u202f1.jpg", which a folder seldom holds both of
+// (decided with the user, 2026-12-02).
 func hidden(rs []rune, bad []bool, i int) bool {
 	r := rs[i]
-	return bad[i] || unicode.IsControl(r) || r == '\u2800' || r != ' ' && unicode.Is(unicode.Zs, r) ||
+	return bad[i] || unicode.IsControl(r) || r == '\u2800' || r != ' ' && r != '\u00a0' && r != '\u202f' && unicode.Is(unicode.Zs, r) ||
 		unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 

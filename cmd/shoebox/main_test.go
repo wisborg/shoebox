@@ -361,7 +361,9 @@ func TestPrintable(t *testing.T) {
 		{"a\u2028b", `"a\u2028b"`},
 		{"IMG_\u31641.jpg", `"IMG_\u31641.jpg"`},
 		{"\u2800.jpg", `"\u2800.jpg"`},
-		{"a\u00a0b.jpg", `"a\u00a0b.jpg"`}, // spaces that are not U+0020
+		{"a\u00a0b.jpg", "a\u00a0b.jpg"}, // the no-break spaces, shown as they are
+		{"Screenshot 2026-11-30 at 10.00.00\u202fAM.png", "Screenshot 2026-11-30 at 10.00.00\u202fAM.png"},
+		{"a\u2009b.jpg", `"a\u2009b.jpg"`}, // other spaces that are not U+0020
 		{"a\u3000b.jpg", `"a\u3000b.jpg"`},
 		{"a b.jpg", "a b.jpg"},
 		{"a\x1b[2Jb\r", `"a\x1b[2Jb\r"`},
