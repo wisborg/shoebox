@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -523,20 +524,46 @@ func TestServeOnLoopbackAlone(t *testing.T) {
 			t.Errorf("%s: %v", addr, err)
 		}
 	}
-	// Refused, it changed nothing: not media/, which it would have made.
+	// Refused, it changed nothing: not media/, which it would have made,
+	// nor the database. With a deadline, as above.
 	if err := os.RemoveAll(filepath.Join(data, "media")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := shoebox(t, "serve", "-data", data, "-addr", "0.0.0.0:0"); err == nil {
-		t.Fatal("served")
+	db, err := os.ReadFile(filepath.Join(data, "shoebox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, cancelRefused := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelRefused()
+	var rout, rerrs bytes.Buffer
+	if err := run(refused, []string{"serve", "-data", data, "-addr", "0.0.0.0:0"}, &rout, &rerrs); err == nil || !strings.Contains(err.Error(), "not a loopback address") {
+		t.Fatalf("refused: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(data, "media")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("media/ made: %v", err)
 	}
+	if again, err := os.ReadFile(filepath.Join(data, "shoebox.db")); err != nil || !bytes.Equal(again, db) {
+		t.Errorf("the database changed: %v", err)
+	}
+	// Its port taken by another: nothing changed either.
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	if err := run(refused, []string{"serve", "-data", data, "-addr", taken.Addr().String()}, &rout, &rerrs); err == nil {
+		t.Fatal("served on a port taken")
+	}
+	if _, err := os.Stat(filepath.Join(data, "media")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("port taken: media/ made: %v", err)
+	}
+	if again, err := os.ReadFile(filepath.Join(data, "shoebox.db")); err != nil || !bytes.Equal(again, db) {
+		t.Errorf("port taken: the database changed: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	var out, errs bytes.Buffer
-	err := run(ctx, []string{"serve", "-data", filepath.Join(t.TempDir(), "none"), "-addr", "127.0.0.1:0"}, &out, &errs)
+	err = run(ctx, []string{"serve", "-data", filepath.Join(t.TempDir(), "none"), "-addr", "127.0.0.1:0"}, &out, &errs)
 	if err == nil || !strings.Contains(err.Error(), "no Shoebox in") {
 		t.Errorf("no data: %v", err)
 	}

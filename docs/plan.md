@@ -432,7 +432,7 @@ I was" are different questions:
 | `camera` | make, model, lens, focal length, aperture, shutter, ISO | hidden |
 | `time` | date and time taken | hidden |
 | `location` | coordinates, altitude, direction, place names | hidden; the most sensitive |
-| `technical` | dimensions, colour profile, file size | hidden |
+| `technical` | dimensions, colour profile, file size | hidden; but a photo that fits 3840 is served at its own size, which shows it (step 5) |
 
 Each grant on an album says which classes its holders see. Location can be granted
 **approximate** (rounded to a few kilometres, or named only to the town) or **precise**. Every

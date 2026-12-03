@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -74,5 +75,37 @@ func TestDataThroughALink(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "home", "data")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("made beside the link: %v", err)
+	}
+}
+
+// A stopping signal ends what shoebox does; a second SIGTERM, as a closing
+// terminal's shell sends after the terminal's, is let pass rather than cut
+// the stop short; and one ignored as shoebox began (nohup's SIGHUP) stays
+// ignored.
+func TestWatch(t *testing.T) {
+	ctx, stop := watch(t.Context())
+	syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("not stopped by SIGTERM")
+	}
+	time.Sleep(50 * time.Millisecond)          // what follows the first done
+	syscall.Kill(os.Getpid(), syscall.SIGTERM) // were it not caught, this test would end here
+	time.Sleep(100 * time.Millisecond)
+	stop()
+
+	signal.Ignore(syscall.SIGHUP)
+	defer signal.Reset(syscall.SIGHUP)
+	ctx, stop = watch(t.Context())
+	defer stop()
+	syscall.Kill(os.Getpid(), syscall.SIGHUP)
+	select {
+	case <-ctx.Done():
+		t.Error("an ignored SIGHUP was taken")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if !signal.Ignored(syscall.SIGHUP) {
+		t.Error("SIGHUP no longer ignored")
 	}
 }

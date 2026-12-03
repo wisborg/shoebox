@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -54,19 +55,60 @@ photo's files.
 `
 
 func main() {
-	// The first Ctrl-C stops what is being done, as cleanly as it can be
-	// stopped; then Ctrl-C is the system's again, so that a second stops
-	// shoebox at once if winding down takes long (a database another holds).
-	// SIGTERM and SIGHUP too: serve runs until stopped, by kill, a service
-	// manager or the terminal's closing, as well as Ctrl-C.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		<-ctx.Done()
-		stop()
-	}()
+	ctx, stop := watch(context.Background())
 	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(exit(os.Stderr, err))
+}
+
+// stopping are the signals that stop shoebox as cleanly as it can be
+// stopped: Ctrl-C, and SIGTERM and SIGHUP, as kill, a service manager or a
+// closing terminal sends them -- serve runs until it is stopped.
+var stopping = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
+
+// watch is parent, done on the first of stopping, and what stops watching.
+// A signal ignored as shoebox began is left ignored: nohup ignores SIGHUP
+// so that a closing terminal does not stop what it runs, and asking for it
+// would undo that (os/signal: a signal ignored is no longer, once asked
+// for). After the first, Ctrl-C is the system's again, so that a second
+// stops shoebox at once if winding down takes long (a database another
+// holds); but SIGTERM and SIGHUP stay caught, and are let pass, as they
+// come in twos -- a closing terminal's and its shell's -- and the second
+// would cut the clean stop short.
+func watch(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	var asked []os.Signal
+	for _, sig := range stopping {
+		if !signal.Ignored(sig) {
+			asked = append(asked, sig)
+		}
+	}
+	ch := make(chan os.Signal, len(stopping))
+	signal.Notify(ch, asked...)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ch:
+		case <-done:
+			return
+		}
+		cancel()
+		if slices.Contains(asked, os.Interrupt) {
+			signal.Reset(os.Interrupt)
+		}
+		for {
+			select {
+			case <-ch:
+			case <-done:
+				return
+			}
+		}
+	}()
+	return ctx, func() {
+		signal.Stop(ch)
+		close(done)
+		cancel()
+	}
 }
 
 // exit says what is wrong, if anything, and returns the status shoebox
@@ -446,8 +488,10 @@ func hidden(rs []rune, bad []bool, i int) bool {
 // address is checked as the system listens on it, not as it is written:
 // "localhost" is whatever it resolves to.
 func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) error {
-	// The address first, so that one refused changes nothing: not the
-	// database's schema, not media/.
+	// The address first, and listened on, so that one refused, or taken by
+	// another, changes nothing: not the database's schema, not media/.
+	// Listened on as resolved and checked: never bound, even for a moment,
+	// to an address that is not loopback.
 	tcp, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
 		return err
@@ -455,6 +499,11 @@ func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) 
 	if !tcp.IP.IsLoopback() {
 		return fmt.Errorf("%s is not a loopback address: Shoebox serves this machine alone until it has accounts", addr)
 	}
+	ln, err := net.ListenTCP("tcp", tcp)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
 	st, dir, err := openStore(ctx, data, false)
 	if err != nil {
 		return err
@@ -467,12 +516,6 @@ func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) 
 	defer lib.Close()
 	logger := log.New(stderr, "shoebox: ", log.LstdFlags)
 	srv, err := server.New(st, lib, logger)
-	if err != nil {
-		return err
-	}
-	// Listened on as resolved and checked: never bound, even for a moment,
-	// to an address that is not loopback.
-	ln, err := net.ListenTCP("tcp", tcp)
 	if err != nil {
 		return err
 	}

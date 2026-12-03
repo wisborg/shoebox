@@ -45,7 +45,9 @@ status, so **never append your own `echo "$?"`**.
   view, describe or copy them, or print anything read from them (dimensions and pass/fail
   are fine; times, places, devices and captions are not).
 - Where, when and with what a photo was taken is personal data. Nothing Shoebox serves gives
-  any of it away by accident: not in image bytes, file names, URLs or page source.
+  any of it away by accident: not in image bytes, file names, URLs or page source. (A photo
+  that fits 3840 pixels is served at its own size, which gives its pixel size away: decided
+  with the user, docs/plan.md, the media pipeline's step 5.)
 
 ## Dependencies
 

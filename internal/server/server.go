@@ -5,9 +5,12 @@
 // are accounts and the hardening phase 5 asks for.
 //
 // Every page is complete without script: the slideshow's markup is the
-// album's photos, which Clack takes over. Every response carries a strict
-// Content-Security-Policy -- Clack's own test page's -- so that no script,
-// style or image comes from anywhere but Shoebox, and nothing inline runs.
+// album's photos, which Clack takes over. Every response Shoebox makes
+// carries a strict Content-Security-Policy -- Clack's own test page's -- so
+// that no script, style or image comes from anywhere but Shoebox, and
+// nothing inline runs. (Not those net/http makes itself, before any handler,
+// of a request it cannot read: 400, 431, 501, plain text, which no browser
+// runs anything of.)
 package server
 
 import (
@@ -136,17 +139,17 @@ func loopback(next http.Handler) http.Handler {
 }
 
 // LoopbackHost reports whether host, a request's Host (with or without its
-// port), names this machine: "localhost" or a name under it (which browsers
-// resolve to loopback themselves, never asking a resolver), with its final
-// dot or without, or a loopback address. No other site's page can be made
-// to send one of these for itself.
+// port), names this machine: "localhost", with its final dot or without, or
+// a loopback address. Not the names under localhost (shoebox.localhost):
+// some browsers resolve those to loopback themselves, but Safari asks the
+// system's resolver, which a hostile network's could answer, and so a page
+// of theirs be named for this machine.
 func LoopbackHost(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	name := strings.ToLower(strings.TrimSuffix(host, "."))
-	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)

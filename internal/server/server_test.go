@@ -504,7 +504,7 @@ func TestHostsOfThisMachine(t *testing.T) {
 		"[::1]":                  200,
 		"localhost.":             200,
 		"localhost.:8080":        200,
-		"shoebox.localhost:8080": 200,
+		"shoebox.localhost:8080": 421, // which Safari asks a resolver for
 		"evillocalhost":          421,
 		"localhost..evil":        421,
 	} {
@@ -742,6 +742,12 @@ func (f *failing) Accept() (net.Conn, error) {
 	case g := <-ch:
 		return g.c, g.err
 	case <-f.fail:
+		// One accepted after, nobody's: closed.
+		go func() {
+			if g := <-ch; g.c != nil {
+				g.c.Close()
+			}
+		}()
 		return nil, errors.New("the listener failed")
 	}
 }
