@@ -8,9 +8,9 @@
 // album's photos, which Clack takes over. Every response Shoebox makes
 // carries a strict Content-Security-Policy -- Clack's own test page's -- so
 // that no script, style or image comes from anywhere but Shoebox, and
-// nothing inline runs. (Not those net/http makes itself, before any handler,
-// of a request it cannot read: 400, 431, 501, plain text, which no browser
-// runs anything of.)
+// nothing inline runs. (Not those net/http makes itself, before any handler
+// runs, of a request it will not take -- 400, 417, 431, 501, 505 among them
+// -- plain text, which no browser runs anything of.)
 package server
 
 import (
@@ -149,7 +149,8 @@ func LoopbackHost(host string) bool {
 		host = h
 	}
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+	// ASCII's letter case alone: EqualFold would take "localhoſt" for it.
+	if strings.ToLower(strings.TrimSuffix(host, ".")) == "localhost" {
 		return true
 	}
 	ip := net.ParseIP(host)

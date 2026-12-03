@@ -506,6 +506,7 @@ func TestHostsOfThisMachine(t *testing.T) {
 		"localhost.:8080":        200,
 		"shoebox.localhost:8080": 421, // which Safari asks a resolver for
 		"evillocalhost":          421,
+		"localho\u017ft:8080":    421, // a long s, which Unicode folds to s
 		"localhost..evil":        421,
 	} {
 		req, _ := http.NewRequest("GET", f.srv.URL+"/", nil)
@@ -781,5 +782,18 @@ func TestRunWhenTheListenerFails(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return")
+	}
+}
+
+// The names of this machine, by bytes as they arrive (a client would make
+// a name of letters past ASCII punycode before sending it).
+func TestLoopbackHost(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost": true, "LocalHost:80": true, "localhost.": true, "[::1]": true, "127.0.0.1:1": true,
+		"localho\u017ft": false, "localho\u017ft:8080": false, "evil.example": false, ".localhost": false,
+	} {
+		if got := LoopbackHost(host); got != want {
+			t.Errorf("LoopbackHost(%q) = %v", host, got)
+		}
 	}
 }

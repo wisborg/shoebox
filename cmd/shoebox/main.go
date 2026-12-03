@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -66,15 +67,20 @@ func main() {
 // closing terminal sends them -- serve runs until it is stopped.
 var stopping = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
-// watch is parent, done on the first of stopping, and what stops watching.
+// watch is parent, done on the first of stopping, and what stops watching
+// (which may be called more than once).
+//
 // A signal ignored as shoebox began is left ignored: nohup ignores SIGHUP
 // so that a closing terminal does not stop what it runs, and asking for it
 // would undo that (os/signal: a signal ignored is no longer, once asked
-// for). After the first, Ctrl-C is the system's again, so that a second
-// stops shoebox at once if winding down takes long (a database another
-// holds); but SIGTERM and SIGHUP stay caught, and are let pass, as they
-// come in twos -- a closing terminal's and its shell's -- and the second
-// would cut the clean stop short.
+// for). So too SIGINT; not SIGTERM, which the Go runtime catches whatever
+// shoebox began with, so that it is never found ignored.
+//
+// After the first, Ctrl-C and SIGTERM are the system's again, so that a
+// second stops shoebox at once if winding down takes long (a database
+// another holds); but SIGHUP stays caught, and is let pass, as it comes in
+// twos -- a closing terminal's and its shell's -- and the second would cut
+// the clean stop short.
 func watch(parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	var asked []os.Signal
@@ -82,6 +88,10 @@ func watch(parent context.Context) (context.Context, func()) {
 		if !signal.Ignored(sig) {
 			asked = append(asked, sig)
 		}
+	}
+	if len(asked) == 0 {
+		// Notify of none would be of every signal.
+		return ctx, cancel
 	}
 	ch := make(chan os.Signal, len(stopping))
 	signal.Notify(ch, asked...)
@@ -93,8 +103,10 @@ func watch(parent context.Context) (context.Context, func()) {
 			return
 		}
 		cancel()
-		if slices.Contains(asked, os.Interrupt) {
-			signal.Reset(os.Interrupt)
+		for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+			if slices.Contains(asked, sig) {
+				signal.Reset(sig)
+			}
 		}
 		for {
 			select {
@@ -104,10 +116,13 @@ func watch(parent context.Context) (context.Context, func()) {
 			}
 		}
 	}()
+	var once sync.Once
 	return ctx, func() {
-		signal.Stop(ch)
-		close(done)
-		cancel()
+		once.Do(func() {
+			signal.Stop(ch)
+			close(done)
+			cancel()
+		})
 	}
 }
 
@@ -242,11 +257,7 @@ func parse(fs *flag.FlagSet, args []string, n int) error {
 // library to be opened in it: as the database's is, so that the two are
 // one place however -data is written.
 func openStore(ctx context.Context, dir string, create bool) (*store.Store, string, error) {
-	if dir == "" {
-		// Else, filepath.Join's, the current directory.
-		return nil, "", errors.New("-data names no directory")
-	}
-	dir, err := realpath.Of(dir)
+	dir, err := dataDir(dir, create)
 	if err != nil {
 		return nil, "", err
 	}
@@ -256,11 +267,29 @@ func openStore(ctx context.Context, dir string, create bool) (*store.Store, stri
 		if err := fsync.MkdirAll(dir, 0o700); err != nil {
 			return nil, "", err
 		}
-	} else if _, err := os.Stat(filepath.Join(dir, "shoebox.db")); err != nil {
-		return nil, "", fmt.Errorf("no Shoebox in %s (import a folder into it first): %w", dir, err)
 	}
 	st, err := store.Open(ctx, filepath.Join(dir, "shoebox.db"))
 	return st, dir, err
+}
+
+// dataDir is the data directory dir as the system resolves it, if it names
+// one (realpath); and, unless create, if a Shoebox is there. It reads, and
+// changes nothing.
+func dataDir(dir string, create bool) (string, error) {
+	if dir == "" {
+		// Else, filepath.Join's, the current directory.
+		return "", errors.New("-data names no directory")
+	}
+	dir, err := realpath.Of(dir)
+	if err != nil {
+		return "", err
+	}
+	if !create {
+		if _, err := os.Stat(filepath.Join(dir, "shoebox.db")); err != nil {
+			return "", fmt.Errorf("no Shoebox in %s (import a folder into it first): %w", dir, err)
+		}
+	}
+	return dir, nil
 }
 
 func runImport(ctx context.Context, data, folder string, stdout, stderr io.Writer) error {
@@ -488,10 +517,11 @@ func hidden(rs []rune, bad []bool, i int) bool {
 // address is checked as the system listens on it, not as it is written:
 // "localhost" is whatever it resolves to.
 func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) error {
-	// The address first, and listened on, so that one refused, or taken by
-	// another, changes nothing: not the database's schema, not media/.
-	// Listened on as resolved and checked: never bound, even for a moment,
-	// to an address that is not loopback.
+	// The address and the data directory first, each looked at, and the
+	// address listened on, so that one refused, or taken by another, changes
+	// nothing: not the database's schema, not media/. Listened on as resolved
+	// and checked: never bound, even for a moment, to an address that is not
+	// loopback.
 	tcp, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
 		return err
@@ -499,12 +529,16 @@ func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) 
 	if !tcp.IP.IsLoopback() {
 		return fmt.Errorf("%s is not a loopback address: Shoebox serves this machine alone until it has accounts", addr)
 	}
+	dir, err := dataDir(data, false)
+	if err != nil {
+		return err
+	}
 	ln, err := net.ListenTCP("tcp", tcp)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
-	st, dir, err := openStore(ctx, data, false)
+	st, err := store.Open(ctx, filepath.Join(dir, "shoebox.db"))
 	if err != nil {
 		return err
 	}

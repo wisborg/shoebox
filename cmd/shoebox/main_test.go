@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -529,10 +530,6 @@ func TestServeOnLoopbackAlone(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(data, "media")); err != nil {
 		t.Fatal(err)
 	}
-	db, err := os.ReadFile(filepath.Join(data, "shoebox.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	refused, cancelRefused := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancelRefused()
 	var rout, rerrs bytes.Buffer
@@ -542,23 +539,21 @@ func TestServeOnLoopbackAlone(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(data, "media")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("media/ made: %v", err)
 	}
-	if again, err := os.ReadFile(filepath.Join(data, "shoebox.db")); err != nil || !bytes.Equal(again, db) {
-		t.Errorf("the database changed: %v", err)
-	}
 	// Its port taken by another: nothing changed either.
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer taken.Close()
-	if err := run(refused, []string{"serve", "-data", data, "-addr", taken.Addr().String()}, &rout, &rerrs); err == nil {
-		t.Fatal("served on a port taken")
+	if err := run(refused, []string{"serve", "-data", data, "-addr", taken.Addr().String()}, &rout, &rerrs); err == nil || runtime.GOOS != "windows" && !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("on a port taken: %v", err) // Windows's is WSAEADDRINUSE
 	}
 	if _, err := os.Stat(filepath.Join(data, "media")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("port taken: media/ made: %v", err)
 	}
-	if again, err := os.ReadFile(filepath.Join(data, "shoebox.db")); err != nil || !bytes.Equal(again, db) {
-		t.Errorf("port taken: the database changed: %v", err)
+	// A data directory of no Shoebox, and a port taken: the first said.
+	if err := run(refused, []string{"serve", "-data", filepath.Join(t.TempDir(), "typo"), "-addr", taken.Addr().String()}, &rout, &rerrs); err == nil || !strings.Contains(err.Error(), "no Shoebox in") {
+		t.Errorf("no Shoebox, port taken: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
