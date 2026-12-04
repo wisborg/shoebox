@@ -112,7 +112,7 @@ func TestReplace(t *testing.T) {
 // parse reads the format, joins spans that touch, and refuses what it
 // cannot read.
 func TestParse(t *testing.T) {
-	spans, err := parse("# a comment\n\n0023 ; Emoji # hash\n00A9 ; Extended_Pictographic # c\n00AA..00AB;Extended_Pictographic\n203C ; Extended_Pictographic\n1F000..1F0FF ; Extended_Pictographic\r\n")
+	spans, err := parse("# a comment\n\n0023 ; Emoji # hash\n00A9 ; Extended_Pictographic # c\n00AA..00AB;Extended_Pictographic\n203C ; Extended_Pictographic\n1F000..1F0FF ; Extended_Pictographic\r\n", "Extended_Pictographic")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +122,7 @@ func TestParse(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"0023 ; Emoji\n",
+		"00A9 ; Extended_Pictographic_Not\n", // another property, not this one
 		"00A9 Extended_Pictographic\n",
 		"00A9 ; Extended_Pictographic ; more\n",
 		"A9 ; Extended_Pictographic\n",
@@ -134,21 +135,27 @@ func TestParse(t *testing.T) {
 		"00B0 ; Extended_Pictographic\n00A9 ; Extended_Pictographic\n",
 		"00A9..00B0 ; Extended_Pictographic\n00B0 ; Extended_Pictographic\n",
 	} {
-		if _, err := parse(bad); err == nil {
+		if _, err := parse(bad, "Extended_Pictographic"); err == nil {
 			t.Errorf("parse(%q): no error", bad)
 		}
 	}
 }
 
-// A pictograph text says is text is left, with what follows it; others,
-// and those joined to it, are still emoji.
+// A pictograph text says is text is left, with a selector for text after
+// it; one asked for as an emoji -- by U+FE0F, or by a pictograph joined to
+// it -- is an emoji as any other, as are others joined to one.
 func TestReplaceText(t *testing.T) {
 	m := func(r rune) bool { return r == '\u24c2' }
 	for _, c := range []struct{ in, want string }{
 		{"\u24c2 Metro", "\u24c2 Metro"},
-		{"\u24c2\ufe0f Metro", "\u24c2\ufe0f Metro"},
+		{"\u24c2\ufe0e Metro", "\u24c2\ufe0e Metro"},
+		{"\u24c2\ufe0f Metro", "* Metro"},
+		{"\u24c2\u200d\U0001F525 Metro", "* Metro"},
+		{"\U0001F525\u200d\u24c2 Metro", "* Metro"},
+		{"\u24c2\u200dA", "\u24c2\u200dA"},
+		{"\u24c2\u200d", "\u24c2\u200d"},
+		{"\u24c2\U0001F525", "\u24c2*"}, // side by side, not joined
 		{"\U0001F384 \u24c2", "* \u24c2"},
-		{"\U0001F384\u200d\u24c2", "*"},
 	} {
 		if got := Replace(c.in, '*', m); got != c.want {
 			t.Errorf("Replace(%+q) = %+q, want %+q", c.in, got, c.want)
@@ -172,5 +179,36 @@ func TestPictographs(t *testing.T) {
 	}
 	for range Pictographs() {
 		break
+	}
+}
+
+// What Unicode shows as an emoji by default, and what as text.
+func TestPresentation(t *testing.T) {
+	for _, c := range []struct {
+		r    rune
+		want bool
+	}{
+		{'\u231a', true},      // the first: watch
+		{'\u2319', false},     // before it
+		{'\U0001F18E', true},  // AB
+		{'\U0001F195', true},  // NEW
+		{'\U0001F22F', true},  // squared finger
+		{'\U0001F525', true},  // fire
+		{'\U0001FAF8', true},  // the last: rightwards pushing hand
+		{'\U0001FAF9', false}, // after it
+		{'\u2139', false},     // information
+		{'\u24c2', false},     // circled M
+		{'\u2122', false},     // trade mark
+		{'\U0001F170', false}, // squared A
+		{'\u3297', false},     // circled ideograph congratulation
+		{'\u00a9', false},     // copyright
+		{'A', false},
+	} {
+		if got := Presentation(c.r); got != c.want {
+			t.Errorf("Presentation(U+%04X) = %v, want %v", c.r, got, c.want)
+		}
+	}
+	if _, err := parse("00A9 ; Extended_Pictographic\n", "Emoji_Presentation"); err == nil {
+		t.Error("a file with no Emoji_Presentation: no error")
 	}
 }

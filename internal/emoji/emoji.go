@@ -32,22 +32,28 @@ var data string
 // span is code points lo to hi, both included.
 type span struct{ lo, hi rune }
 
-// pictographic is data's Extended_Pictographic, in order, spans that touch
-// joined. The data is fixed and tested, so a fault in reading it is a
-// fault in the build: it panics.
-var pictographic = sync.OnceValue(func() []span {
-	spans, err := parse(data)
+// pictographic and presentation are data's Extended_Pictographic and
+// Emoji_Presentation, in order, spans that touch joined. The data is fixed
+// and tested, so a fault in reading it is a fault in the build: it panics.
+var (
+	pictographic = sync.OnceValue(func() []span { return mustParse("Extended_Pictographic") })
+	presentation = sync.OnceValue(func() []span { return mustParse("Emoji_Presentation") })
+)
+
+func mustParse(property string) []span {
+	spans, err := parse(data, property)
 	if err != nil {
 		panic("emoji: " + err.Error())
 	}
 	return spans
-})
+}
 
-// parse reads the Extended_Pictographic spans of a file of emoji-data.txt's
-// format: lines of "<code point>[..<code point>] ; <property>", each code
-// point in hex, comments from "#". It refuses a line it cannot read, a span
-// out of order or overlapping the one before, and a file with none.
-func parse(text string) ([]span, error) {
+// parse reads the spans of property in a file of emoji-data.txt's format:
+// lines of "<code point>[..<code point>] ; <property>", each code point in
+// hex, comments from "#". It refuses a line it cannot read, a span of the
+// property out of order or overlapping the one before, and a file with
+// none.
+func parse(text, property string) ([]span, error) {
 	var spans []span
 	for i, line := range strings.Split(text, "\n") {
 		if c := strings.IndexByte(line, '#'); c >= 0 {
@@ -60,7 +66,7 @@ func parse(text string) ([]span, error) {
 		if len(fields) != 2 {
 			return nil, fmt.Errorf("line %d: not <code points> ; <property>", i+1)
 		}
-		if strings.TrimSpace(fields[1]) != "Extended_Pictographic" {
+		if strings.TrimSpace(fields[1]) != property {
 			continue
 		}
 		lo, hi, ok := strings.Cut(strings.TrimSpace(fields[0]), "..")
@@ -82,7 +88,7 @@ func parse(text string) ([]span, error) {
 		}
 	}
 	if len(spans) == 0 {
-		return nil, fmt.Errorf("no Extended_Pictographic")
+		return nil, fmt.Errorf("no %s", property)
 	}
 	return spans, nil
 }
@@ -113,8 +119,15 @@ func Pictographs() iter.Seq[rune] {
 }
 
 // Pictographic reports whether r is Extended_Pictographic.
-func Pictographic(r rune) bool {
-	spans := pictographic()
+func Pictographic(r rune) bool { return in(pictographic(), r) }
+
+// Presentation reports whether r is Emoji_Presentation: shown as an emoji,
+// in colour, unless a selector (U+FE0E) asks for text, where the others are
+// shown as text unless one (U+FE0F) asks for an emoji.
+func Presentation(r rune) bool { return in(presentation(), r) }
+
+// in reports whether r is in spans.
+func in(spans []span, r rune) bool {
 	_, found := slices.BinarySearchFunc(spans, r, func(s span, r rune) int {
 		switch {
 		case s.hi < r:
@@ -129,9 +142,11 @@ func Pictographic(r rune) bool {
 
 // Replace returns s with each emoji in it replaced by with, and all else as
 // it was, bytes not of UTF-8 too. A pictograph for which text reports true
-// is not an emoji here, and is left as it is with what follows it: text is
-// the caller's say of which pictographs it would rather read as the
-// letters they are drawn as (ℹ, Ⓜ), and may be nil. An emoji is one of:
+// is not an emoji here, and is left as it is with the selectors that follow
+// it -- unless an emoji is asked for: U+FE0F follows it, or a joiner and
+// another pictograph, and it begins an emoji as any other. text is the
+// caller's say of which pictographs it would rather read as the letters
+// they are drawn as (ℹ, Ⓜ), and may be nil. An emoji is one of:
 //
 //   - a pictographic code point (Pictographic) that is not text, with the presentation
 //     selectors (U+FE0E, U+FE0F), skin tones (U+1F3FB-1F3FF) and tags
@@ -175,7 +190,9 @@ func length(s string, text func(rune) bool) int {
 			return len(s) - len(rest) + len("\u20e3")
 		}
 		return 0
-	case !Pictographic(r) || text != nil && text(r):
+	case !Pictographic(r):
+		return 0
+	case text != nil && text(r) && !emojiAsked(s[n:]):
 		return 0
 	}
 	n += modifiers(s[n:])
@@ -188,6 +205,16 @@ func length(s string, text func(rune) bool) int {
 		n += modifiers(s[n:])
 	}
 	return n
+}
+
+// emojiAsked reports whether s, what follows a pictograph, asks for it to be
+// an emoji: begins with U+FE0F, or with a joiner and a pictograph.
+func emojiAsked(s string) bool {
+	if strings.HasPrefix(s, "\ufe0f") {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(strings.TrimPrefix(s, joiner))
+	return strings.HasPrefix(s, joiner) && Pictographic(r)
 }
 
 // regional reports whether r is a regional indicator, a letter of a flag.

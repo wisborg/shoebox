@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"golang.org/x/text/collate"
-	"golang.org/x/text/language"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +14,9 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 func open(t *testing.T) (*Store, string) {
@@ -734,37 +735,45 @@ func TestAlbumsByTitleEmojiSequences(t *testing.T) {
 	}
 }
 
-// Pictographs the collation's tables already rank with letters, digits or
-// ideographs stay there, with their presentation selector too; others,
-// symbols to the tables or unknown to them, are emoji.
+// Pictographs shown as text and drawn as Latin letters stay with their
+// letters; others are emoji: those shown as emoji by default (\U0001F195, \U0001F18E,
+// \U0001F22F), those drawn as ideographs (\u3297), symbols to the tables or unknown to
+// them, and one asked for as an emoji by its selector.
 func TestAlbumsByTitleLetterlike(t *testing.T) {
 	in := []string{"\u2139 Info", "Info", "\u24c2 Metro", "\u24c3 North", "Metro", "\U0001F384 Zoo", "\u2122 Brand",
-		"\U0001F170 Team", "\u3297 Celebrate", "\u00a9 2019", "\u203c Wow", "\u23f8 Paused", "Adam", "\u24c2\ufe0f Metro"}
-	want := []string{"\u00a9 2019 a09", "\u23f8 Paused a11", "\u203c Wow a10", "\U0001F384 Zoo a05", "\U0001F170 Team a07",
-		"Adam a12", "\u2139 Info a00", "Info a01", "\u24c2 Metro a02", "\u24c2\ufe0f Metro a13", "Metro a04", "\u24c3 North a03",
-		"\u2122 Brand a06", "\u3297 Celebrate a08"}
+		"\U0001F170 Team", "\u3297 Celebrate", "\u00a9 2019", "\u203c Wow", "\u23f8 Paused", "Adam", "\u24c2\ufe0f Metro",
+		"\U0001F195 Photos", "New York", "\U0001F22F Reserved", "\U0001F18E Blood"}
+	want := []string{"\u00a9 2019 a09", "\U0001F18E Blood a17", "\u3297 Celebrate a08", "\u24c2\ufe0f Metro a13",
+		"\u23f8 Paused a11", "\U0001F195 Photos a14", "\U0001F22F Reserved a16", "\u203c Wow a10", "\U0001F384 Zoo a05",
+		"\U0001F170 Team a07", "Adam a12", "\u2139 Info a00", "Info a01", "\u24c2 Metro a02", "Metro a04", "\u24c3 North a03",
+		"New York a15", "\u2122 Brand a06"}
 	all, pub := sorted(t, in)
 	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
 		t.Errorf("Albums:\n%q\nPublishedAlbums:\n%q\nwant\n%q", all, pub, want)
 	}
 }
 
-// unknown is where letterlike's "unknown to the tables" begins: after all
-// the tables know, the last of the scripts and of the ideographs they have
-// among it, and before every code point they lack, of any plane.
-func TestUnknownBound(t *testing.T) {
+// afterLatin is after every Latin letter the tables have, and before every
+// other script, the ideographs, and what the tables lack; and letterlike is
+// the pictographs drawn as Latin letters and shown as text, and no others.
+func TestLetterlike(t *testing.T) {
 	c := collate.New(language.Und)
-	for _, known := range []string{"z", "\u0377", "\u795d", "\u30b3", "\U0002B81D", "\U0001F384", "\uffee"} {
-		if c.CompareString(known, unknown) >= 0 {
-			t.Errorf("%+q not before unknown", known)
+	for _, latin := range []string{"z", "Z", "\u00fe", "\u0292", "\u02af", "\u1e9e", "\u1eff", "\u2c7f", "\ua7ff", "\uff5a"} {
+		if c.CompareString(latin, afterLatin) >= 0 {
+			t.Errorf("%+q not before afterLatin", latin)
 		}
 	}
-	for _, lacking := range []string{"\u0379", "\u23f8", "\u20bf", "\U0001F998", "\U0001FA90", "\U0001FFFD", "\U000E0080", "\U0010FFFD"} {
-		if c.CompareString(lacking, unknown) <= 0 {
-			t.Errorf("%+q not after unknown", lacking)
+	for _, other := range []string{"\u03b1", "\u0391", "\u0430", "\u05d0", "\u0e01", "\u30b5", "\u795d", "\u0378", "\u23f8", "\U0001F998"} {
+		if c.CompareString(other, afterLatin) < 0 {
+			t.Errorf("%+q not after afterLatin", other)
 		}
 	}
-	if n := len(letterlike()); n != 35 {
-		t.Errorf("%d letterlike, want 35", n)
+	var got []rune
+	for r := range letterlike() {
+		got = append(got, r)
+	}
+	slices.Sort(got)
+	if want := []rune{'\u2122', '\u2139', '\u24c2', '\U0001F170', '\U0001F171', '\U0001F17E', '\U0001F17F'}; !slices.Equal(got, want) {
+		t.Errorf("letterlike %q, want %q", got, want)
 	}
 }

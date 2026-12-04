@@ -396,9 +396,9 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 // and the bottom. As one symbol, they come before digits and letters, as
 // the tables have symbols, and titles that differ only in which emoji they
 // hold are ordered as written. What Unicode tells an emoji by is its own
-// data (internal/emoji), less the few pictographs the tables already rank
-// with the letters, digits or ideographs they are drawn as (ℹ, Ⓜ, ™, 🅰,
-// ㊗: letterlike), which stay there. What else Unicode has added since 2013
+// data (internal/emoji), less the few pictographs shown as text and drawn
+// as Latin letters (ℹ, Ⓜ, ™, 🅰: letterlike), which stay with them
+// unless an emoji is asked for. What else Unicode has added since 2013
 // -- letters of a few scripts, symbols and currency signs (₿), among them
 // symbols in the blocks of most emoji that are not emoji (🕮, chess's)
 // -- is ranked after every letter. And a number is ranked after the digit-like
@@ -455,21 +455,25 @@ func titleKey(title string) string {
 	return emoji.Replace(title, emojiAs, func(r rune) bool { return l[r] })
 }
 
-// unknown is the code point that the collation ranks before every code
-// point its tables do not know, and after every one they do: U+0378, the
-// first Unicode has never assigned. Unicode's collation ranks a code point
-// its tables lack by the code point, after all else, the least first.
-const unknown = "\u0378"
+// afterLatin is Greek's first letter, which Unicode's collation ranks
+// after every Latin letter, and before every other script's, ideographs
+// and code points its tables do not know.
+const afterLatin = "\u03b1"
 
-// letterlike is the pictographs the collation's tables know and rank among
-// the digits, letters and ideographs, not before them, as symbols, nor
-// after, as unknown: ℹ with i, Ⓜ with M, ™ as TM, 🅰 with A, ㊗ with
-// its ideograph. Made once; the collator it is made with is its own.
+// letterlike is the pictographs drawn as Latin letters or digits, shown as
+// text unless an emoji is asked for (emoji.Replace): not shown as emoji by
+// default (emoji.Presentation), and ranked by the collation's tables among
+// the digits and Latin letters, not before them, as symbols, nor after:
+// ℹ with i, Ⓜ with M, ™ as TM, 🅰 with A. Those drawn as kana or
+// ideographs (㊗) are emoji, so that a title beginning with one does not go
+// to the bottom of the list. Made once; the collator it is made with is its
+// own.
 var letterlike = sync.OnceValue(func() map[rune]bool {
 	c := collate.New(language.Und)
 	m := map[rune]bool{}
 	for r := range emoji.Pictographs() {
-		if s := string(r); c.CompareString(s, "0") >= 0 && c.CompareString(s, unknown) < 0 {
+		s := string(r)
+		if !emoji.Presentation(r) && c.CompareString(s, "0") >= 0 && c.CompareString(s, afterLatin) < 0 {
 			m[r] = true
 		}
 	}
