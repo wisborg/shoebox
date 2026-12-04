@@ -8,7 +8,10 @@ go 1.26.0
 
 toolchain go1.27.4
 
-require modernc.org/sqlite v1.62.0
+require (
+	golang.org/x/text v0.44.0
+	modernc.org/sqlite v1.62.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

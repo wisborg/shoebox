@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -542,28 +543,27 @@ func TestPhotoPublished(t *testing.T) {
 	}
 }
 
-// By title, letter case aside, past ASCII too; then as written.
-func TestAlbumsByTitleCaseAside(t *testing.T) {
+// By title, in Unicode's default collation: letters before their accents
+// and case, so that \u00c5 is sorted with A, \u00c6 as "ae", \u00d8 with O,
+// and lower case before upper; then as written, then by id. In both lists.
+func TestAlbumsByTitleCollated(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
-	for i, title := range []string{"Zanzibar", "anniversary", "\u00c5rhus", "\u00e5rhus", "Anniversary", "beach"} {
-		id := string(rune('a' + i))
+	titles := []string{"Zanzibar", "anniversary", "\u00c5rhus", "\u00e5rhus", "Anniversary", "beach",
+		"\u00c6r\u00f8", "Adam", "\u00d8resund", "Odense", "Oz", "Af"}
+	for i, title := range titles {
+		id := fmt.Sprintf("a%02d", i)
 		if _, _, err := albumOf(t, s, "/"+id, id, title); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SetPublished(ctx, id, true); err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, s.SetPublished(ctx, id, true))
 	}
-	want := []string{"Anniversary", "anniversary", "beach", "Zanzibar", "\u00c5rhus", "\u00e5rhus"}
+	want := []string{"Adam", "\u00c6r\u00f8", "Af", "anniversary", "Anniversary", "\u00e5rhus", "\u00c5rhus",
+		"beach", "Odense", "\u00d8resund", "Oz", "Zanzibar"}
 	albums, err := s.Albums(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	pub, err := s.PublishedAlbums(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	for i, w := range want {
 		if albums[i].Title != w || pub[i].Title != w {
 			t.Errorf("%d: %q, %q; want %q", i, albums[i].Title, pub[i].Title, w)
@@ -628,5 +628,24 @@ func TestAlbumShownAndPhotoIn(t *testing.T) {
 	}
 	if _, err := s.AlbumShown(ctx, "nope"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("no album: %v", err)
+	}
+}
+
+// Two titles the collation takes for one -- the same text, an accent apart
+// and composed -- are ordered as written, not by id, so that the order is
+// the same whatever their ids.
+func TestAlbumsByTitleAsWritten(t *testing.T) {
+	s, _ := open(t)
+	ctx := t.Context()
+	// By id, the composed first; as written (by bytes), the decomposed.
+	for id, title := range map[string]string{"a1": "Caf\u00e9", "a2": "Cafe\u0301"} {
+		if _, _, err := albumOf(t, s, "/"+id, id, title); err != nil {
+			t.Fatal(err)
+		}
+	}
+	albums, err := s.Albums(ctx)
+	noErr(t, err)
+	if len(albums) != 2 || albums[0].ID != "a2" || albums[1].ID != "a1" {
+		t.Errorf("%+v", albums)
 	}
 }

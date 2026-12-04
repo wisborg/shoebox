@@ -26,6 +26,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/wisborg/shoebox/internal/fsync"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 	"modernc.org/sqlite" // the "sqlite" driver
 )
 
@@ -371,25 +373,32 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(out, func(a, b Album) int { return byTitle(a, b) })
+	c := titleCollator()
+	slices.SortStableFunc(out, func(a, b Album) int { return byTitle(c, a, b) })
 	return out, nil
 }
 
-// byTitle orders albums by title, letter case aside (strings.ToLower, so
-// past ASCII too), then as written, then by id. Not by a language's
-// alphabet: Å and Æ come after z, by their code points, as telling where
-// they belong in which language takes a collator the standard library has
-// not (golang.org/x/text/collate, a dependency to decide on). SQL's ORDER BY
-// is not used for it: SQLite's own lower() knows ASCII alone.
-func byTitle(a, b Album) int {
-	if c := strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title)); c != 0 {
-		return c
+// byTitle orders albums by title as Unicode's default collation orders
+// text (CLDR's root, through golang.org/x/text/collate): letters before
+// their accents and their case, so that Å is sorted with A, Æ as "ae", and
+// "anniversary" beside "Anniversary"; then as written, then by id, so that
+// the order is the same every time. The root order, not a language's
+// (Danish's puts Æ, Ø, Å after Z): decided with the user, 2026-12-04, until
+// Shoebox has site settings to choose one by. c is the collator to compare
+// with: one a sort, as one is not safe to share between goroutines. SQL's
+// ORDER BY is not used: SQLite knows nothing of collation past ASCII.
+func byTitle(c *collate.Collator, a, b Album) int {
+	if r := c.CompareString(a.Title, b.Title); r != 0 {
+		return r
 	}
-	if c := strings.Compare(a.Title, b.Title); c != 0 {
-		return c
+	if r := strings.Compare(a.Title, b.Title); r != 0 {
+		return r
 	}
 	return strings.Compare(a.ID, b.ID)
 }
+
+// titleCollator is a collator of the order byTitle sorts by.
+func titleCollator() *collate.Collator { return collate.New(language.Und) }
 
 // SetTitle gives the album id the title title.
 func (s *Store) SetTitle(ctx context.Context, id, title string) error {
@@ -618,7 +627,8 @@ func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
 	for i := range out {
 		out[i].Cover = covers[out[i].ID]
 	}
-	slices.SortStableFunc(out, func(a, b Published) int { return byTitle(a.Album, b.Album) })
+	c := titleCollator()
+	slices.SortStableFunc(out, func(a, b Published) int { return byTitle(c, a.Album, b.Album) })
 	return out, nil
 }
 
