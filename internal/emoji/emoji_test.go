@@ -154,7 +154,13 @@ func TestReplaceText(t *testing.T) {
 		{"\U0001F525\u200d\u24c2 Metro", "* Metro"},
 		{"\u24c2\u200dA", "\u24c2\u200dA"},
 		{"\u24c2\u200d", "\u24c2\u200d"},
-		{"\u24c2\U0001F525", "\u24c2*"}, // side by side, not joined
+		{"\u24c2\U0001F525", "\u24c2*"},                          // side by side, not joined
+		{"\u24c2\ufe0e\u200d\U0001F525 Metro", "* Metro"},        // a selector before the joiner
+		{"\U0001F525\u200d\u24c2\ufe0e Metro", "* Metro"},        // and the other way about
+		{"\u24c2\U0001F3FD\ufe0f Metro", "* Metro"},              // its selector after a skin tone
+		{"\u24c2\u200d\u24c2 Metro", "\u24c2\u200d\u24c2 Metro"}, // two of text joined
+		{"\u24c2\u200d\u24c2\ufe0f Metro", "* Metro"},            // the second asked for
+		{"\u24c2\u200d\u24c2\u200d\U0001F525", "*"},              // a third an emoji
 		{"\U0001F384 \u24c2", "* \u24c2"},
 	} {
 		if got := Replace(c.in, '*', m); got != c.want {

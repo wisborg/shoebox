@@ -10,7 +10,10 @@
 // set aside for emoji to come, so that an emoji added after 17.0 is known
 // already; and not most enclosed letters and digits (Ⓐ, ❶), which are
 // text. A few it has are drawn as letters (ℹ, Ⓜ, ™): which of those to
-// read as text, Replace leaves to its caller.
+// read as text, unless an emoji is asked for, Replace leaves to its caller,
+// who may judge by its Emoji_Presentation property (Presentation), also
+// read from the file: whether it is shown as an emoji or as text by default.
+//
 // The test pins the file's SHA-256, and holds DEPENDENCIES.md to naming
 // the same, so a changed copy fails until both are changed with it.
 package emoji
@@ -148,7 +151,8 @@ func in(spans []span, r rune) bool {
 // caller's say of which pictographs it would rather read as the letters
 // they are drawn as (ℹ, Ⓜ), and may be nil. An emoji is one of:
 //
-//   - a pictographic code point (Pictographic) that is not text, with the presentation
+//   - a pictographic code point (Pictographic) that is not text, or is
+//     text but asked for as an emoji, with the presentation
 //     selectors (U+FE0E, U+FE0F), skin tones (U+1F3FB-1F3FF) and tags
 //     (U+E0020-E007F, as of a region's flag) that follow it, and each
 //     further one joined to it by a zero-width joiner (U+200D), with its
@@ -192,7 +196,7 @@ func length(s string, text func(rune) bool) int {
 		return 0
 	case !Pictographic(r):
 		return 0
-	case text != nil && text(r) && !emojiAsked(s[n:]):
+	case text != nil && text(r) && !emojiAsked(s[n:], text):
 		return 0
 	}
 	n += modifiers(s[n:])
@@ -207,14 +211,22 @@ func length(s string, text func(rune) bool) int {
 	return n
 }
 
-// emojiAsked reports whether s, what follows a pictograph, asks for it to be
-// an emoji: begins with U+FE0F, or with a joiner and a pictograph.
-func emojiAsked(s string) bool {
-	if strings.HasPrefix(s, "\ufe0f") {
+// emojiAsked reports whether s, what follows a pictograph text calls text,
+// asks for it to be an emoji: the selectors, skin tones and tags it begins
+// with hold U+FE0F; or after them come a joiner and a pictograph that is an
+// emoji itself -- not text, or text asked for as an emoji in turn. Two
+// pictographs of text joined, with nothing asking for an emoji, stay text.
+func emojiAsked(s string, text func(rune) bool) bool {
+	m := modifiers(s)
+	if strings.Contains(s[:m], "\ufe0f") {
 		return true
 	}
-	r, _ := utf8.DecodeRuneInString(strings.TrimPrefix(s, joiner))
-	return strings.HasPrefix(s, joiner) && Pictographic(r)
+	rest, ok := strings.CutPrefix(s[m:], joiner)
+	if !ok {
+		return false
+	}
+	r, n := utf8.DecodeRuneInString(rest)
+	return Pictographic(r) && (!text(r) || emojiAsked(rest[n:], text))
 }
 
 // regional reports whether r is a regional indicator, a letter of a flag.
