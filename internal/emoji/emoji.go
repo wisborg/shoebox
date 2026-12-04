@@ -146,8 +146,9 @@ func in(spans []span, r rune) bool {
 // Replace returns s with each emoji in it replaced by with, and all else as
 // it was, bytes not of UTF-8 too. A pictograph for which text reports true
 // is not an emoji here, and is left as it is with the selectors that follow
-// it -- unless an emoji is asked for: U+FE0F follows it, or a joiner and
-// another pictograph, and it begins an emoji as any other. text is the
+// it and the pictographs of text joined to it -- unless an emoji is asked
+// for: U+FE0F directly after it, or an emoji (not text, or text asked for
+// in turn) joined to it, and it begins an emoji as any other. text is the
 // caller's say of which pictographs it would rather read as the letters
 // they are drawn as (ℹ, Ⓜ), and may be nil. An emoji is one of:
 //
@@ -165,12 +166,15 @@ func in(spans []span, r rune) bool {
 func Replace(s string, with rune, text func(rune) bool) string {
 	var b strings.Builder
 	for len(s) > 0 {
-		if n := length(s, text); n > 0 {
+		n, isEmoji := length(s, text)
+		if isEmoji {
 			b.WriteRune(with)
 			s = s[n:]
 			continue
 		}
-		_, n := utf8.DecodeRuneInString(s)
+		if n == 0 {
+			_, n = utf8.DecodeRuneInString(s)
+		}
 		b.WriteString(s[:n])
 		s = s[n:]
 	}
@@ -179,25 +183,30 @@ func Replace(s string, with rune, text func(rune) bool) string {
 
 const joiner = "\u200d"
 
-// length is the length in bytes of the emoji s begins with, or 0 (Replace).
-func length(s string, text func(rune) bool) int {
+// length is the length in bytes of the emoji s begins with, with isEmoji
+// true; or, if s begins with a pictograph of text no emoji is asked for of,
+// the length of it and what goes with it as text (textRun), with isEmoji
+// false; or 0 (Replace).
+func length(s string, text func(rune) bool) (n int, isEmoji bool) {
 	r, n := utf8.DecodeRuneInString(s)
 	switch {
 	case regional(r):
 		if r, m := utf8.DecodeRuneInString(s[n:]); regional(r) {
 			n += m
 		}
-		return n
+		return n, true
 	case '0' <= r && r <= '9' || r == '#' || r == '*':
 		rest := strings.TrimPrefix(s[n:], "\ufe0f")
 		if strings.HasPrefix(rest, "\u20e3") {
-			return len(s) - len(rest) + len("\u20e3")
+			return len(s) - len(rest) + len("\u20e3"), true
 		}
-		return 0
+		return 0, false
 	case !Pictographic(r):
-		return 0
-	case text != nil && text(r) && !emojiAsked(s[n:], text):
-		return 0
+		return 0, false
+	case text != nil && text(r):
+		if asked, k := textRun(s[n:], text); !asked {
+			return n + k, false
+		}
 	}
 	n += modifiers(s[n:])
 	for strings.HasPrefix(s[n:], joiner) {
@@ -208,25 +217,37 @@ func length(s string, text func(rune) bool) int {
 		n += len(joiner) + m
 		n += modifiers(s[n:])
 	}
-	return n
+	return n, true
 }
 
-// emojiAsked reports whether s, what follows a pictograph text calls text,
-// asks for it to be an emoji: the selectors, skin tones and tags it begins
-// with hold U+FE0F; or after them come a joiner and a pictograph that is an
-// emoji itself -- not text, or text asked for as an emoji in turn. Two
-// pictographs of text joined, with nothing asking for an emoji, stay text.
-func emojiAsked(s string, text func(rune) bool) bool {
-	m := modifiers(s)
-	if strings.Contains(s[:m], "\ufe0f") {
-		return true
+// textRun reports, of s, what follows a pictograph text calls text,
+// whether it asks for the pictograph to be an emoji: U+FE0F directly after
+// it, as a selector works only on the code point before it; or, after the
+// selectors, skin tones and tags it begins with, a joiner and a pictograph
+// that is an emoji itself -- not text, or text asked for in turn. If it
+// does not, n is the length in bytes of what of s goes with the pictograph
+// as text: its selectors and the rest, and the pictographs of text joined
+// to it, with theirs, none of which asks either (Replace keeps them whole,
+// so that a chain of them is looked along once, not once from each).
+func textRun(s string, text func(rune) bool) (asked bool, n int) {
+	for {
+		if strings.HasPrefix(s[n:], "\ufe0f") {
+			return true, 0
+		}
+		m := n + modifiers(s[n:])
+		rest, ok := strings.CutPrefix(s[m:], joiner)
+		if !ok {
+			return false, m
+		}
+		r, k := utf8.DecodeRuneInString(rest)
+		switch {
+		case !Pictographic(r):
+			return false, m
+		case !text(r):
+			return true, 0
+		}
+		n = m + len(joiner) + k
 	}
-	rest, ok := strings.CutPrefix(s[m:], joiner)
-	if !ok {
-		return false
-	}
-	r, n := utf8.DecodeRuneInString(rest)
-	return Pictographic(r) && (!text(r) || emojiAsked(rest[n:], text))
 }
 
 // regional reports whether r is a regional indicator, a letter of a flag.

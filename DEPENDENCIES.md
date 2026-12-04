@@ -32,7 +32,7 @@ built into `shoebox`: `go list -deps ./cmd/shoebox` shows what is, for each `GOO
 
 | what | for | from | licence | checked by |
 |---|---|---|---|---|
-| `internal/emoji/emoji-data.txt`, Unicode 17.0's emoji data, embedded in the binary | which characters are emoji (`Extended_Pictographic`), and which of them are shown as text by default (`Emoji_Presentation`), so that album titles with emoji sort together (`internal/store`): neither x/text nor Go's `unicode` has the property, and a guess by blocks of code points was wrong both ways (decided with the user, 2026-12-04) | `https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-data.txt`, as published (Unicode, Inc.) | Unicode License V3 (`NOTICE`) | its SHA-256, `2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b`, held by `internal/emoji`'s test, which fails on any other copy. A newer Unicode's file is taken by replacing it and that sum together |
+| `internal/emoji/emoji-data.txt`, Unicode 17.0's emoji data, embedded in the binary | which characters are emoji (`Extended_Pictographic`), and which of them are shown as emoji by default (`Emoji_Presentation`; the others are shown as text), so that album titles with emoji sort together (`internal/store`): neither x/text nor Go's `unicode` has either property, and a guess by blocks of code points was wrong both ways (decided with the user, 2026-12-04) | `https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-data.txt`, as published (Unicode, Inc.) | Unicode License V3 (`NOTICE`) | its SHA-256, `2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b`, held by `internal/emoji`'s test, which fails on any other copy. A newer Unicode's file is taken by replacing it and that sum together |
 
 ## Served to the browser
 

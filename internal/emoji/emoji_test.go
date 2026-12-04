@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The embedded data is the file of Unicode 17.0, as published: a changed
@@ -141,9 +142,11 @@ func TestParse(t *testing.T) {
 	}
 }
 
-// A pictograph text says is text is left, with a selector for text after
-// it; one asked for as an emoji -- by U+FE0F, or by a pictograph joined to
-// it -- is an emoji as any other, as are others joined to one.
+// A pictograph text says is text is left, with the selectors after it and
+// the pictographs of text joined to it; one asked for as an emoji -- by
+// U+FE0F directly after it, or by an emoji (not text, or text asked for in
+// turn) joined to it -- is an emoji as any other, as are others joined to
+// one.
 func TestReplaceText(t *testing.T) {
 	m := func(r rune) bool { return r == '\u24c2' }
 	for _, c := range []struct{ in, want string }{
@@ -154,13 +157,17 @@ func TestReplaceText(t *testing.T) {
 		{"\U0001F525\u200d\u24c2 Metro", "* Metro"},
 		{"\u24c2\u200dA", "\u24c2\u200dA"},
 		{"\u24c2\u200d", "\u24c2\u200d"},
-		{"\u24c2\U0001F525", "\u24c2*"},                          // side by side, not joined
-		{"\u24c2\ufe0e\u200d\U0001F525 Metro", "* Metro"},        // a selector before the joiner
-		{"\U0001F525\u200d\u24c2\ufe0e Metro", "* Metro"},        // and the other way about
-		{"\u24c2\U0001F3FD\ufe0f Metro", "* Metro"},              // its selector after a skin tone
-		{"\u24c2\u200d\u24c2 Metro", "\u24c2\u200d\u24c2 Metro"}, // two of text joined
-		{"\u24c2\u200d\u24c2\ufe0f Metro", "* Metro"},            // the second asked for
-		{"\u24c2\u200d\u24c2\u200d\U0001F525", "*"},              // a third an emoji
+		{"\u24c2\U0001F525", "\u24c2*"},                                                       // side by side, not joined
+		{"\u24c2\ufe0e\u200d\U0001F525 Metro", "* Metro"},                                     // a selector before the joiner
+		{"\U0001F525\u200d\u24c2\ufe0e Metro", "* Metro"},                                     // and the other way about
+		{"\u24c2\U0001F3FD\ufe0f Metro", "\u24c2\U0001F3FD\ufe0f Metro"},                      // U+FE0F not directly after it
+		{"\u24c2\ufe0e\ufe0f Metro", "\u24c2\ufe0e\ufe0f Metro"},                              // nor here
+		{"\u24c2\U000E0041\ufe0f", "\u24c2\U000E0041\ufe0f"},                                  // nor here
+		{"\u24c2\u200d\u00a9 Metro", "* Metro"},                                               // \u00a9 is no text to this caller
+		{"\u24c2\u200d\u24c2 Metro", "\u24c2\u200d\u24c2 Metro"},                              // two of text joined
+		{"\u24c2\u200d\u24c2\ufe0f Metro", "* Metro"},                                         // the second asked for
+		{"\u24c2\u200d\u24c2\u200d\U0001F525", "*"},                                           // a third an emoji
+		{"\u24c2\u200d\u24c2\u200d\u24c2 x \U0001F525", "\u24c2\u200d\u24c2\u200d\u24c2 x *"}, // a chain of text, kept
 		{"\U0001F384 \u24c2", "* \u24c2"},
 	} {
 		if got := Replace(c.in, '*', m); got != c.want {
@@ -216,5 +223,19 @@ func TestPresentation(t *testing.T) {
 	}
 	if _, err := parse("00A9 ; Extended_Pictographic\n", "Emoji_Presentation"); err == nil {
 		t.Error("a file with no Emoji_Presentation: no error")
+	}
+}
+
+// A long chain of pictographs of text joined is looked along once: Replace
+// takes time in proportion to its length, not to its square.
+func TestReplaceTextChain(t *testing.T) {
+	m := func(r rune) bool { return r == '\u24c2' }
+	chain := strings.Repeat("\u24c2\u200d", 200000)
+	start := time.Now()
+	if got := Replace(chain, '*', m); got != chain {
+		t.Error("the chain was not kept")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Replace took %v", d)
 	}
 }
