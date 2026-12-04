@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -395,9 +396,12 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 // and the bottom. As one symbol, they come before digits and letters, as
 // the tables have symbols, and titles that differ only in which emoji they
 // hold are ordered as written. What Unicode tells an emoji by is its own
-// data (internal/emoji). What else it has added since 2013 -- letters of a
-// few scripts, some symbols and currency signs (₿) -- is still ranked
-// after every letter. And a number is ranked after the digit-like
+// data (internal/emoji), less the few pictographs the tables already rank
+// with the letters, digits or ideographs they are drawn as (ℹ, Ⓜ, ™, 🅰,
+// ㊗: letterlike), which stay there. What else Unicode has added since 2013
+// -- letters of a few scripts, symbols and currency signs (₿), among them
+// symbols in the blocks of most emoji that are not emoji (🕮, chess's)
+// -- is ranked after every letter. And a number is ranked after the digit-like
 // characters x/text does not read as one (½, ²): "Day ½" before
 // "Day 0".
 //
@@ -444,8 +448,33 @@ func sortByTitle[T any](xs []T, album func(T) Album) {
 // not itself an emoji.
 const emojiAs = '\u2605'
 
-// titleKey is title as byTitle compares it: each emoji in it as emojiAs.
-func titleKey(title string) string { return emoji.Replace(title, emojiAs) }
+// titleKey is title as byTitle compares it: each emoji in it as emojiAs,
+// but for the letterlike.
+func titleKey(title string) string {
+	l := letterlike()
+	return emoji.Replace(title, emojiAs, func(r rune) bool { return l[r] })
+}
+
+// unknown is the code point that the collation ranks before every code
+// point its tables do not know, and after every one they do: U+0378, the
+// first Unicode has never assigned. Unicode's collation ranks a code point
+// its tables lack by the code point, after all else, the least first.
+const unknown = "\u0378"
+
+// letterlike is the pictographs the collation's tables know and rank among
+// the digits, letters and ideographs, not before them, as symbols, nor
+// after, as unknown: ℹ with i, Ⓜ with M, ™ as TM, 🅰 with A, ㊗ with
+// its ideograph. Made once; the collator it is made with is its own.
+var letterlike = sync.OnceValue(func() map[rune]bool {
+	c := collate.New(language.Und)
+	m := map[rune]bool{}
+	for r := range emoji.Pictographs() {
+		if s := string(r); c.CompareString(s, "0") >= 0 && c.CompareString(s, unknown) < 0 {
+			m[r] = true
+		}
+	}
+	return m
+})
 
 // titleCollator is a collator of the order byTitle sorts by.
 func titleCollator() *collate.Collator { return collate.New(language.Und, collate.Numeric) }

@@ -15,3 +15,7 @@ web/clack/PIN -text
 # The ThumbHash fixture is held byte for byte to Clack's (the thumbhash gate,
 # and its own test): never line-ending converted.
 internal/thumbhash/testdata/thumbhash.json -text
+
+# Unicode's emoji data is embedded as published and held to its SHA-256
+# (internal/emoji's test): never line-ending converted.
+internal/emoji/emoji-data.txt -text

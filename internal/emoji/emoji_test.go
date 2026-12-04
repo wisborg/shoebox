@@ -3,17 +3,26 @@ package emoji
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
 	"strings"
 	"testing"
 )
 
 // The embedded data is the file of Unicode 17.0, as published: a changed
-// copy fails here until DEPENDENCIES.md, which names this sum, is changed
-// with it.
+// copy fails here until this sum and DEPENDENCIES.md, which must name the
+// same, are changed with it.
 func TestData(t *testing.T) {
 	sum := sha256.Sum256([]byte(data))
-	if got, want := hex.EncodeToString(sum[:]), "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b"; got != want {
+	const want = "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b"
+	if got := hex.EncodeToString(sum[:]); got != want {
 		t.Errorf("emoji-data.txt: SHA-256 %s, want %s", got, want)
+	}
+	deps, err := os.ReadFile("../../DEPENDENCIES.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(deps), "`"+want+"`") {
+		t.Errorf("DEPENDENCIES.md does not name the SHA-256 %s", want)
 	}
 	if !strings.Contains(data, "\n# Version: 17.0\n") {
 		t.Error("emoji-data.txt: not of version 17.0")
@@ -64,8 +73,6 @@ func TestPictographic(t *testing.T) {
 	}
 }
 
-const utf8RuneError = '\ufffd'
-
 // Each emoji, a sequence as one, is replaced by one rune; all else is kept,
 // bytes not of UTF-8 too.
 func TestReplace(t *testing.T) {
@@ -96,7 +103,7 @@ func TestReplace(t *testing.T) {
 		{"\xff\U0001F384\xfe", "\xff*\xfe"},
 		{"\xf0\x9f\x8e", "\xf0\x9f\x8e"}, // an emoji cut short
 	} {
-		if got := Replace(c.in, '*'); got != c.want {
+		if got := Replace(c.in, '*', nil); got != c.want {
 			t.Errorf("Replace(%+q) = %+q, want %+q", c.in, got, c.want)
 		}
 	}
@@ -130,5 +137,40 @@ func TestParse(t *testing.T) {
 		if _, err := parse(bad); err == nil {
 			t.Errorf("parse(%q): no error", bad)
 		}
+	}
+}
+
+// A pictograph text says is text is left, with what follows it; others,
+// and those joined to it, are still emoji.
+func TestReplaceText(t *testing.T) {
+	m := func(r rune) bool { return r == '\u24c2' }
+	for _, c := range []struct{ in, want string }{
+		{"\u24c2 Metro", "\u24c2 Metro"},
+		{"\u24c2\ufe0f Metro", "\u24c2\ufe0f Metro"},
+		{"\U0001F384 \u24c2", "* \u24c2"},
+		{"\U0001F384\u200d\u24c2", "*"},
+	} {
+		if got := Replace(c.in, '*', m); got != c.want {
+			t.Errorf("Replace(%+q) = %+q, want %+q", c.in, got, c.want)
+		}
+	}
+}
+
+// Pictographs is each pictograph, in order, and can stop: 2,848 of them,
+// as the file is counted apart from this package.
+func TestPictographs(t *testing.T) {
+	var n int
+	last := rune(-1)
+	for r := range Pictographs() {
+		if !Pictographic(r) || r <= last {
+			t.Fatalf("U+%04X after U+%04X", r, last)
+		}
+		last, n = r, n+1
+	}
+	if n != 2848 || last != '\U0001FFFD' {
+		t.Errorf("%d pictographs, the last U+%04X", n, last)
+	}
+	for range Pictographs() {
+		break
 	}
 }

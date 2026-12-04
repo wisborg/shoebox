@@ -8,14 +8,17 @@
 // the first time it is asked of. Its Extended_Pictographic property is
 // what an emoji is here: the emoji Unicode has, and the code points it has
 // set aside for emoji to come, so that an emoji added after 17.0 is known
-// already; and not the enclosed letters and digits (Ⓐ, ❶), which are text.
-// The test pins the file's SHA-256, so a changed copy fails until
-// DEPENDENCIES.md says which it is.
+// already; and not most enclosed letters and digits (Ⓐ, ❶), which are
+// text. A few it has are drawn as letters (ℹ, Ⓜ, ™): which of those to
+// read as text, Replace leaves to its caller.
+// The test pins the file's SHA-256, and holds DEPENDENCIES.md to naming
+// the same, so a changed copy fails until both are changed with it.
 package emoji
 
 import (
 	_ "embed"
 	"fmt"
+	"iter"
 	"slices"
 	"strconv"
 	"strings"
@@ -96,6 +99,19 @@ func codePoint(s string) (rune, error) {
 	return rune(n), nil
 }
 
+// Pictographs is each Extended_Pictographic code point, in order.
+func Pictographs() iter.Seq[rune] {
+	return func(yield func(rune) bool) {
+		for _, s := range pictographic() {
+			for r := s.lo; r <= s.hi; r++ {
+				if !yield(r) {
+					return
+				}
+			}
+		}
+	}
+}
+
 // Pictographic reports whether r is Extended_Pictographic.
 func Pictographic(r rune) bool {
 	spans := pictographic()
@@ -112,9 +128,12 @@ func Pictographic(r rune) bool {
 }
 
 // Replace returns s with each emoji in it replaced by with, and all else as
-// it was, bytes not of UTF-8 too. An emoji is one of:
+// it was, bytes not of UTF-8 too. A pictograph for which text reports true
+// is not an emoji here, and is left as it is with what follows it: text is
+// the caller's say of which pictographs it would rather read as the
+// letters they are drawn as (ℹ, Ⓜ), and may be nil. An emoji is one of:
 //
-//   - a pictographic code point (Pictographic), with the presentation
+//   - a pictographic code point (Pictographic) that is not text, with the presentation
 //     selectors (U+FE0E, U+FE0F), skin tones (U+1F3FB-1F3FF) and tags
 //     (U+E0020-E007F, as of a region's flag) that follow it, and each
 //     further one joined to it by a zero-width joiner (U+200D), with its
@@ -124,10 +143,10 @@ func Pictographic(r rune) bool {
 //   - a keycap: a digit, "#" or "*", then perhaps U+FE0F, then U+20E3.
 //
 // A selector, skin tone or joiner on its own is left as it is.
-func Replace(s string, with rune) string {
+func Replace(s string, with rune, text func(rune) bool) string {
 	var b strings.Builder
 	for len(s) > 0 {
-		if n := length(s); n > 0 {
+		if n := length(s, text); n > 0 {
 			b.WriteRune(with)
 			s = s[n:]
 			continue
@@ -141,8 +160,8 @@ func Replace(s string, with rune) string {
 
 const joiner = "\u200d"
 
-// length is the length in bytes of the emoji s begins with, or 0.
-func length(s string) int {
+// length is the length in bytes of the emoji s begins with, or 0 (Replace).
+func length(s string, text func(rune) bool) int {
 	r, n := utf8.DecodeRuneInString(s)
 	switch {
 	case regional(r):
@@ -156,7 +175,7 @@ func length(s string) int {
 			return len(s) - len(rest) + len("\u20e3")
 		}
 		return 0
-	case !Pictographic(r):
+	case !Pictographic(r) || text != nil && text(r):
 		return 0
 	}
 	n += modifiers(s[n:])

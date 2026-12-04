@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -729,5 +731,40 @@ func TestAlbumsByTitleEmojiSequences(t *testing.T) {
 	all, pub := sorted(t, in)
 	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
 		t.Errorf("Albums:\n%q\nPublishedAlbums:\n%q\nwant\n%q", all, pub, want)
+	}
+}
+
+// Pictographs the collation's tables already rank with letters, digits or
+// ideographs stay there, with their presentation selector too; others,
+// symbols to the tables or unknown to them, are emoji.
+func TestAlbumsByTitleLetterlike(t *testing.T) {
+	in := []string{"\u2139 Info", "Info", "\u24c2 Metro", "\u24c3 North", "Metro", "\U0001F384 Zoo", "\u2122 Brand",
+		"\U0001F170 Team", "\u3297 Celebrate", "\u00a9 2019", "\u203c Wow", "\u23f8 Paused", "Adam", "\u24c2\ufe0f Metro"}
+	want := []string{"\u00a9 2019 a09", "\u23f8 Paused a11", "\u203c Wow a10", "\U0001F384 Zoo a05", "\U0001F170 Team a07",
+		"Adam a12", "\u2139 Info a00", "Info a01", "\u24c2 Metro a02", "\u24c2\ufe0f Metro a13", "Metro a04", "\u24c3 North a03",
+		"\u2122 Brand a06", "\u3297 Celebrate a08"}
+	all, pub := sorted(t, in)
+	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
+		t.Errorf("Albums:\n%q\nPublishedAlbums:\n%q\nwant\n%q", all, pub, want)
+	}
+}
+
+// unknown is where letterlike's "unknown to the tables" begins: after all
+// the tables know, the last of the scripts and of the ideographs they have
+// among it, and before every code point they lack, of any plane.
+func TestUnknownBound(t *testing.T) {
+	c := collate.New(language.Und)
+	for _, known := range []string{"z", "\u0377", "\u795d", "\u30b3", "\U0002B81D", "\U0001F384", "\uffee"} {
+		if c.CompareString(known, unknown) >= 0 {
+			t.Errorf("%+q not before unknown", known)
+		}
+	}
+	for _, lacking := range []string{"\u0379", "\u23f8", "\u20bf", "\U0001F998", "\U0001FA90", "\U0001FFFD", "\U000E0080", "\U0010FFFD"} {
+		if c.CompareString(lacking, unknown) <= 0 {
+			t.Errorf("%+q not after unknown", lacking)
+		}
+	}
+	if n := len(letterlike()); n != 35 {
+		t.Errorf("%d letterlike, want 35", n)
 	}
 }
