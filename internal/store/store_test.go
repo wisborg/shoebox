@@ -543,31 +543,67 @@ func TestPhotoPublished(t *testing.T) {
 	}
 }
 
-// By title, in Unicode's default collation: letters before their accents
-// and case, so that \u00c5 is sorted with A, \u00c6 as "ae", \u00d8 with O,
-// and lower case before upper; then as written, then by id. In both lists.
-func TestAlbumsByTitleCollated(t *testing.T) {
+// titles is the titles of albums, in order.
+func titles[T any](xs []T, title func(T) string) []string {
+	var out []string
+	for _, x := range xs {
+		out = append(out, title(x))
+	}
+	return out
+}
+
+// sorted makes and publishes an album of each title, by ids in that order,
+// and returns both lists of them, as Albums and PublishedAlbums give them.
+func sorted(t *testing.T, ts []string) (all, published []string) {
+	t.Helper()
 	s, _ := open(t)
 	ctx := t.Context()
-	titles := []string{"Zanzibar", "anniversary", "\u00c5rhus", "\u00e5rhus", "Anniversary", "beach",
-		"\u00c6r\u00f8", "Adam", "\u00d8resund", "Odense", "Oz", "Af"}
-	for i, title := range titles {
+	for i, title := range ts {
 		id := fmt.Sprintf("a%02d", i)
 		if _, _, err := albumOf(t, s, "/"+id, id, title); err != nil {
 			t.Fatal(err)
 		}
 		noErr(t, s.SetPublished(ctx, id, true))
 	}
-	want := []string{"Adam", "\u00c6r\u00f8", "Af", "anniversary", "Anniversary", "\u00e5rhus", "\u00c5rhus",
-		"beach", "Odense", "\u00d8resund", "Oz", "Zanzibar"}
 	albums, err := s.Albums(ctx)
 	noErr(t, err)
 	pub, err := s.PublishedAlbums(ctx)
 	noErr(t, err)
-	for i, w := range want {
-		if albums[i].Title != w || pub[i].Title != w {
-			t.Errorf("%d: %q, %q; want %q", i, albums[i].Title, pub[i].Title, w)
-		}
+	return titles(albums, func(a Album) string { return a.Title + " " + a.ID }),
+		titles(pub, func(p Published) string { return p.Title + " " + p.ID })
+}
+
+// By title, in Unicode's default collation: letters before their accents
+// and case, so that \u00c5 is sorted with A, \u00c6 as "ae", \u00d8 with O,
+// and lower case before upper; numbers by their value; titles that begin
+// with neither a letter nor a digit first, emoji old and new together; then
+// as written, then by id. In both lists.
+func TestAlbumsByTitleCollated(t *testing.T) {
+	in := []string{"Zanzibar", "anniversary", "\u00c5rhus", "\u00e5rhus", "Anniversary", "beach",
+		"\u00c6r\u00f8", "Adam", "\u00d8resund", "Odense", "Oz", "Af", "Day 10", "Day 2", "Day 1",
+		"\U0001F384 Christmas", "\U0001F998 Kangaroos", "2019", "2020", "2019"}
+	want := []string{"\U0001F384 Christmas a15", "\U0001F998 Kangaroos a16", "2019 a17", "2019 a19", "2020 a18",
+		"Adam a07", "\u00c6r\u00f8 a06", "Af a11", "anniversary a01", "Anniversary a04", "\u00e5rhus a03", "\u00c5rhus a02",
+		"beach a05", "Day 1 a14", "Day 2 a13", "Day 10 a12", "Odense a09", "\u00d8resund a08", "Oz a10", "Zanzibar a00"}
+	all, pub := sorted(t, in)
+	if !slices.Equal(all, want) {
+		t.Errorf("Albums:\n%q\nwant\n%q", all, want)
+	}
+	if !slices.Equal(pub, want) {
+		t.Errorf("PublishedAlbums:\n%q\nwant\n%q", pub, want)
+	}
+}
+
+// Two titles the collation takes for one -- the same text, an accent apart
+// and composed -- are ordered as written, not by id, so that the order is
+// the same whatever their ids; two the same, by id. Where only byTitle
+// orders them: neither list is ordered by SQL.
+func TestAlbumsByTitleAsWritten(t *testing.T) {
+	// By id, the composed first; as written (by bytes), the decomposed.
+	all, pub := sorted(t, []string{"Caf\u00e9", "Cafe\u0301", "Trip", "Trip"})
+	want := []string{"Cafe\u0301 a01", "Caf\u00e9 a00", "Trip a02", "Trip a03"}
+	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
+		t.Errorf("%q, %q; want %q", all, pub, want)
 	}
 }
 
@@ -628,24 +664,5 @@ func TestAlbumShownAndPhotoIn(t *testing.T) {
 	}
 	if _, err := s.AlbumShown(ctx, "nope"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("no album: %v", err)
-	}
-}
-
-// Two titles the collation takes for one -- the same text, an accent apart
-// and composed -- are ordered as written, not by id, so that the order is
-// the same whatever their ids.
-func TestAlbumsByTitleAsWritten(t *testing.T) {
-	s, _ := open(t)
-	ctx := t.Context()
-	// By id, the composed first; as written (by bytes), the decomposed.
-	for id, title := range map[string]string{"a1": "Caf\u00e9", "a2": "Cafe\u0301"} {
-		if _, _, err := albumOf(t, s, "/"+id, id, title); err != nil {
-			t.Fatal(err)
-		}
-	}
-	albums, err := s.Albums(ctx)
-	noErr(t, err)
-	if len(albums) != 2 || albums[0].ID != "a2" || albums[1].ID != "a1" {
-		t.Errorf("%+v", albums)
 	}
 }

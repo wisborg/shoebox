@@ -33,8 +33,9 @@ SOFTWARE.
 
 The shoebox binary links the SQLite driver modernc.org/sqlite and the modules it
 needs, and golang.org/x/text, for the order of album titles, listed here with
-their licences and notices as each carries them (DEPENDENCIES.md). sqlite-vec, which the driver's module also carries, is
-linked only by a program importing its vec package, which Shoebox does not.
+their licences and notices as each carries them (DEPENDENCIES.md). sqlite-vec,
+which the driver's module also carries, is linked only by a program importing
+its vec package, which Shoebox does not.
 
 ===============================================================================
 modernc.org/sqlite v1.62.0: the SQLite driver; SQLite itself, translated from C to Go

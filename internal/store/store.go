@@ -9,6 +9,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"embed"
@@ -357,7 +358,7 @@ func (s *Store) Album(ctx context.Context, id string) (Album, error) {
 
 // Albums returns every album, published or not, by title (byTitle).
 func (s *Store) Albums(ctx context.Context) ([]Album, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+` FROM albums a ORDER BY a.title, a.id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+albumColumns+` FROM albums a`)
 	if err != nil {
 		return nil, err
 	}
@@ -381,13 +382,26 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 // byTitle orders albums by title as Unicode's default collation orders
 // text (CLDR's root, through golang.org/x/text/collate): letters before
 // their accents and their case, so that Å is sorted with A, Æ as "ae", and
-// "anniversary" beside "Anniversary"; then as written, then by id, so that
-// the order is the same every time. The root order, not a language's
-// (Danish's puts Æ, Ø, Å after Z): decided with the user, 2026-12-04, until
-// Shoebox has site settings to choose one by. c is the collator to compare
-// with: one a sort, as one is not safe to share between goroutines. SQL's
-// ORDER BY is not used: SQLite knows nothing of collation past ASCII.
+// "anniversary" beside "Anniversary"; numbers by their value, so that "Day
+// 2" comes before "Day 10" (decided with the user, 2026-12-04); then as
+// written, then by id, so that the order is the same every time. The root
+// order, not a language's (Danish's puts Æ, Ø, Å after Z): decided with
+// the user, 2026-12-04, until Shoebox has site settings to choose one by.
+//
+// Titles that begin with neither a letter nor a digit -- with an emoji, a
+// symbol, a mark of punctuation -- come first, all of them. x/text's tables
+// are of Unicode 6.2 and CLDR 23 (2013): a character Unicode has added
+// since, as most emoji, is ranked by its code point after every letter,
+// while one it had is ranked before them, and so titles that begin with
+// emoji would be split between the top of the list and the bottom.
+//
+// c is the collator to compare with: one a sort, as one is not safe to
+// share between goroutines. SQL's ORDER BY is not used: SQLite knows
+// nothing of collation past ASCII.
 func byTitle(c *collate.Collator, a, b Album) int {
+	if r := cmp.Compare(lettered(a.Title), lettered(b.Title)); r != 0 {
+		return r
+	}
 	if r := c.CompareString(a.Title, b.Title); r != 0 {
 		return r
 	}
@@ -397,8 +411,17 @@ func byTitle(c *collate.Collator, a, b Album) int {
 	return strings.Compare(a.ID, b.ID)
 }
 
+// lettered is 1 if title begins with a letter or a digit, 0 if not.
+func lettered(title string) int {
+	r, _ := utf8.DecodeRuneInString(title)
+	if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		return 1
+	}
+	return 0
+}
+
 // titleCollator is a collator of the order byTitle sorts by.
-func titleCollator() *collate.Collator { return collate.New(language.Und) }
+func titleCollator() *collate.Collator { return collate.New(language.Und, collate.Numeric) }
 
 // SetTitle gives the album id the title title.
 func (s *Store) SetTitle(ctx context.Context, id, title string) error {

@@ -120,6 +120,7 @@ Shoebox's small TypeScript islands use the same tools.
 | Go standard library | almost everything | yes | — |
 | `golang.org/x/crypto` (argon2, acme/autocert) | password hashing, Let's Encrypt | yes | accept: Go team |
 | `golang.org/x/image` | WebP/TIFF decoding, resampling kernels | yes | accept: Go team, already used by osmbase |
+| `golang.org/x/text` | the order of album titles (Unicode's collation) | yes | accepted 2026-12-04: Go team |
 | a SQLite driver | the standalone database | yes | accept; which one is [Decision 3](#decision-3-storage) |
 | `jackc/pgx` | PostgreSQL, if and when | yes | accept later: the standard driver |
 | `spf13/cobra` + `wisborg/cobrakit` | the CLI | yes | accept: already used across the workspace |
@@ -826,6 +827,7 @@ parallel import, duplicates, albums within albums, site themes.*
 | sources | topic folders and Apple Photos, mostly JPEG and HEIC | [HEIC, and Apple Photos](#heic-and-apple-photos) |
 | albums within albums | one kind of album, holding photos, albums or both; access inherited by default | [Albums within albums](#albums-within-albums) |
 | a small photo's size | served at its own size, which gives its pixel size away, rather than only below it | [The media pipeline](#the-media-pipeline) |
+| album titles' order | Unicode's default collation (CLDR's root), numbers by their value, until site settings choose a language | `internal/store` (`byTitle`) |
 
 Still to be settled by measurement rather than preference: the SQLite driver (phase 2), whether
 `tsgo` replaces the `typescript` package (phase 0), whether HEIC needs the Swift helper

@@ -15,12 +15,12 @@ are kept apart from the tools' (`docs/plan.md`, "Dependencies").
 | `modernc.org/mathutil`, `modernc.org/memory` | libc's | the driver's | Jan Mercl | BSD-3-Clause (`NOTICE`) | `go.sum` |
 | `github.com/dustin/go-humanize`, `github.com/google/uuid`, `github.com/remyoudompheng/bigfft`, and on macOS and Windows `github.com/mattn/go-isatty` and `github.com/ncruces/go-strftime` | libc's and mathutil's | the driver's | their authors | MIT, BSD-3-Clause, BSD-3-Clause, MIT, MIT (`NOTICE`) | `go.sum` |
 | `golang.org/x/sys` | libc's and memory's system calls | the driver's | the Go team | BSD-3-Clause (`NOTICE`) | `go.sum` |
-| `golang.org/x/text` v0.44.0 (`collate`, `language`) | albums ordered by title as Unicode orders text (`internal/store`): Å with A, Æ as "ae", letters before their case | Unicode's collation algorithm and CLDR's tables are large, and the standard library has neither; SQLite orders by code point past ASCII. CLDR's root order, not a language's: decided with the user, 2026-12-04 | the Go team | BSD-3-Clause, and its PATENTS grant (`NOTICE`) | `go.sum`. v0.44.0, some weeks old when added |
+| `golang.org/x/text` v0.44.0 (`collate`, `language`) | albums ordered by title as Unicode orders text (`internal/store`): Å with A, Æ as "ae", letters before their case | Unicode's collation algorithm and CLDR's tables are large, and the standard library has neither; SQLite orders by code point past ASCII. CLDR's root order, not a language's, and numbers by their value: decided with the user, 2026-12-04. Its tables are of Unicode 6.2 and CLDR 23 (2013): what Unicode has added since, most emoji among it, it ranks by code point after every letter, so titles that begin with neither a letter nor a digit are put first, together, before it compares them | the Go team | BSD-3-Clause, and its PATENTS grant (`NOTICE`) | `go.sum`. v0.44.0, some weeks old when added |
 
-The modules the driver's own `go.mod` requires besides these (its tests', its code
-generators') are in the module graph, and `go mod verify` checks them, but no package of
-theirs is built into `shoebox`: `go list -deps ./cmd/shoebox` shows what is, for each
-`GOOS`.
+The modules the driver's and x/text's own `go.mod` files require besides these (their
+tests', their code generators': x/text's raised `golang.org/x/sync` to v0.25.0 when it was
+added) are in the module graph, and `go mod verify` checks them, but no package of theirs is
+built into `shoebox`: `go list -deps ./cmd/shoebox` shows what is, for each `GOOS`.
 
 ## Code that follows another's
 
