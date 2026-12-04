@@ -575,9 +575,9 @@ func sorted(t *testing.T, ts []string) (all, published []string) {
 
 // By title, in Unicode's default collation: letters before their accents
 // and case, so that \u00c5 is sorted with A, \u00c6 as "ae", \u00d8 with O,
-// and lower case before upper; numbers by their value; titles that begin
-// with neither a letter nor a digit first, emoji old and new together; then
-// as written, then by id. In both lists.
+// and lower case before upper; numbers by their value; emoji, old and new,
+// as one symbol, before digits and letters; then as written, then by id.
+// In both lists.
 func TestAlbumsByTitleCollated(t *testing.T) {
 	in := []string{"Zanzibar", "anniversary", "\u00c5rhus", "\u00e5rhus", "Anniversary", "beach",
 		"\u00c6r\u00f8", "Adam", "\u00d8resund", "Odense", "Oz", "Af", "Day 10", "Day 2", "Day 1",
@@ -595,13 +595,15 @@ func TestAlbumsByTitleCollated(t *testing.T) {
 }
 
 // Two titles the collation takes for one -- the same text, an accent apart
-// and composed -- are ordered as written, not by id; two the same, by id,
-// whatever order they were made in. Where only byTitle orders them: neither
-// list is ordered by SQL, and these were made against their ids' order.
+// and composed -- are ordered as written, not by id (here the two orders
+// differ: the composed has the smaller id, the decomposed the smaller
+// bytes); two the same, by id, whatever order they were made in. Where only
+// byTitle orders them: neither list is ordered by SQL, and these were made
+// against their ids' order.
 func TestAlbumsByTitleAsWritten(t *testing.T) {
 	s, _ := open(t)
 	ctx := t.Context()
-	for _, a := range [][2]string{{"b9", "Trip"}, {"b8", "Caf\u00e9"}, {"b7", "Cafe\u0301"}, {"b1", "Trip"}} {
+	for _, a := range [][2]string{{"b9", "Trip"}, {"b8", "Cafe\u0301"}, {"b7", "Caf\u00e9"}, {"b1", "Trip"}} {
 		if _, _, err := albumOf(t, s, "/"+a[0], a[0], a[1]); err != nil {
 			t.Fatal(err)
 		}
@@ -613,7 +615,7 @@ func TestAlbumsByTitleAsWritten(t *testing.T) {
 	noErr(t, err)
 	all := titles(albums, func(a Album) string { return a.Title + " " + a.ID })
 	pubs := titles(pub, func(p Published) string { return p.Title + " " + p.ID })
-	want := []string{"Cafe\u0301 b7", "Caf\u00e9 b8", "Trip b1", "Trip b9"}
+	want := []string{"Cafe\u0301 b8", "Caf\u00e9 b7", "Trip b1", "Trip b9"}
 	if !slices.Equal(all, want) || !slices.Equal(pubs, want) {
 		t.Errorf("%q, %q; want %q", all, pubs, want)
 	}
@@ -703,6 +705,27 @@ func TestAlbumShownAndPhotoIn(t *testing.T) {
 func TestAlbumsByTitleEmojiBlocks(t *testing.T) {
 	in := []string{"\U0001F998 A", "\u2764 B", "\U0001FA90 C", "2019", "Adam", "\u2764 A"}
 	want := []string{"\u2764 A a05", "\U0001F998 A a00", "\u2764 B a01", "\U0001FA90 C a02", "2019 a03", "Adam a04"}
+	all, pub := sorted(t, in)
+	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
+		t.Errorf("Albums:\n%q\nPublishedAlbums:\n%q\nwant\n%q", all, pub, want)
+	}
+}
+
+// An emoji is what Unicode's data says it is, a sequence drawn as one as
+// one: a skin tone, a flag, a family, a keycap, and emoji outside the
+// blocks of most (\u23f8, \u231a, \u25b6, \u2b50) are each one symbol,
+// ordered by what follows; enclosed digits and letters (\u2776, \U0001F130)
+// are not emoji, and sort with what they enclose.
+func TestAlbumsByTitleEmojiSequences(t *testing.T) {
+	in := []string{"\U0001F384 Zoo", "\U0001F44D\U0001F3FD Apple", "\U0001F1E9\U0001F1F0 Denmark", "\u23f8 Paused",
+		"\u231a Watches", "\u25b6 Videos", "\u2b50 Favourites", "\u2776 Day One", "\U0001F130 Team", "Adam", "Zoo",
+		"Christmas \u23f8", "Christmas Eve", "\U0001F468\u200d\U0001F469\u200d\U0001F467 Family", "Christmas 2019",
+		"1\ufe0f\u20e3 One", "1 One"}
+	want := []string{"\U0001F44D\U0001F3FD Apple a01", "\U0001F1E9\U0001F1F0 Denmark a02",
+		"\U0001F468\u200d\U0001F469\u200d\U0001F467 Family a13", "\u2b50 Favourites a06", "1\ufe0f\u20e3 One a15",
+		"\u23f8 Paused a03", "\u25b6 Videos a05", "\u231a Watches a04", "\U0001F384 Zoo a00", "\u2776 Day One a07",
+		"1 One a16", "\U0001F130 Team a08", "Adam a09", "Christmas \u23f8 a11", "Christmas 2019 a14",
+		"Christmas Eve a12", "Zoo a10"}
 	all, pub := sorted(t, in)
 	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
 		t.Errorf("Albums:\n%q\nPublishedAlbums:\n%q\nwant\n%q", all, pub, want)

@@ -25,6 +25,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/wisborg/shoebox/internal/emoji"
 	"github.com/wisborg/shoebox/internal/fsync"
 	"golang.org/x/text/collate"
 	"golang.org/x/text/language"
@@ -373,8 +374,7 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	c := titleCollator()
-	slices.SortStableFunc(out, func(a, b Album) int { return byTitle(c, a, b) })
+	sortByTitle(out, func(a Album) Album { return a })
 	return out, nil
 }
 
@@ -387,47 +387,65 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 // order, not a language's (Danish's puts Æ, Ø, Å after Z): decided with
 // the user, 2026-12-04, until Shoebox has site settings to choose one by.
 //
-// Emoji are compared as one symbol, wherever they are (titleKey): x/text's
-// tables are of Unicode 6.2 and CLDR 23 (2013), and what Unicode has added
-// since, most emoji among it, they rank by code point after every letter,
-// while what it had they rank before; so titles with emoji would be split
-// between the top of the list and the bottom. As one symbol, they come
-// before digits and letters, as the tables have symbols, and titles that
-// differ only in which emoji they hold are ordered as written. What else
-// Unicode has added since 2013 -- letters of a few scripts -- is still
-// ranked after every letter. And a number is ranked after the digit-like
+// Emoji are compared as one symbol, wherever they are, a sequence drawn as
+// one emoji as one (titleKey): x/text's tables are of Unicode 6.2 and CLDR
+// 23 (2013), and what Unicode has added since, most emoji among it, they
+// rank by code point after every letter, while what it had they rank
+// before; so titles with emoji would be split between the top of the list
+// and the bottom. As one symbol, they come before digits and letters, as
+// the tables have symbols, and titles that differ only in which emoji they
+// hold are ordered as written. What Unicode tells an emoji by is its own
+// data (internal/emoji). What else it has added since 2013 -- letters of a
+// few scripts, some symbols and currency signs (₿) -- is still ranked
+// after every letter. And a number is ranked after the digit-like
 // characters x/text does not read as one (½, ²): "Day ½" before
 // "Day 0".
 //
 // c is the collator to compare with: one a sort, as one is not safe to
 // share between goroutines. SQL's ORDER BY is not used: SQLite knows
 // nothing of collation past ASCII.
-func byTitle(c *collate.Collator, a, b Album) int {
-	if r := c.CompareString(titleKey(a.Title), titleKey(b.Title)); r != 0 {
+func byTitle(c *collate.Collator, a, b titled) int {
+	if r := c.CompareString(a.key, b.key); r != 0 {
 		return r
 	}
-	if r := strings.Compare(a.Title, b.Title); r != 0 {
+	if r := strings.Compare(a.album.Title, b.album.Title); r != 0 {
 		return r
 	}
-	return strings.Compare(a.ID, b.ID)
+	return strings.Compare(a.album.ID, b.album.ID)
+}
+
+// titled is an album with its title's key (titleKey).
+type titled struct {
+	key   string
+	album Album
+}
+
+// sortByTitle sorts xs by their albums' titles (byTitle), each title's key
+// made once.
+func sortByTitle[T any](xs []T, album func(T) Album) {
+	type keyed struct {
+		t titled
+		x T
+	}
+	ks := make([]keyed, len(xs))
+	for i, x := range xs {
+		a := album(x)
+		ks[i] = keyed{titled{titleKey(a.Title), a}, x}
+	}
+	c := titleCollator()
+	slices.SortStableFunc(ks, func(a, b keyed) int { return byTitle(c, a.t, b.t) })
+	for i, k := range ks {
+		xs[i] = k.x
+	}
 }
 
 // emojiAs is the one symbol emoji are compared as (byTitle): a star, which
-// Unicode 6.2 had, and so the tables rank among the symbols.
+// Unicode 6.2 had, and so the tables rank among the symbols, and which is
+// not itself an emoji.
 const emojiAs = '\u2605'
 
-// titleKey is title as byTitle compares it: each character of Unicode's
-// blocks of emoji -- Miscellaneous Symbols and Dingbats (U+2600-27BF), and
-// those of the plane past (U+1F000-1FAFF, skin tones among them) -- as
-// emojiAs.
-func titleKey(title string) string {
-	return strings.Map(func(r rune) rune {
-		if '\u2600' <= r && r <= '\u27bf' || '\U0001F000' <= r && r <= '\U0001FAFF' {
-			return emojiAs
-		}
-		return r
-	}, title)
-}
+// titleKey is title as byTitle compares it: each emoji in it as emojiAs.
+func titleKey(title string) string { return emoji.Replace(title, emojiAs) }
 
 // titleCollator is a collator of the order byTitle sorts by.
 func titleCollator() *collate.Collator { return collate.New(language.Und, collate.Numeric) }
@@ -659,8 +677,7 @@ func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
 	for i := range out {
 		out[i].Cover = covers[out[i].ID]
 	}
-	c := titleCollator()
-	slices.SortStableFunc(out, func(a, b Published) int { return byTitle(c, a.Album, b.Album) })
+	sortByTitle(out, func(p Published) Album { return p.Album })
 	return out, nil
 }
 

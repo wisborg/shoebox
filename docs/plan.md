@@ -121,6 +121,7 @@ Shoebox's small TypeScript islands use the same tools.
 | `golang.org/x/crypto` (argon2, acme/autocert) | password hashing, Let's Encrypt | yes | accept: Go team |
 | `golang.org/x/image` | WebP/TIFF decoding, resampling kernels | yes | accept: Go team, already used by osmbase |
 | `golang.org/x/text` | the order of album titles (Unicode's collation) | yes | accepted 2026-12-04: Go team |
+| Unicode's `emoji-data.txt` | which characters are emoji, for the order of album titles | yes (embedded) | accepted 2026-12-04: Unicode, Inc., pinned by SHA-256 |
 | a SQLite driver | the standalone database | yes | accept; which one is [Decision 3](#decision-3-storage) |
 | `jackc/pgx` | PostgreSQL, if and when | yes | accept later: the standard driver |
 | `spf13/cobra` + `wisborg/cobrakit` | the CLI | yes | accept: already used across the workspace |

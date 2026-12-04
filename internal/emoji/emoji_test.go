@@ -1,0 +1,134 @@
+package emoji
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"testing"
+)
+
+// The embedded data is the file of Unicode 17.0, as published: a changed
+// copy fails here until DEPENDENCIES.md, which names this sum, is changed
+// with it.
+func TestData(t *testing.T) {
+	sum := sha256.Sum256([]byte(data))
+	if got, want := hex.EncodeToString(sum[:]), "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b"; got != want {
+		t.Errorf("emoji-data.txt: SHA-256 %s, want %s", got, want)
+	}
+	if !strings.Contains(data, "\n# Version: 17.0\n") {
+		t.Error("emoji-data.txt: not of version 17.0")
+	}
+	spans := pictographic()
+	for i, s := range spans {
+		if s.lo > s.hi || i > 0 && s.lo <= spans[i-1].hi+1 {
+			t.Errorf("span %d: U+%04X-%04X", i, s.lo, s.hi)
+		}
+	}
+}
+
+// What Unicode counts as Extended_Pictographic, and what it does not.
+func TestPictographic(t *testing.T) {
+	for _, c := range []struct {
+		r    rune
+		want bool
+	}{
+		{'\u00a9', true},      // the first: copyright
+		{'\u00a8', false},     // before it
+		{'\u00aa', false},     // after it
+		{'\U0001FFFD', true},  // the last, set aside for emoji to come
+		{'\U0001FFFE', false}, // after it
+		{'\u2122', true},      // trade mark
+		{'\u231a', true},      // watch
+		{'\u23f8', true},      // pause
+		{'\u25b6', true},      // play
+		{'\u2b50', true},      // star
+		{'\u2764', true},      // heart
+		{'\U0001F004', true},  // mahjong tile
+		{'\U0001F384', true},  // Christmas tree
+		{'\U0001FA90', true},  // ringed planet
+		{'\u2605', false},     // black star, text
+		{'\u2460', false},     // circled digit one
+		{'\u24b6', false},     // circled A
+		{'\u2776', false},     // dingbat negative circled digit one
+		{'\U0001F130', false}, // squared A
+		{'\U0001F1E9', false}, // regional indicator D
+		{'\U0001F3FB', false}, // skin tone
+		{'\u20bf', false},     // bitcoin sign
+		{'A', false},
+		{'1', false},
+		{'\ufffd', false}, // replacement character
+	} {
+		if got := Pictographic(c.r); got != c.want {
+			t.Errorf("Pictographic(U+%04X) = %v, want %v", c.r, got, c.want)
+		}
+	}
+}
+
+const utf8RuneError = '\ufffd'
+
+// Each emoji, a sequence as one, is replaced by one rune; all else is kept,
+// bytes not of UTF-8 too.
+func TestReplace(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"", ""},
+		{"Adam", "Adam"},
+		{"\U0001F384 Zoo", "* Zoo"},
+		{"Christmas \U0001F384", "Christmas *"},
+		{"\U0001F384\U0001F385", "**"},                            // two, side by side
+		{"\u2764\ufe0f", "*"},                                     // with emoji presentation
+		{"\u00a9\ufe0e 2019", "* 2019"},                           // with text presentation
+		{"\U0001F44D\U0001F3FD Yes", "* Yes"},                     // a skin tone
+		{"\U0001F468\u200d\U0001F469\u200d\U0001F467 Us", "* Us"}, // a family
+		{"\U0001F3C3\u200d\u2640\ufe0f Run", "* Run"},             // a person at a task
+		{"\U0001F3F3\ufe0f\u200d\U0001F308", "*"},                 // a rainbow flag
+		{"\U0001F1E9\U0001F1F0 Denmark", "* Denmark"},             // a country's flag
+		{"\U0001F1E9\U0001F1F0\U0001F1E9", "**"},                  // a flag, and a letter alone
+		{"\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F", "*"}, // a region's flag
+		{"1\ufe0f\u20e3 One", "* One"}, // a keycap
+		{"#\u20e3", "*"},               // one not fully qualified
+		{"1\ufe0f", "1\ufe0f"},         // a digit, not a keycap
+		{"2019", "2019"},
+		{"\U0001F384\u200d", "*\u200d"},                      // a joiner joining nothing
+		{"\U0001F384\u200dA", "*\u200dA"},                    // nor a letter
+		{"\U0001F3FB\ufe0f\u200d", "\U0001F3FB\ufe0f\u200d"}, // each alone, kept
+		{"\u24b6 \u2776 \u2460 \U0001F130 \u20bf", "\u24b6 \u2776 \u2460 \U0001F130 \u20bf"},
+		{"\u23f8 \u231a \u25b6 \u2b50 \u2122", "* * * * *"},
+		{"\xff\U0001F384\xfe", "\xff*\xfe"},
+		{"\xf0\x9f\x8e", "\xf0\x9f\x8e"}, // an emoji cut short
+	} {
+		if got := Replace(c.in, '*'); got != c.want {
+			t.Errorf("Replace(%+q) = %+q, want %+q", c.in, got, c.want)
+		}
+	}
+}
+
+// parse reads the format, joins spans that touch, and refuses what it
+// cannot read.
+func TestParse(t *testing.T) {
+	spans, err := parse("# a comment\n\n0023 ; Emoji # hash\n00A9 ; Extended_Pictographic # c\n00AA..00AB;Extended_Pictographic\n203C ; Extended_Pictographic\n1F000..1F0FF ; Extended_Pictographic\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []span{{0xa9, 0xab}, {0x203c, 0x203c}, {0x1f000, 0x1f0ff}}; len(spans) != len(want) || spans[0] != want[0] || spans[1] != want[1] || spans[2] != want[2] {
+		t.Errorf("%x, want %x", spans, want)
+	}
+	for _, bad := range []string{
+		"",
+		"0023 ; Emoji\n",
+		"00A9 Extended_Pictographic\n",
+		"00A9 ; Extended_Pictographic ; more\n",
+		"A9 ; Extended_Pictographic\n",
+		"0000A9 ; Extended_Pictographic\n00AA0000 ; Extended_Pictographic\n",
+		"110000 ; Extended_Pictographic\n",
+		"00G9 ; Extended_Pictographic\n",
+		"-0A9 ; Extended_Pictographic\n",
+		"00AB..00A9 ; Extended_Pictographic\n",
+		"00A9.. ; Extended_Pictographic\n",
+		"00B0 ; Extended_Pictographic\n00A9 ; Extended_Pictographic\n",
+		"00A9..00B0 ; Extended_Pictographic\n00B0 ; Extended_Pictographic\n",
+	} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("parse(%q): no error", bad)
+		}
+	}
+}

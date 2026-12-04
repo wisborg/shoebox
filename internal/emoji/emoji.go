@@ -1,0 +1,188 @@
+// Package emoji tells emoji from other text by Unicode's own data, and
+// replaces each emoji in a text with one rune: a whole sequence of code
+// points that is drawn as one emoji -- a flag, a keycap, a person of a skin
+// tone, a family joined by zero-width joiners -- as one.
+//
+// The data is Unicode's emoji-data.txt, of Unicode 17.0 (Unicode, Inc.;
+// Unicode License V3, in NOTICE), embedded as it was published, and read
+// the first time it is asked of. Its Extended_Pictographic property is
+// what an emoji is here: the emoji Unicode has, and the code points it has
+// set aside for emoji to come, so that an emoji added after 17.0 is known
+// already; and not the enclosed letters and digits (Ⓐ, ❶), which are text.
+// The test pins the file's SHA-256, so a changed copy fails until
+// DEPENDENCIES.md says which it is.
+package emoji
+
+import (
+	_ "embed"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+//go:embed emoji-data.txt
+var data string
+
+// span is code points lo to hi, both included.
+type span struct{ lo, hi rune }
+
+// pictographic is data's Extended_Pictographic, in order, spans that touch
+// joined. The data is fixed and tested, so a fault in reading it is a
+// fault in the build: it panics.
+var pictographic = sync.OnceValue(func() []span {
+	spans, err := parse(data)
+	if err != nil {
+		panic("emoji: " + err.Error())
+	}
+	return spans
+})
+
+// parse reads the Extended_Pictographic spans of a file of emoji-data.txt's
+// format: lines of "<code point>[..<code point>] ; <property>", each code
+// point in hex, comments from "#". It refuses a line it cannot read, a span
+// out of order or overlapping the one before, and a file with none.
+func parse(text string) ([]span, error) {
+	var spans []span
+	for i, line := range strings.Split(text, "\n") {
+		if c := strings.IndexByte(line, '#'); c >= 0 {
+			line = line[:c]
+		}
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Split(line, ";")
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("line %d: not <code points> ; <property>", i+1)
+		}
+		if strings.TrimSpace(fields[1]) != "Extended_Pictographic" {
+			continue
+		}
+		lo, hi, ok := strings.Cut(strings.TrimSpace(fields[0]), "..")
+		if !ok {
+			hi = lo
+		}
+		a, errA := codePoint(lo)
+		b, errB := codePoint(hi)
+		if errA != nil || errB != nil || a > b {
+			return nil, fmt.Errorf("line %d: not a span of code points: %q", i+1, strings.TrimSpace(fields[0]))
+		}
+		switch n := len(spans); {
+		case n > 0 && a <= spans[n-1].hi:
+			return nil, fmt.Errorf("line %d: U+%04X out of order", i+1, a)
+		case n > 0 && a == spans[n-1].hi+1:
+			spans[n-1].hi = b
+		default:
+			spans = append(spans, span{a, b})
+		}
+	}
+	if len(spans) == 0 {
+		return nil, fmt.Errorf("no Extended_Pictographic")
+	}
+	return spans, nil
+}
+
+// codePoint reads a code point written in hex, four to six digits.
+func codePoint(s string) (rune, error) {
+	if len(s) < 4 || len(s) > 6 {
+		return 0, fmt.Errorf("%q: not four to six hex digits", s)
+	}
+	n, err := strconv.ParseUint(s, 16, 32)
+	if err != nil || n > utf8.MaxRune {
+		return 0, fmt.Errorf("%q: not a code point", s)
+	}
+	return rune(n), nil
+}
+
+// Pictographic reports whether r is Extended_Pictographic.
+func Pictographic(r rune) bool {
+	spans := pictographic()
+	_, found := slices.BinarySearchFunc(spans, r, func(s span, r rune) int {
+		switch {
+		case s.hi < r:
+			return -1
+		case s.lo > r:
+			return 1
+		}
+		return 0
+	})
+	return found
+}
+
+// Replace returns s with each emoji in it replaced by with, and all else as
+// it was, bytes not of UTF-8 too. An emoji is one of:
+//
+//   - a pictographic code point (Pictographic), with the presentation
+//     selectors (U+FE0E, U+FE0F), skin tones (U+1F3FB-1F3FF) and tags
+//     (U+E0020-E007F, as of a region's flag) that follow it, and each
+//     further one joined to it by a zero-width joiner (U+200D), with its
+//     own: a family, a person at a task;
+//   - two regional indicators (U+1F1E6-1F1FF), a country's flag, or one
+//     alone;
+//   - a keycap: a digit, "#" or "*", then perhaps U+FE0F, then U+20E3.
+//
+// A selector, skin tone or joiner on its own is left as it is.
+func Replace(s string, with rune) string {
+	var b strings.Builder
+	for len(s) > 0 {
+		if n := length(s); n > 0 {
+			b.WriteRune(with)
+			s = s[n:]
+			continue
+		}
+		_, n := utf8.DecodeRuneInString(s)
+		b.WriteString(s[:n])
+		s = s[n:]
+	}
+	return b.String()
+}
+
+const joiner = "\u200d"
+
+// length is the length in bytes of the emoji s begins with, or 0.
+func length(s string) int {
+	r, n := utf8.DecodeRuneInString(s)
+	switch {
+	case regional(r):
+		if r, m := utf8.DecodeRuneInString(s[n:]); regional(r) {
+			n += m
+		}
+		return n
+	case '0' <= r && r <= '9' || r == '#' || r == '*':
+		rest := strings.TrimPrefix(s[n:], "\ufe0f")
+		if strings.HasPrefix(rest, "\u20e3") {
+			return len(s) - len(rest) + len("\u20e3")
+		}
+		return 0
+	case !Pictographic(r):
+		return 0
+	}
+	n += modifiers(s[n:])
+	for strings.HasPrefix(s[n:], joiner) {
+		r, m := utf8.DecodeRuneInString(s[n+len(joiner):])
+		if !Pictographic(r) {
+			break
+		}
+		n += len(joiner) + m
+		n += modifiers(s[n:])
+	}
+	return n
+}
+
+// regional reports whether r is a regional indicator, a letter of a flag.
+func regional(r rune) bool { return '\U0001F1E6' <= r && r <= '\U0001F1FF' }
+
+// modifiers is the length in bytes of the presentation selectors, skin
+// tones and tags s begins with.
+func modifiers(s string) int {
+	n := 0
+	for {
+		r, m := utf8.DecodeRuneInString(s[n:])
+		if r != '\ufe0e' && r != '\ufe0f' && !('\U0001F3FB' <= r && r <= '\U0001F3FF') && !('\U000E0020' <= r && r <= '\U000E007F') {
+			return n
+		}
+		n += m
+	}
+}

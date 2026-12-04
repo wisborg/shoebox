@@ -15,7 +15,7 @@ are kept apart from the tools' (`docs/plan.md`, "Dependencies").
 | `modernc.org/mathutil`, `modernc.org/memory` | libc's | the driver's | Jan Mercl | BSD-3-Clause (`NOTICE`) | `go.sum` |
 | `github.com/dustin/go-humanize`, `github.com/google/uuid`, `github.com/remyoudompheng/bigfft`, and on macOS and Windows `github.com/mattn/go-isatty` and `github.com/ncruces/go-strftime` | libc's and mathutil's | the driver's | their authors | MIT, BSD-3-Clause, BSD-3-Clause, MIT, MIT (`NOTICE`) | `go.sum` |
 | `golang.org/x/sys` | libc's and memory's system calls | the driver's | the Go team | BSD-3-Clause (`NOTICE`) | `go.sum` |
-| `golang.org/x/text` v0.44.0 (`collate`, `language`) | albums ordered by title as Unicode orders text (`internal/store`): Å with A, Æ as "ae", letters before their case | Unicode's collation algorithm and CLDR's tables are large, and the standard library has neither; SQLite orders by code point past ASCII. CLDR's root order, not a language's, and numbers by their value: decided with the user, 2026-12-04. Its tables are of Unicode 6.2 and CLDR 23 (2013): what Unicode has added since, most emoji among it, it ranks by code point after every letter, while what Unicode had it ranks before, so emoji, wherever they are in a title, are compared as one symbol it knows (before digits and letters); the few letters of scripts added since are still ranked after every letter | the Go team | BSD-3-Clause, and its PATENTS grant (`NOTICE`) | `go.sum`. v0.44.0, some weeks old when added |
+| `golang.org/x/text` v0.44.0 (`collate`, `language`) | albums ordered by title as Unicode orders text (`internal/store`): Å with A, Æ as "ae", letters before their case | Unicode's collation algorithm and CLDR's tables are large, and the standard library has neither; SQLite orders by code point past ASCII. CLDR's root order, not a language's, and numbers by their value: decided with the user, 2026-12-04. Its tables are of Unicode 6.2 and CLDR 23 (2013): what Unicode has added since, most emoji among it, it ranks by code point after every letter, while what Unicode had it ranks before, so emoji, wherever they are in a title, are compared as one symbol it knows (before digits and letters), told by Unicode's own data (below); the few letters, symbols and currency signs added since are still ranked after every letter | the Go team | BSD-3-Clause, and its PATENTS grant (`NOTICE`) | `go.sum`. v0.44.0, some weeks old when added |
 
 The modules the driver's and x/text's own `go.mod` files require besides these (their
 tests', their code generators': x/text's raised `golang.org/x/sync` to v0.25.0 when it was
@@ -27,6 +27,12 @@ built into `shoebox`: `go list -deps ./cmd/shoebox` shows what is, for each `GOO
 | what | for | follows | licence | kept in step by |
 |---|---|---|---|---|
 | `internal/thumbhash`, the ThumbHash encoder and decoder, built into the binary | each photo's placeholder, made at import | ThumbHash's reference implementation (Evan Wallace), the format's only definition; a copy of Clack's `tools/internal/thumbhash`, ours | ours, Apache-2.0; it carries the reference implementation's MIT notice (`NOTICE`) | `testdata/thumbhash.json`, a copy of Clack's shared fixture, which its tests must reproduce byte for byte: so what Shoebox makes is what Clack's decoder is tested on. The gates (`thumbhash`) hold the code, past its package comment, and the fixture to Clack's at the pinned commit, so a pin moved to a Clack whose encoder changed fails until they are copied again |
+
+## Data
+
+| what | for | from | licence | checked by |
+|---|---|---|---|---|
+| `internal/emoji/emoji-data.txt`, Unicode 17.0's emoji data, embedded in the binary | which characters are emoji (`Extended_Pictographic`), so that album titles with emoji sort together (`internal/store`): neither x/text nor Go's `unicode` has the property, and a guess by blocks of code points was wrong both ways (decided with the user, 2026-12-04) | `https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-data.txt`, as published (Unicode, Inc.) | Unicode License V3 (`NOTICE`) | its SHA-256, `2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b`, held by `internal/emoji`'s test, which fails on any other copy. A newer Unicode's file is taken by replacing it and that sum together |
 
 ## Served to the browser
 
