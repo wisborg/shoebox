@@ -9,7 +9,6 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"embed"
@@ -388,21 +387,23 @@ func (s *Store) Albums(ctx context.Context) ([]Album, error) {
 // order, not a language's (Danish's puts Æ, Ø, Å after Z): decided with
 // the user, 2026-12-04, until Shoebox has site settings to choose one by.
 //
-// Titles that begin with neither a letter nor a digit -- with an emoji, a
-// symbol, a mark of punctuation -- come first, all of them. x/text's tables
-// are of Unicode 6.2 and CLDR 23 (2013): a character Unicode has added
-// since, as most emoji, is ranked by its code point after every letter,
-// while one it had is ranked before them, and so titles that begin with
-// emoji would be split between the top of the list and the bottom.
+// Emoji are compared as one symbol, wherever they are (titleKey): x/text's
+// tables are of Unicode 6.2 and CLDR 23 (2013), and what Unicode has added
+// since, most emoji among it, they rank by code point after every letter,
+// while what it had they rank before; so titles with emoji would be split
+// between the top of the list and the bottom. As one symbol, they come
+// before digits and letters, as the tables have symbols, and titles that
+// differ only in which emoji they hold are ordered as written. What else
+// Unicode has added since 2013 -- letters of a few scripts -- is still
+// ranked after every letter. And a number is ranked after the digit-like
+// characters x/text does not read as one (½, ²): "Day ½" before
+// "Day 0".
 //
 // c is the collator to compare with: one a sort, as one is not safe to
 // share between goroutines. SQL's ORDER BY is not used: SQLite knows
 // nothing of collation past ASCII.
 func byTitle(c *collate.Collator, a, b Album) int {
-	if r := cmp.Compare(lettered(a.Title), lettered(b.Title)); r != 0 {
-		return r
-	}
-	if r := c.CompareString(a.Title, b.Title); r != 0 {
+	if r := c.CompareString(titleKey(a.Title), titleKey(b.Title)); r != 0 {
 		return r
 	}
 	if r := strings.Compare(a.Title, b.Title); r != 0 {
@@ -411,13 +412,21 @@ func byTitle(c *collate.Collator, a, b Album) int {
 	return strings.Compare(a.ID, b.ID)
 }
 
-// lettered is 1 if title begins with a letter or a digit, 0 if not.
-func lettered(title string) int {
-	r, _ := utf8.DecodeRuneInString(title)
-	if unicode.IsLetter(r) || unicode.IsDigit(r) {
-		return 1
-	}
-	return 0
+// emojiAs is the one symbol emoji are compared as (byTitle): a star, which
+// Unicode 6.2 had, and so the tables rank among the symbols.
+const emojiAs = '\u2605'
+
+// titleKey is title as byTitle compares it: each character of Unicode's
+// blocks of emoji -- Miscellaneous Symbols and Dingbats (U+2600-27BF), and
+// those of the plane past (U+1F000-1FAFF, skin tones among them) -- as
+// emojiAs.
+func titleKey(title string) string {
+	return strings.Map(func(r rune) rune {
+		if '\u2600' <= r && r <= '\u27bf' || '\U0001F000' <= r && r <= '\U0001FAFF' {
+			return emojiAs
+		}
+		return r
+	}, title)
 }
 
 // titleCollator is a collator of the order byTitle sorts by.

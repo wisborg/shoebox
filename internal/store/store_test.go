@@ -595,15 +595,45 @@ func TestAlbumsByTitleCollated(t *testing.T) {
 }
 
 // Two titles the collation takes for one -- the same text, an accent apart
-// and composed -- are ordered as written, not by id, so that the order is
-// the same whatever their ids; two the same, by id. Where only byTitle
-// orders them: neither list is ordered by SQL.
+// and composed -- are ordered as written, not by id; two the same, by id,
+// whatever order they were made in. Where only byTitle orders them: neither
+// list is ordered by SQL, and these were made against their ids' order.
 func TestAlbumsByTitleAsWritten(t *testing.T) {
-	// By id, the composed first; as written (by bytes), the decomposed.
-	all, pub := sorted(t, []string{"Caf\u00e9", "Cafe\u0301", "Trip", "Trip"})
-	want := []string{"Cafe\u0301 a01", "Caf\u00e9 a00", "Trip a02", "Trip a03"}
+	s, _ := open(t)
+	ctx := t.Context()
+	for _, a := range [][2]string{{"b9", "Trip"}, {"b8", "Caf\u00e9"}, {"b7", "Cafe\u0301"}, {"b1", "Trip"}} {
+		if _, _, err := albumOf(t, s, "/"+a[0], a[0], a[1]); err != nil {
+			t.Fatal(err)
+		}
+		noErr(t, s.SetPublished(ctx, a[0], true))
+	}
+	albums, err := s.Albums(ctx)
+	noErr(t, err)
+	pub, err := s.PublishedAlbums(ctx)
+	noErr(t, err)
+	all := titles(albums, func(a Album) string { return a.Title + " " + a.ID })
+	pubs := titles(pub, func(p Published) string { return p.Title + " " + p.ID })
+	want := []string{"Cafe\u0301 b7", "Caf\u00e9 b8", "Trip b1", "Trip b9"}
+	if !slices.Equal(all, want) || !slices.Equal(pubs, want) {
+		t.Errorf("%q, %q; want %q", all, pubs, want)
+	}
+}
+
+// Emoji, wherever they are, are compared as one symbol, before digits and
+// letters, as the collation's tables know some and not others; what else
+// begins a title -- a character not drawn, a number of another form, a
+// letter in a circle -- is left to the collation, which sorts it with what
+// it is or ignores it.
+func TestAlbumsByTitleEmojiAndOthers(t *testing.T) {
+	in := []string{"\U0001F384 Christmas", "\U0001F998 Kangaroos", "2019", "Adam", "Zanzibar", "\ufeffZanzibar",
+		"\u00bd Marathon", "\u2460 Day One", "\u24b6 Team", "Christmas \U0001F384", "Christmas \U0001F998",
+		"Christmas 2019", "Christmas Eve", "\u200bAdam"}
+	want := []string{"\U0001F384 Christmas a00", "\U0001F998 Kangaroos a01", "\u2460 Day One a07", "\u00bd Marathon a06",
+		"2019 a02", "\u24b6 Team a08", "Adam a03", "\u200bAdam a13", "Christmas \U0001F384 a09", "Christmas \U0001F998 a10",
+		"Christmas 2019 a11", "Christmas Eve a12", "Zanzibar a04", "\ufeffZanzibar a05"}
+	all, pub := sorted(t, in)
 	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
-		t.Errorf("%q, %q; want %q", all, pub, want)
+		t.Errorf("Albums:\n%q\nPublishedAlbums:\n%q\nwant\n%q", all, pub, want)
 	}
 }
 
@@ -664,5 +694,17 @@ func TestAlbumShownAndPhotoIn(t *testing.T) {
 	}
 	if _, err := s.AlbumShown(ctx, "nope"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("no album: %v", err)
+	}
+}
+
+// Emoji of the old block (U+2764, which the tables have) and of the newest
+// (U+1FA90, which they have not) alike are one symbol: ordered by what
+// follows them, then as written.
+func TestAlbumsByTitleEmojiBlocks(t *testing.T) {
+	in := []string{"\U0001F998 A", "\u2764 B", "\U0001FA90 C", "2019", "Adam", "\u2764 A"}
+	want := []string{"\u2764 A a05", "\U0001F998 A a00", "\u2764 B a01", "\U0001FA90 C a02", "2019 a03", "Adam a04"}
+	all, pub := sorted(t, in)
+	if !slices.Equal(all, want) || !slices.Equal(pub, want) {
+		t.Errorf("Albums:\n%q\nPublishedAlbums:\n%q\nwant\n%q", all, pub, want)
 	}
 }
