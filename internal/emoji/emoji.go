@@ -147,13 +147,16 @@ func in(spans []span, r rune) bool {
 // it was, bytes not of UTF-8 too. A pictograph for which text reports true
 // is not an emoji here, and is left as it is with the selectors that follow
 // it and the pictographs of text joined to it -- unless an emoji is asked
-// for: U+FE0F directly after it, or an emoji (not text, or text asked for
-// in turn) joined to it, and it begins an emoji as any other. text is the
+// for: U+FE0F directly after it, or a pictograph that is an emoji (not
+// text, or text asked for in turn) joined to it -- not a flag or a keycap,
+// which a joined sequence does not hold -- and it begins an emoji as any
+// other. text is the
 // caller's say of which pictographs it would rather read as the letters
 // they are drawn as (ℹ, Ⓜ), and may be nil. An emoji is one of:
 //
 //   - a pictographic code point (Pictographic) that is not text, or is
-//     text but asked for as an emoji, with the presentation
+//     text but asked for as an emoji, or a skin tone on its own, which is
+//     drawn as a swatch of its colour, with the presentation
 //     selectors (U+FE0E, U+FE0F), skin tones (U+1F3FB-1F3FF) and tags
 //     (U+E0020-E007F, as of a region's flag) that follow it, and each
 //     further one joined to it by a zero-width joiner (U+200D), with its
@@ -162,7 +165,7 @@ func in(spans []span, r rune) bool {
 //     alone;
 //   - a keycap: a digit, "#" or "*", then perhaps U+FE0F, then U+20E3.
 //
-// A selector, skin tone or joiner on its own is left as it is.
+// A selector or joiner on its own is left as it is.
 func Replace(s string, with rune, text func(rune) bool) string {
 	var b strings.Builder
 	for len(s) > 0 {
@@ -201,7 +204,7 @@ func length(s string, text func(rune) bool) (n int, isEmoji bool) {
 			return len(s) - len(rest) + len("\u20e3"), true
 		}
 		return 0, false
-	case !Pictographic(r):
+	case !Pictographic(r) && !skinTone(r):
 		return 0, false
 	case text != nil && text(r):
 		if asked, k := textRun(s[n:], text); !asked {
@@ -250,6 +253,9 @@ func textRun(s string, text func(rune) bool) (asked bool, n int) {
 	}
 }
 
+// skinTone reports whether r is one of the five skin tones (Emoji_Modifier).
+func skinTone(r rune) bool { return '\U0001F3FB' <= r && r <= '\U0001F3FF' }
+
 // regional reports whether r is a regional indicator, a letter of a flag.
 func regional(r rune) bool { return '\U0001F1E6' <= r && r <= '\U0001F1FF' }
 
@@ -259,7 +265,7 @@ func modifiers(s string) int {
 	n := 0
 	for {
 		r, m := utf8.DecodeRuneInString(s[n:])
-		if r != '\ufe0e' && r != '\ufe0f' && !('\U0001F3FB' <= r && r <= '\U0001F3FF') && !('\U000E0020' <= r && r <= '\U000E007F') {
+		if r != '\ufe0e' && r != '\ufe0f' && !skinTone(r) && !('\U000E0020' <= r && r <= '\U000E007F') {
 			return n
 		}
 		n += m

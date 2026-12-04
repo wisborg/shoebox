@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 )
 
 // The embedded data is the file of Unicode 17.0, as published: a changed
@@ -96,9 +95,12 @@ func TestReplace(t *testing.T) {
 		{"#\u20e3", "*"},               // one not fully qualified
 		{"1\ufe0f", "1\ufe0f"},         // a digit, not a keycap
 		{"2019", "2019"},
-		{"\U0001F384\u200d", "*\u200d"},                      // a joiner joining nothing
-		{"\U0001F384\u200dA", "*\u200dA"},                    // nor a letter
-		{"\U0001F3FB\ufe0f\u200d", "\U0001F3FB\ufe0f\u200d"}, // each alone, kept
+		{"\U0001F384\u200d", "*\u200d"},              // a joiner joining nothing
+		{"\U0001F384\u200dA", "*\u200dA"},            // nor a letter
+		{"\ufe0f\u200d\ufe0e", "\ufe0f\u200d\ufe0e"}, // each alone, kept
+		{"\U0001F3FD Brown", "* Brown"},              // a skin tone alone, a swatch
+		{"\U0001F3FB\ufe0f\u200d", "*\u200d"},        // with its selector, joined to nothing
+		{"\U0001F3FD\u200d\U0001F525", "*"},          // joined to an emoji
 		{"\u24b6 \u2776 \u2460 \U0001F130 \u20bf", "\u24b6 \u2776 \u2460 \U0001F130 \u20bf"},
 		{"\u23f8 \u231a \u25b6 \u2b50 \u2122", "* * * * *"},
 		{"\xff\U0001F384\xfe", "\xff*\xfe"},
@@ -168,6 +170,8 @@ func TestReplaceText(t *testing.T) {
 		{"\u24c2\u200d\u24c2\ufe0f Metro", "* Metro"},                                         // the second asked for
 		{"\u24c2\u200d\u24c2\u200d\U0001F525", "*"},                                           // a third an emoji
 		{"\u24c2\u200d\u24c2\u200d\u24c2 x \U0001F525", "\u24c2\u200d\u24c2\u200d\u24c2 x *"}, // a chain of text, kept
+		{"\u24c2\u200d\U0001F1E9\U0001F1F0", "\u24c2\u200d*"},                                 // a flag joined asks nothing
+		{"\u24c2\U0001F3FD", "\u24c2\U0001F3FD"},                                              // after a pictograph of text, its own
 		{"\U0001F384 \u24c2", "* \u24c2"},
 	} {
 		if got := Replace(c.in, '*', m); got != c.want {
@@ -226,16 +230,18 @@ func TestPresentation(t *testing.T) {
 	}
 }
 
-// A long chain of pictographs of text joined is looked along once: Replace
-// takes time in proportion to its length, not to its square.
+// A long chain of pictographs of text joined is looked along once: text is
+// asked of each link a bounded number of times, not once for each link
+// before it.
 func TestReplaceTextChain(t *testing.T) {
-	m := func(r rune) bool { return r == '\u24c2' }
-	chain := strings.Repeat("\u24c2\u200d", 200000)
-	start := time.Now()
+	var calls int
+	m := func(r rune) bool { calls++; return r == '\u24c2' }
+	const links = 2000
+	chain := strings.Repeat("\u24c2\u200d", links)
 	if got := Replace(chain, '*', m); got != chain {
 		t.Error("the chain was not kept")
 	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Errorf("Replace took %v", d)
+	if calls > 2*links {
+		t.Errorf("text asked %d times of %d links", calls, links)
 	}
 }
