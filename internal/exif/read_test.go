@@ -365,6 +365,12 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 			defer func() { m.CutShort = true }()
 			noExif(m)
 		}},
+		"an exif IFD of 0": {0, long(tagExifIFD, 0), false, func(m *Metadata) {
+			noExif(m)
+		}},
+		"an exif IFD in the header": {0, long(tagExifIFD, 4), false, func(m *Metadata) {
+			noExif(m)
+		}},
 		"an exif IFD of two IFDs": {0, ent{tagExifIFD, typIFD, 2, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 8), 8) }}, false, func(m *Metadata) {
 			noExif(m)
 		}},
@@ -583,6 +589,9 @@ func TestNoFixAtZero(t *testing.T) {
 // A comment in Unicode is UTF-16 in the TIFF's byte order, or the other
 // by its byte-order mark.
 func TestUserCommentInUnicode(t *testing.T) {
+	// A family, of three emoji and two zero-width joiners (written so, not
+	// as the characters, which are invisible in source).
+	family := "Us " + string([]rune{0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467})
 	enc := func(o binary.AppendByteOrder, bom bool, s string) []byte {
 		b := []byte("UNICODE\x00")
 		if bom {
@@ -617,7 +626,23 @@ func TestUserCommentInUnicode(t *testing.T) {
 			"in the other, not all Latin":       {enc(other, false, "Tokyo 東京"), "Tokyo 東京"},
 			"in the other, not Latin, marked":   {enc(other, true, "東京"), "東京"},
 			"in the other, with a mark":         {enc(other, true, "On a hill"), "On a hill"},
-			"in its own, two U+xx00":            {enc(o, false, "一 is one"), "一 is one"},
+			"in its own, one U+xx00 of more":    {enc(o, false, "一 is one"), "一 is one"},
+			"in its own, two U+xx00 of more":    {enc(o, false, "一伀 and more text"), "一伀 and more text"},
+			"in its own, of fewer scripts":      {enc(o, false, "一一一中"), "一一一中"},
+			"Han either way, in its own":        {enc(o, false, "也也"), "也也"},
+			"two U+xx00 alone":                  {enc(o, false, "一一"), "NN"},
+			"Cyrillic, in its own":              {enc(o, false, "Москва"), "Москва"},
+			"Cyrillic, in the other":            {enc(other, false, "Москва"), "Москва"},
+			"Greek, in the other":               {enc(other, false, "Αθήνα"), "Αθήνα"},
+			"Japanese, in its own":              {enc(o, false, "東京タワー"), "東京タワー"},
+			"Japanese, in the other":            {enc(other, false, "東京タワー"), "東京タワー"},
+			"Polish, in the other":              {enc(other, false, "Łódź"), "Łódź"},
+			"an emoji joined, in the other":     {enc(other, false, family), family},
+			"Han of printable bytes":            {enc(o, false, "也也也也"), "也也也也"},
+			"ASCII called Unicode":              {[]byte("UNICODE\x00On a hill!"), ""},
+			"of private use either way":         {append([]byte("UNICODE\x00"), 0xf8, 0xf8, 0xf8, 0xf8), ""},
+			"ending in a dagger":                {enc(o, false, "Died 1944 †"), "Died 1944 †"},
+			"ending in a dagger, the other":     {enc(other, false, "Farfar †"), "Farfar †"},
 			"in its own, half U+xx00":           {enc(o, false, "一伀ab"), "一伀ab"},
 			"in the other, to a NUL, then more": {append(append(enc(other, false, "Hi there"), 0, 0), enc(o, false, "abcdefghijklmnopqrstuvwxyz")[8:]...), "Hi there"},
 			"padded with spaces":                {append(enc(o, false, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
@@ -636,6 +661,60 @@ func TestUserCommentInUnicode(t *testing.T) {
 			if m.UserComment != c.want {
 				t.Errorf("%v, %s: %q, %v; want %q", o, name, m.UserComment, err, c.want)
 			}
+		}
+	}
+}
+
+// printable takes eight printable ASCII bytes or more, a space among
+// them, for ASCII text.
+func TestPrintable(t *testing.T) {
+	for v, want := range map[string]bool{
+		"abc defg":         true,
+		"abc def":          false, // seven
+		"abcdefgh":         false, // no space
+		"abc defg\x7f":     false,
+		"abc defg\x1f":     false,
+		"abc\xc3\xb8 defg": false,
+	} {
+		if got := printable([]byte(v)); got != want {
+			t.Errorf("%q: %v", v, got)
+		}
+	}
+}
+
+// scripts counts the scripts of a reading of UTF-16, but Common's and
+// Inherited's, and refuses one with a character no one writes.
+func TestScripts(t *testing.T) {
+	u16 := func(units ...uint16) []byte {
+		var b []byte
+		for _, u := range units {
+			b = binary.BigEndian.AppendUint16(b, u)
+		}
+		return b
+	}
+	of := func(s string) []byte { return u16(utf16.Encode([]rune(s))...) }
+	long := append(of(strings.Repeat("a", maxJudged)), u16(0xe000)...)
+	for name, c := range map[string]struct {
+		v       []byte
+		scripts int
+		fit     bool
+	}{
+		"Cyrillic":               {of("Москва"), 1, true},
+		"Latin and Han":          {of("Tokyo 東京"), 2, true},
+		"Common alone":           {of("123 !?"), 0, true},
+		"a combining mark":       {u16('e', 0x0301), 1, true},
+		"joiners, tab and lines": {u16('a', 0x200d, 'b', 0x200c, '\t', '\n', '\r'), 1, true},
+		"a pair":                 {of("a\U0001F600"), 1, true},
+		"of private use":         {u16('a', 0xe000), 0, false},
+		"a format character":     {u16('a', 0x200b), 0, false},
+		"a control":              {u16('a', 0x0007), 0, false},
+		"unassigned":             {u16('a', 0x0378), 0, false},
+		"a high surrogate last":  {u16('a', 0xd83d), 0, false},
+		"a high, then no low":    {u16(0xd83d, 'a'), 0, false},
+		"past what is judged":    {long, 1, true},
+	} {
+		if n, fit := scripts(c.v, binary.BigEndian); n != c.scripts || fit != c.fit {
+			t.Errorf("%s: %d, %v; want %d, %v", name, n, fit, c.scripts, c.fit)
 		}
 	}
 }

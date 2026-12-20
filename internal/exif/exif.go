@@ -19,10 +19,10 @@ import (
 var ErrNoOrientation = errors.New("exif: no orientation tag")
 
 // ErrCutShort is an IFD0 that runs past the bytes, of whose entries within
-// them none is the orientation, or the orientation is the last: it, or a
-// second, may have been in those cut off, so how the pixels are to be
-// shown is not known.
-var ErrCutShort = errors.New("exif: IFD0 cut short, with no orientation in what there is of it")
+// them none is the orientation, or the orientation is not followed by one
+// of a later tag: it, or a second, may have been in those cut off, so how
+// the pixels are to be shown is not known.
+var ErrCutShort = errors.New("exif: IFD0 cut short, and an orientation may be in what was cut off")
 
 // tagOrientation is TIFF's Orientation tag, in IFD0.
 const tagOrientation = 0x0112
@@ -62,12 +62,13 @@ func Orientation(tiff []byte) (int, error) {
 		}
 		found, at = int(v), i
 	}
-	// Of an IFD0 cut short, an orientation that is the last entry within
-	// the bytes may have a second after it, cut off, as TIFF has entries in
-	// the order of their tags; one with an entry of a later tag after it
-	// has none.
+	// Of an IFD0 cut short, an orientation may have a second after it, cut
+	// off -- unless the entry after it, within the bytes, is of a later tag:
+	// TIFF has entries in the order of their tags, and of an IFD0 that
+	// keeps that order, a second would follow the first. Not of one that
+	// does not, as many early writers leave it.
 	switch {
-	case !whole && (found == 0 || at == n-1):
+	case !whole && (found == 0 || at == n-1 || order.Uint16(tiff[off+2+(at+1)*12:]) <= tagOrientation):
 		return 0, ErrCutShort
 	case found == 0:
 		return 0, ErrNoOrientation

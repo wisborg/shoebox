@@ -91,38 +91,48 @@ func TestTwoOrientationsAreRefused(t *testing.T) {
 }
 
 // An IFD0 cut short or miscounted has its orientation read of the entries
-// within the bytes, as Read reads the rest.
+// within the bytes, as Read reads the rest -- if the entry after it is of
+// a later tag, so that no second orientation was cut off.
 func TestOrientationOfIFDCutShort(t *testing.T) {
 	for _, order := range []binary.AppendByteOrder{binary.LittleEndian, binary.BigEndian} {
-		tiff := build(order, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{0x010f, 2, 3, 0}, [4]uint32{0x0110, 2, 3, 0})
-		if order == binary.LittleEndian {
-			binary.LittleEndian.PutUint16(tiff[8:], 4)
-		} else {
-			binary.BigEndian.PutUint16(tiff[8:], 4)
-		}
-		if got, err := Orientation(tiff); err != nil || got != 6 {
-			t.Errorf("%v, miscounted: %d, %v", order, got, err)
-		}
-		// Cut into the third entry, five bytes in, and ten: either way the
-		// first two are whole, and the second, of a later tag, says no
-		// second orientation was cut off.
-		for _, into := range []int{5, 10} {
-			end := 8 + 2 + 2*12 + into
-			if got, err := Orientation(tiff[:end:end]); err != nil || got != 6 {
-				t.Errorf("%v, cut short %d bytes into the third entry: %d, %v", order, into, got, err)
+		put := func(b []byte, v uint16) {
+			if order == binary.LittleEndian {
+				binary.LittleEndian.PutUint16(b, v)
+			} else {
+				binary.BigEndian.PutUint16(b, v)
 			}
 		}
-		// The orientation after another, and the last within the bytes.
-		after := build(order, [4]uint32{0x010f, 2, 3, 0}, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{0x011a, 3, 1, 72})
-		end2 := 8 + 2 + 2*12 + 5
-		if got, err := Orientation(after[:end2:end2]); !errors.Is(err, ErrCutShort) {
-			t.Errorf("%v, the orientation second and last: %d, %v; want ErrCutShort", order, got, err)
+		// In the order of their tags: Make, Orientation, XResolution.
+		sorted := build(order, [4]uint32{0x010f, 2, 3, 0}, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{0x011a, 3, 1, 72})
+		miscounted := append([]byte{}, sorted...)
+		put(miscounted[8:], 5)
+		if got, err := Orientation(miscounted); err != nil || got != 6 {
+			t.Errorf("%v, miscounted: %d, %v", order, got, err)
 		}
-		// Cut into the second: the orientation is the last entry there is,
-		// and a second may have followed it.
-		end := 8 + 2 + 12 + 5
-		if got, err := Orientation(tiff[:end:end]); !errors.Is(err, ErrCutShort) {
-			t.Errorf("%v, cut short into the second entry: %d, %v; want ErrCutShort", order, got, err)
+		// Cut into the third entry, five bytes in, and ten: the second, the
+		// orientation, is followed by none within the bytes.
+		for _, into := range []int{5, 10} {
+			end := 8 + 2 + 2*12 + into
+			if got, err := Orientation(sorted[:end:end]); !errors.Is(err, ErrCutShort) {
+				t.Errorf("%v, the orientation last, cut %d bytes into the third: %d, %v; want ErrCutShort", order, into, got, err)
+			}
+		}
+		// With a fourth, cut into: the third, of a later tag, follows it.
+		four := build(order, [4]uint32{0x010f, 2, 3, 0}, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{0x011a, 3, 1, 72}, [4]uint32{0x011b, 3, 1, 72})
+		end := 8 + 2 + 3*12 + 5
+		if got, err := Orientation(four[:end:end]); err != nil || got != 6 {
+			t.Errorf("%v, followed by a later tag, cut short: %d, %v", order, got, err)
+		}
+		// Not in the order of their tags, as early writers leave them: the
+		// entry after the orientation, of an earlier tag, says nothing of
+		// what was cut off -- here, a second orientation.
+		unsorted := build(order, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{0x010f, 2, 3, 0}, [4]uint32{tagOrientation, 3, 1, 3}, [4]uint32{0x0110, 2, 3, 0})
+		if _, err := Orientation(unsorted); err == nil {
+			t.Errorf("%v, two orientations, whole: not refused", order)
+		}
+		end = 8 + 2 + 2*12 + 6
+		if got, err := Orientation(unsorted[:end:end]); !errors.Is(err, ErrCutShort) {
+			t.Errorf("%v, unsorted, cut before the second orientation: %d, %v; want ErrCutShort", order, got, err)
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -53,12 +54,15 @@ type Metadata struct {
 	Flash               *Flash
 
 	// Time: DateTimeOriginal, with its fraction of a second and its
-	// offset from UTC if they are given.
-	Taken *Time
-
-	// Location, and when it was fixed, by the satellites' clock (UTC).
-	Place   *Place
+	// offset from UTC if they are given; and when the GPS fixed the place,
+	// by the satellites' clock (UTC), which is of the time class too --
+	// the time taken, to the second -- though Read gives it only with a
+	// place.
+	Taken   *Time
 	GPSTime *time.Time
+
+	// Location.
+	Place *Place
 
 	// CutShort: something pointed at was not within the bytes -- an IFD,
 	// some of an IFD's entries, an entry's values -- as of EXIF cut short,
@@ -339,9 +343,14 @@ func Read(tiff []byte) (*Metadata, error) {
 			return nil
 		}
 		seen[at] = true
+		// A pointer of 0, or into the header, is how some writers say
+		// "none"; one past the bytes was cut off.
+		if at < 8 {
+			return nil
+		}
 		d, err := r.readIFD(at)
 		if err != nil {
-			cut = true // pointed at, and not within the bytes
+			cut = true
 			return nil
 		}
 		return d
@@ -469,12 +478,128 @@ func (r reader) userComment(e *entry) string {
 		return text(v)
 	case codeIs(code, "UNICODE"):
 		v = unpadded(v)
-		if swapped(v, r.order) {
-			return utf16Text(v, other(r.order))
+		order, ok := commentOrder(v, r.order)
+		if !ok {
+			return ""
 		}
-		return utf16Text(v, r.order)
+		return utf16Text(v, order)
 	}
 	return ""
+}
+
+// commentOrder is the byte order of a Unicode UserComment v, in a TIFF of
+// order, and whether it can be told. A byte-order mark says it. Without
+// one, the format leaves it open, and writers differ -- most write the
+// TIFF's, Windows little-endian whatever the TIFF's -- so v is read both
+// ways round (fit): a reading with a code point not assigned, of private
+// use, or an invisible control or format character is not text anyone
+// wrote; of two that are, the one of fewer scripts is, as the wrong order
+// scatters text of one alphabet over several ("Москва" read the wrong way
+// round is of Lepcha and Han). Of two of as many, the other order is
+// taken if the TIFF's reads as swapped Latin (swapped), else the TIFF's:
+// "On a hill" read either way is of one script, Latin or Han. Of none,
+// it is not told; nor of bytes plainly ASCII text (printable), called
+// Unicode, not UTF-16.
+func commentOrder(v []byte, order binary.ByteOrder) (binary.ByteOrder, bool) {
+	v = toNUL(v)
+	if len(v) >= 2 && (order.Uint16(v) == 0xfeff || order.Uint16(v) == 0xfffe) {
+		return order, true // utf16Text reads it by its mark
+	}
+	if printable(v) {
+		return nil, false
+	}
+	o := other(order)
+	in, fitIn := scripts(v, order)
+	out, fitOut := scripts(v, o)
+	switch {
+	case fitIn && !fitOut:
+		return order, true
+	case fitOut && !fitIn:
+		return o, true
+	case !fitIn:
+		return nil, false
+	case in < out:
+		return order, true
+	case out < in:
+		return o, true
+	case swapped(v, order):
+		return o, true
+	}
+	return order, true
+}
+
+// toNUL is UTF-16 v up to its first NUL code unit, which is two zero bytes
+// at an even offset either way round.
+func toNUL(v []byte) []byte {
+	for i := 0; i+1 < len(v); i += 2 {
+		if v[i] == 0 && v[i+1] == 0 {
+			return v[:i]
+		}
+	}
+	return v
+}
+
+// printable reports whether v reads plainly as ASCII text: eight bytes
+// or more, all printable ASCII, a space among them. CJK read as UTF-16 is
+// often of printable bytes too -- 也 is "N_" -- but seldom four
+// characters of them with a byte of 0x20, which is rare in CJK and in
+// every sentence of ASCII. A single word of ASCII called Unicode is not
+// told from CJK.
+func printable(v []byte) bool {
+	for _, c := range v {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return len(v) >= 8 && bytes.IndexByte(v, ' ') >= 0
+}
+
+// maxJudged is how many characters of a comment are looked at to tell its
+// byte order: enough to tell, and no more, whatever its length.
+const maxJudged = 256
+
+// scripts is the number of scripts the characters of UTF-16 v, read in
+// order, are of (but Common's and Inherited's, which all scripts share),
+// and whether every one is fit for text: assigned, not of private use,
+// not a surrogate unpaired, and not a control or format character other
+// than tab, line breaks and the joiners emoji and some scripts use.
+func scripts(v []byte, order binary.ByteOrder) (int, bool) {
+	seen := map[*unicode.RangeTable]bool{}
+	for i, n := 0, 0; i+1 < len(v) && n < maxJudged; i, n = i+2, n+1 {
+		r := rune(order.Uint16(v[i:]))
+		if utf16.IsSurrogate(r) {
+			if i+3 >= len(v) {
+				return 0, false
+			}
+			if r = utf16.DecodeRune(r, rune(order.Uint16(v[i+2:]))); r == utf8.RuneError {
+				return 0, false
+			}
+			i += 2
+		}
+		switch {
+		case r == '\t' || r == '\n' || r == '\r' || r == 0x200c || r == 0x200d:
+			continue
+		case !unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Zs):
+			return 0, false // unassigned, private use, a control, a format character
+		}
+		if t := script(r); t != nil {
+			seen[t] = true
+		}
+	}
+	return len(seen), true
+}
+
+// script is the script r is of, or nil if Common or Inherited, or none.
+func script(r rune) *unicode.RangeTable {
+	if unicode.Is(unicode.Common, r) || unicode.Is(unicode.Inherited, r) {
+		return nil
+	}
+	for _, t := range unicode.Scripts {
+		if unicode.Is(t, r) {
+			return t
+		}
+	}
+	return nil
 }
 
 // codeIs reports whether code, UserComment's eight bytes, is name padded
@@ -486,35 +611,37 @@ func codeIs(code []byte, name string) bool {
 
 // unpadded is UTF-16 v without the spaces a writer padded the field with
 // as bytes, not code units -- read as UTF-16, two of them are U+2020, a
-// dagger. Trimmed to an odd length, one of them was of the last code unit,
-// a space, in the order that ends with its byte, and is kept.
+// dagger. Trimmed to an odd length, the first of them was of the last code
+// unit, a space, in the order that ends with its byte, and is kept. Of the
+// rest, two alone are a dagger, as in "Farfar \u2020", and are kept: no
+// one pads with exactly two, as often as a caption ends with a dagger.
 func unpadded(v []byte) []byte {
 	t := bytes.TrimRight(v, " ")
-	if len(t)%2 != 0 && len(t) < len(v) {
-		t = v[:len(t)+1]
+	run := len(v) - len(t)
+	if run > 0 && len(t)%2 != 0 {
+		t, run = v[:len(t)+1], run-1
+	}
+	if run == 2 {
+		return v
 	}
 	return t
 }
 
-// swapped reports whether UTF-16 v is in the other order than order:
-// whether, read in order up to its first NUL, more than half its code
-// units, and at least two, are U+xx00 (xx not 0). Latin letters, digits,
-// spaces and Latin-1's accented letters are each such a unit in the other
-// order, so text mostly of them -- with its punctuation, its other
-// letters, a word of another script -- is; in order, they are U+00xx,
-// never U+xx00. Text of another script in order is not taken for it: in
-// CJK, a code point of U+xx00 is one in 256, so more than half of them is
-// past belief from two on. A single character cannot be told apart ("一",
-// U+4E00, or "N" the other way round), and is read in order. A byte-order
-// mark is not of U+xx00 either way round, and with one, utf16Text reads v
-// by it.
+// swapped reports whether UTF-16 v, of no NUL (toNUL), reads, in order,
+// as Latin text in the other: whether more than half its code units, and
+// at least two, are U+xx00 (xx not 0). Latin letters, digits, spaces and
+// Latin-1's accented letters are each such a unit the other way round, so
+// text mostly of them -- with its punctuation, its other letters, a word
+// of another script -- is; in order, they are U+00xx, never U+xx00. Text
+// of another script in order is not taken for it from three characters
+// on: in CJK, a code point of U+xx00 is one in 256. One character, or two,
+// of U+xx00 are not told apart from Latin the other way round ("一一",
+// U+4E00 twice, or "NN"): two are read as Latin (commentOrder asks this
+// only of readings of as many scripts), one in order.
 func swapped(v []byte, order binary.ByteOrder) bool {
 	n, high := 0, 0
 	for i := 0; i+1 < len(v); i += 2 {
 		u := order.Uint16(v[i:])
-		if u == 0 {
-			break
-		}
 		n++
 		if u&0xff == 0 {
 			high++
@@ -830,8 +957,8 @@ func (r reader) place(g ifd) *Place {
 func ptr(f float64) *float64 { return &f }
 
 // coordinate is a latitude or longitude: three RATIONALs, of degrees,
-// minutes and seconds (minutes and seconds each under 60, all of them
-// under limit), positive in the hemisphere of ref pos, negative in neg's.
+// minutes and seconds (minutes and seconds each under 60, all of them at
+// most limit), positive in the hemisphere of ref pos, negative in neg's.
 // Minutes or seconds of 0/0 are none: writers that give degrees and
 // decimal minutes, or decimal degrees, write the parts they do not use so.
 func (r reader) coordinate(e *entry, ref, pos, neg string, limit float64) (float64, bool) {
