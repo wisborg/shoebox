@@ -302,6 +302,17 @@ func TestPhotoPage(t *testing.T) {
 		if i > 0 && !strings.Contains(body, `rel="prev" href="/albums/`+f.pub+`/photos/`+f.pubPhotos[i-1]+`"`) {
 			t.Errorf("photo %d: previous is not %s", i, f.pubPhotos[i-1])
 		}
+		// Arrows, each named by text a screen reader reads (and a page
+		// without its style shows), its icon hidden from it; and the count.
+		named := strings.Contains(body, `<span class="unseen">Previous photo</span></a>`) == prev &&
+			strings.Contains(body, `<span class="unseen">Next photo</span></a>`) == next
+		icons := strings.Count(body, `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">`)
+		if want := btoi(prev) + btoi(next); !named || icons != want {
+			t.Errorf("photo %d: arrows named %v, %d icons, want %d", i, named, icons, want)
+		}
+		if want := fmt.Sprintf(`<span class="count">%d of 3</span>`, i+1); !strings.Contains(body, want) {
+			t.Errorf("photo %d: no %s", i, want)
+		}
 		p, _ := f.st.Photo(t.Context(), id)
 		if !strings.Contains(body, "/media/"+id+"/") || !strings.Contains(body, `sizes="min(calc(100vw - 2rem), calc((100vh - 10rem) * `) ||
 			!strings.Contains(body, fmt.Sprintf(`), %dpx)"`, p.Width)) {
@@ -796,4 +807,12 @@ func TestLoopbackHost(t *testing.T) {
 			t.Errorf("LoopbackHost(%q) = %v", host, got)
 		}
 	}
+}
+
+// btoi is 1 for true, 0 for false.
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

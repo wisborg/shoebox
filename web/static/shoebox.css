@@ -52,7 +52,25 @@ img { display: block; max-width: 100%; }
    flex item's would be its content's, wider than a phone. */
 .photo { margin: 0; display: flex; justify-content: center; }
 .photo img { height: auto; min-width: 0; max-width: 100%; }
-.steps { display: flex; gap: 1rem; justify-content: center; padding: 1rem; color: var(--muted); }
+.steps { display: flex; justify-content: center; padding: 1rem; color: var(--muted);
+  font-variant-numeric: tabular-nums; }
+/* Previous and next: arrows fixed at the window's sides, halfway down, so
+   that neither moves from one photo to the next -- not with the photo's
+   shape, nor the count's width, nor when the other comes or goes -- on a
+   round backing that keeps them seen over a photo's edge on a phone. Named
+   by their unseen text, which shows in their place without the style. On
+   a wider window, the photo keeps clear of them. */
+.step { position: fixed; top: 50%; z-index: 1; transform: translateY(-50%);
+  display: grid; place-items: center; width: 3rem; height: 3rem; border-radius: 50%;
+  color: var(--text); background: var(--canvas);
+  background: color-mix(in srgb, var(--canvas) 75%, transparent); }
+.step.prev { left: 0.5rem; }
+.step.next { right: 0.5rem; }
+.step:hover { background: var(--canvas); }
+.step:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.step svg { width: 1.5rem; height: 1.5rem; fill: none; stroke: currentColor;
+  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+@media (min-width: 40rem) { .photo { padding-inline: 3.5rem; } }
 
 /* A slideshow: as high as the window allows under the header, less a line
    saying it holds only so many, if it says so. Its photos, without script,
