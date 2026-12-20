@@ -189,6 +189,9 @@ func joined(err error) []string {
 	return []string{err.Error()}
 }
 
+// options is the name of every option a command has.
+var options = []string{"data", "addr", "title", "publish", "unpublish"}
+
 // errUsage is a command line that is not one of usage's.
 var errUsage = errors.New("usage")
 
@@ -258,7 +261,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		fmt.Fprint(stdout, usage)
 		return nil
 	}
-	if len(cmd) > 1 && cmd[0] == '-' {
+	// An option some command has, put before it, is said to go after it;
+	// any other word is no command, "--" and "--version" among them.
+	if name, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(cmd, "-"), "-"), "="); cmd != name && slices.Contains(options, name) {
 		return usageError{"an option goes after its command: " + typed([]string{cmd})}
 	}
 	return usageError{"no command " + typed([]string{cmd})}

@@ -601,16 +601,18 @@ func TestParseOptionsAnywhere(t *testing.T) {
 		args []string
 		want error
 	}{
-		{[]string{"id", "-title"}, errUsage}, // a value missing
-		{[]string{"id", "-nope"}, errUsage},
-		{[]string{"id", "-publish=maybe"}, errUsage},
+		{[]string{"id", "-title"}, usageError{`album: "-title" needs a value`}},
+		{[]string{"id", "-nope"}, usageError{`album has no option "-nope"`}},
+		{[]string{"id", "-publish=maybe"}, usageError{`album: "-publish=maybe" takes true or false`}},
+		{[]string{"id", "-publish="}, usageError{`album: "-publish=" takes true or false`}},
 		{[]string{"id", "-h"}, flag.ErrHelp},
 		{[]string{"id", "--help"}, flag.ErrHelp},
 	} {
 		fs := flag.NewFlagSet("shoebox album", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		fs.String("title", "", "")
-		if _, err := parse(fs, c.args, 1, "an album"); !errors.Is(err, c.want) {
+		fs.Bool("publish", false, "")
+		if _, err := parse(fs, c.args, 1, "an album"); err != c.want {
 			t.Errorf("%q: %v, want %v", c.args, err, c.want)
 		}
 	}
@@ -635,6 +637,10 @@ func TestUsageSaysWhy(t *testing.T) {
 		{[]string{"album", "id", "-publish=\u202eyes"}, `album: "-publish=\u202eyes" takes true or false`},
 		{[]string{"album", "id", "-publish", "-unpublish"}, "album takes -publish or -unpublish, not both"},
 		{[]string{"-data", "d", "albums"}, `an option goes after its command: "-data"`},
+		{[]string{"--title=x", "album"}, `an option goes after its command: "--title=x"`},
+		{[]string{"--version"}, `no command "--version"`},
+		{[]string{"--"}, `no command "--"`},
+		{[]string{"data"}, `no command "data"`},
 		{[]string{"serve", "Cafe\u0301"}, `serve takes no arguments: "Cafe\u0301"`}, // a mark, not left to sit on the quote
 	} {
 		_, _, err := shoebox(t, c.args...)
