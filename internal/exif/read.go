@@ -3,6 +3,7 @@ package exif
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -13,16 +14,23 @@ import (
 // docs/plan.md ("Metadata, and who may see it"): its description, the
 // camera, the time it was taken, and the place. Each field is as its tag
 // is, named after it; which of several saying alike is to be shown is
-// not decided here. A field the photo does not give, or gives otherwise
-// than the format says -- of another type, twice, past the bytes, not
-// UTF-8 -- is its zero value: EXIF from cameras of 1999 on is often
-// malformed, and one bad field does not cost the others, but neither is
-// it guessed at.
+// not decided here.
+//
+// EXIF from cameras of 1999 on is often malformed, and the plan has the
+// parser lenient ("A collection that starts in 1999"): what a writer
+// plainly meant is taken -- an IFD that runs past the bytes for the
+// entries within them, 0/0 for minutes or seconds not used, a pad byte
+// after a terminating NUL -- and one bad field does not cost the others.
+// But what is not plain is not guessed at: a field the photo does not
+// give, or gives otherwise than the format says -- of another type, twice,
+// past the bytes, not UTF-8 -- is its zero value, and so is one whose
+// meaning hangs on another given so (a reference, a status).
 type Metadata struct {
 	// Description: IFD0's, and the Exif IFD's comment.
 	ImageDescription string
 	Artist           string
-	Copyright        string
+	Copyright        string // the photographer's
+	CopyrightEditor  string // the editor's, which the tag may hold after it
 	UserComment      string
 	// Windows's own, in IFD0, as Explorer writes them (UTF-16). Keywords
 	// are XPKeywords' parts, between semicolons.
@@ -36,9 +44,11 @@ type Metadata struct {
 	LensMake, LensModel string
 	ExposureTime        Rational // seconds
 	FNumber             Rational
-	FocalLength         Rational // millimetres
-	FocalLength35mm     int      // in 35 mm film's terms; 0 if not given
-	ISO                 int      // 0 if not given
+	FocalLength         Rational  // millimetres
+	FocalLength35mm     int       // in 35 mm film's terms; 0 if not given
+	ISO                 int       // 0 if not given
+	ExposureBias        SRational // stops; Den 0 if not given
+	Flash               *Flash
 
 	// Time: DateTimeOriginal, with its fraction of a second and its
 	// offset from UTC if they are given.
@@ -58,8 +68,31 @@ type Metadata struct {
 // given": none read has a denominator of zero.
 type Rational struct{ Num, Den uint32 }
 
-// Float is r's value.
-func (r Rational) Float() float64 { return float64(r.Num) / float64(r.Den) }
+// Float is r's value; 0 if it is not given.
+func (r Rational) Float() float64 {
+	if r.Den == 0 {
+		return 0
+	}
+	return float64(r.Num) / float64(r.Den)
+}
+
+// SRational is an SRATIONAL, exactly as written; as Rational, its zero
+// value is "not given".
+type SRational struct{ Num, Den int32 }
+
+// Float is r's value; 0 if it is not given.
+func (r SRational) Float() float64 {
+	if r.Den == 0 {
+		return 0
+	}
+	return float64(r.Num) / float64(r.Den)
+}
+
+// Flash is what the Flash tag says: whether the flash fired, and whether
+// the camera has one at all (NoFlash: it has none, so it did not fire).
+type Flash struct {
+	Fired, NoFlash bool
+}
 
 // Time is a time a photo was taken. Zoned: At is in its offset from UTC.
 // If not, At is in UTC only as a carrier: its clock is the camera's, in a
@@ -103,9 +136,14 @@ const (
 	tagExposureTime       = 0x829a
 	tagFNumber            = 0x829d
 	tagISO                = 0x8827
+	tagSensitivityType    = 0x8830
+	tagSOS                = 0x8831
+	tagREI                = 0x8832
 	tagISOSpeed           = 0x8833
 	tagDateTimeOriginal   = 0x9003
 	tagOffsetTimeOriginal = 0x9011
+	tagExposureBias       = 0x9204
+	tagFlash              = 0x9209
 	tagFocalLength        = 0x920a
 	tagUserComment        = 0x9286
 	tagSubSecTimeOriginal = 0x9291
@@ -135,12 +173,14 @@ const (
 	typLong      = 4
 	typRational  = 5
 	typUndefined = 7
+	typSRational = 10
 	typIFD       = 13
+	typUTF8      = 129 // EXIF 3.0's
 )
 
 // typeSize is the size in bytes of one value of each type TIFF and EXIF
 // name; 0 for a type of no such number.
-var typeSize = [...]int{1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
+var typeSize = [...]int{1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4, typUTF8: 1}
 
 // entry is one entry of an IFD: its type, its count, and its values'
 // bytes -- nil if its type is not one of TIFF's, or they are not within
@@ -157,7 +197,8 @@ type entry struct {
 type ifd map[uint16]*entry
 
 // get is the entry of tag, if it is there once and its values are read;
-// else nil.
+// else nil -- whether it is not there or not readable, which given tells
+// apart.
 func (d ifd) get(tag uint16) *entry {
 	e := d[tag]
 	if e == nil || e.dup || e.value == nil {
@@ -166,19 +207,24 @@ func (d ifd) get(tag uint16) *entry {
 	return e
 }
 
+// given reports whether tag is in d at all, read or not.
+func (d ifd) given(tag uint16) bool { return d[tag] != nil }
+
 type reader struct {
 	b     []byte
 	order binary.ByteOrder
 }
 
-// readIFD reads the IFD at off. One that runs past the bytes is an error;
-// an entry whose values do, or are of a type of no number, is kept with
-// no values, so that a second of its tag is still seen as one.
+// readIFD reads the IFD at off. One not within the bytes is an error; one
+// whose entries run past them is read for those within them, as a
+// structure cut short or miscounted is. An entry whose values are not
+// within them, or are of a type of no number, is kept with no values, so
+// that a second of its tag is still seen as one.
 func (r reader) readIFD(off uint64) (ifd, error) {
-	n, err := entries(r.b, r.order, off)
-	if err != nil {
-		return nil, err
+	if off < 8 || off+2 > uint64(len(r.b)) {
+		return nil, fmt.Errorf("exif: an IFD at %d, outside the %d bytes", off, len(r.b))
 	}
+	n := min(uint64(r.order.Uint16(r.b[off:])), (uint64(len(r.b))-off-2)/12)
 	d := make(ifd, n)
 	for i := range n {
 		raw := r.b[off+2+i*12:][:12]
@@ -205,7 +251,8 @@ func (r reader) readIFD(off uint64) (ifd, error) {
 
 // Read returns what tiff, a TIFF structure as EXIF holds one (or a TIFF
 // file), says of the photo: IFD0's fields, and those of its Exif and GPS
-// IFDs. A header not TIFF's, or an IFD0 past the bytes given, is an error;
+// IFDs. A header not TIFF's, or an IFD0 not within the bytes given, is an
+// error;
 // an Exif or GPS IFD that is not there to be read is taken as none.
 func Read(tiff []byte) (*Metadata, error) {
 	order, off, err := header(tiff)
@@ -241,7 +288,8 @@ func Read(tiff []byte) (*Metadata, error) {
 	m := &Metadata{
 		ImageDescription: ascii(ifd0.get(tagImageDescription)),
 		Artist:           ascii(ifd0.get(tagArtist)),
-		Copyright:        ascii(ifd0.get(tagCopyright)),
+		Copyright:        copyright(ifd0.get(tagCopyright), 0),
+		CopyrightEditor:  copyright(ifd0.get(tagCopyright), 1),
 		UserComment:      r.userComment(exifIFD.get(tagUserComment)),
 		XPTitle:          xp(ifd0.get(tagXPTitle)),
 		XPComment:        xp(ifd0.get(tagXPComment)),
@@ -257,13 +305,20 @@ func Read(tiff []byte) (*Metadata, error) {
 		FocalLength:     r.measure(exifIFD.get(tagFocalLength)),
 		FocalLength35mm: r.short(exifIFD.get(tagFocalLength35mm)),
 		ISO:             r.iso(exifIFD),
+		ExposureBias:    r.bias(exifIFD.get(tagExposureBias)),
+		Flash:           r.flash(exifIFD.get(tagFlash)),
 
-		Taken:   r.taken(exifIFD),
-		Place:   r.place(gps),
-		GPSTime: r.gpsTime(gps),
+		Taken: r.taken(exifIFD),
 
-		XMP:  block(ifd0.get(tagXMP), typByte, typUndefined),
-		IPTC: block(ifd0.get(tagIPTC), typLong, typUndefined),
+		// Of any type of bytes: TIFF has XMP be BYTE, IPTC-NAA LONG, and
+		// writers use either, or UNDEFINED, for both.
+		XMP:  block(ifd0.get(tagXMP), typByte, typUndefined, typLong),
+		IPTC: block(ifd0.get(tagIPTC), typByte, typUndefined, typLong),
+	}
+	// A void fix, or one whose status cannot be read, is neither a place
+	// nor a time of a fix.
+	if fixed(gps) {
+		m.Place, m.GPSTime = r.place(gps), r.gpsTime(gps)
 	}
 	return m, nil
 }
@@ -279,9 +334,10 @@ func text(v []byte) string {
 	return strings.TrimSpace(string(v))
 }
 
-// ascii is an ASCII entry's text, up to its first NUL.
+// ascii is an ASCII entry's text, up to its first NUL; or a UTF8
+// entry's, EXIF 3.0's type for the same tags.
 func ascii(e *entry) string {
-	if e == nil || e.typ != typASCII {
+	if e == nil || (e.typ != typASCII && e.typ != typUTF8) {
 		return ""
 	}
 	v := e.value
@@ -289,6 +345,21 @@ func ascii(e *entry) string {
 		v = v[:i]
 	}
 	return text(v)
+}
+
+// copyright is the part-th of Copyright's two: the photographer's, then,
+// after a NUL, the editor's. The format has a copyright of the editor's
+// alone begin with a space for the photographer's, which is trimmed to
+// none.
+func copyright(e *entry, part int) string {
+	if e == nil || (e.typ != typASCII && e.typ != typUTF8) {
+		return ""
+	}
+	parts := bytes.SplitN(e.value, []byte{0}, 3)
+	if part >= len(parts) {
+		return ""
+	}
+	return text(parts[part])
 }
 
 // xp is a Windows XP tag's text: UTF-16, little-endian whatever the TIFF's
@@ -333,12 +404,10 @@ func (r reader) userComment(e *entry) string {
 }
 
 // utf16Text is v as UTF-16 in order (or the other, by a byte-order mark it
-// begins with), up to its first NUL, trimmed; "" if it is not UTF-16: of
-// an odd number of bytes, or with a surrogate unpaired.
+// begins with), up to its first NUL, trimmed; "" if it is not UTF-16:
+// with a surrogate unpaired, or of an odd number of bytes before a NUL (a
+// byte after one is padding).
 func utf16Text(v []byte, order binary.ByteOrder) string {
-	if len(v)%2 != 0 {
-		return ""
-	}
 	if len(v) >= 2 {
 		switch order.Uint16(v) {
 		case 0xfeff:
@@ -375,11 +444,14 @@ func utf16Text(v []byte, order binary.ByteOrder) string {
 			b.WriteRune(rune(u))
 		}
 	}
+	if len(v)%2 != 0 {
+		return ""
+	}
 	return strings.TrimSpace(b.String())
 }
 
-// rational is the i-th value of a RATIONAL entry of count values, if its
-// denominator is not zero.
+// rational is the i-th value of a RATIONAL entry of count values, and
+// whether its denominator is not zero.
 func (r reader) rational(e *entry, count uint32, i int) (Rational, bool) {
 	if e == nil || e.typ != typRational || e.count != count {
 		return Rational{}, false
@@ -406,23 +478,70 @@ func (r reader) short(e *entry) int {
 	return int(r.order.Uint16(e.value))
 }
 
+// sensitivities is, by SensitivityType, the tags whose value
+// PhotographicSensitivity is: standard output sensitivity, recommended
+// exposure index, ISO speed, or two or three of them, the first of which
+// is the one taken. A type of 0, unknown, or none given: ISO speed.
+var sensitivities = [...][]uint16{
+	0: {tagISOSpeed},
+	1: {tagSOS},
+	2: {tagREI},
+	3: {tagISOSpeed},
+	4: {tagSOS, tagREI},
+	5: {tagSOS, tagISOSpeed},
+	6: {tagREI, tagISOSpeed},
+	7: {tagSOS, tagREI, tagISOSpeed},
+}
+
 // iso is the photo's ISO speed: PhotographicSensitivity's first value
 // (its count is any), or, where it is 65535 -- which EXIF 2.3 has it be
-// for any speed past it -- ISOSpeed's, a LONG, if that is given.
+// for any speed past it -- the speed of the tag SensitivityType names
+// (sensitivities), a LONG, if that is given and past 65535.
 func (r reader) iso(d ifd) int {
 	e := d.get(tagISO)
 	if e == nil || e.typ != typShort || e.count < 1 {
 		return 0
 	}
 	v := int(r.order.Uint16(e.value))
-	if v == 0xffff {
-		if s := d.get(tagISOSpeed); s != nil && s.typ == typLong && s.count == 1 {
+	if v != 0xffff {
+		return v
+	}
+	kind := 0
+	if d.given(tagSensitivityType) {
+		kind = r.short(d.get(tagSensitivityType))
+		if kind < 1 || kind >= len(sensitivities) {
+			return v // a type not known, or not readable
+		}
+	}
+	for _, tag := range sensitivities[kind] {
+		if s := d.get(tag); s != nil && s.typ == typLong && s.count == 1 {
 			if speed := r.order.Uint32(s.value); speed > 0xffff {
 				return int(speed)
 			}
 		}
 	}
 	return v
+}
+
+// bias is a single SRATIONAL, of which zero is a value (no bias), not none.
+func (r reader) bias(e *entry) SRational {
+	if e == nil || e.typ != typSRational || e.count != 1 {
+		return SRational{}
+	}
+	q := SRational{int32(r.order.Uint32(e.value)), int32(r.order.Uint32(e.value[4:]))}
+	if q.Den == 0 {
+		return SRational{}
+	}
+	return q
+}
+
+// flash is the Flash tag's: bit 0, fired; bit 5, no flash function.
+func (r reader) flash(e *entry) *Flash {
+	if e == nil || e.typ != typShort || e.count != 1 {
+		return nil
+	}
+	v := r.order.Uint16(e.value)
+	return &Flash{Fired: v&1 != 0, NoFlash: v&0x20 != 0}
 }
 
 // taken is DateTimeOriginal, with SubSecTimeOriginal's fraction and
@@ -525,15 +644,20 @@ func offset(s string) (*time.Location, bool) {
 	return time.FixedZone("", secs), true
 }
 
+// fixed reports whether the GPS IFD's status is not that of a fix not
+// made: no status, or A. V is void; and one of another value, or not
+// readable, is not taken to be a fix.
+func fixed(g ifd) bool {
+	return !g.given(gpsStatus) || ascii(g.get(gpsStatus)) == "A"
+}
+
 // place is where the GPS IFD says the photo was taken, if it gives a
-// latitude and a longitude, each with its hemisphere. Not if its status
-// is V, a fix not made, nor if it is exactly 0, 0: a camera that has no
-// fix writes zeros, and a photo taken just there, at sea off Africa, is
-// less likely than one with no fix at all.
+// latitude and a longitude, each with its hemisphere. Not if it is exactly
+// 0, 0: a camera that has no fix writes zeros, and a photo taken just
+// there, at sea off Africa, is less likely than one with no fix at all.
+// Each reference, if not given, is as the format's default has it; one
+// given but not readable leaves its field out.
 func (r reader) place(g ifd) *Place {
-	if ascii(g.get(gpsStatus)) == "V" {
-		return nil
-	}
 	lat, okLat := r.coordinate(g.get(gpsLatitude), ascii(g.get(gpsLatitudeRef)), "N", "S", 90)
 	lon, okLon := r.coordinate(g.get(gpsLongitude), ascii(g.get(gpsLongitudeRef)), "E", "W", 180)
 	if !okLat || !okLon || (lat == 0 && lon == 0) {
@@ -545,8 +669,10 @@ func (r reader) place(g ifd) *Place {
 		// neither leaves the altitude unknown. The reference's default, as
 		// the format has it, is above.
 		switch ref := g.get(gpsAltitudeRef); {
-		case ref == nil:
+		case !g.given(gpsAltitudeRef):
 			p.Altitude = ptr(a.Float())
+		case ref == nil:
+			// Given, but not readable: the altitude is left out.
 		case ref.typ == typByte && ref.count == 1 && ref.value[0] == 0:
 			p.Altitude = ptr(a.Float())
 		case ref.typ == typByte && ref.count == 1 && ref.value[0] == 1:
@@ -560,10 +686,10 @@ func (r reader) place(g ifd) *Place {
 		}
 		// True north, unless magnetic is said; the format's default is
 		// true north.
-		switch ascii(g.get(gpsImgDirectionRef)) {
-		case "", "T":
+		switch ref := ascii(g.get(gpsImgDirectionRef)); {
+		case !g.given(gpsImgDirectionRef), ref == "T":
 			p.Direction = &Direction{Degrees: deg}
-		case "M":
+		case ref == "M":
 			p.Direction = &Direction{Degrees: deg, Magnetic: true}
 		}
 	}
@@ -578,11 +704,14 @@ func ptr(f float64) *float64 { return &f }
 // coordinate is a latitude or longitude: three RATIONALs, of degrees,
 // minutes and seconds (minutes and seconds each under 60, all of them
 // under limit), positive in the hemisphere of ref pos, negative in neg's.
+// Minutes or seconds of 0/0 are none: writers that give degrees and
+// decimal minutes, or decimal degrees, write the parts they do not use so.
 func (r reader) coordinate(e *entry, ref, pos, neg string, limit float64) (float64, bool) {
 	var dms [3]float64
 	for i := range dms {
 		q, ok := r.rational(e, 3, i)
-		if !ok {
+		// Not of such an entry, the degrees, first, are refused.
+		if !ok && !(i > 0 && q == Rational{}) {
 			return 0, false
 		}
 		dms[i] = q.Float()
