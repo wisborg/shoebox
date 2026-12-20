@@ -60,7 +60,8 @@ img { display: block; max-width: 100%; }
    shape, nor the count's width, nor when the other comes or goes -- on a
    round backing that keeps them seen over a photo's edge on a phone. Named
    by their unseen text. Their icons draw themselves by their own
-   attributes, at 24px, as they would without this sheet; here, larger. On
+   attributes, at 24px, as they do without this sheet; here, in rem, so
+   that they follow the reader's font size (24px at the default). On
    a wider window, the photo keeps clear of them (and its sizes, server.go's
    PageSizes, say so). */
 .step { position: fixed; top: 50%; z-index: 1; transform: translateY(-50%);

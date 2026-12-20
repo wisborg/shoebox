@@ -257,8 +257,10 @@ func view(p store.Shown, n, total int) photoView {
 	ratio := float64(size.Width) / float64(size.Height)
 	v.CoverSizes = fmt.Sprintf("calc(min(100vw - 2rem, 41.5rem) * %.4f)", max(1, ratio/1.5))
 	v.TileSizes = fmt.Sprintf("min(calc(100vw - 2rem), %.2frem)", 2*rowRem*ratio)
-	fits := fmt.Sprintf("calc((100vh - 10rem) * %.4f), %dpx)", ratio, size.Width)
-	v.PageSizes = "(min-width: 40rem) min(calc(100vw - 9rem), " + fits + ", min(calc(100vw - 2rem), " + fits
+	page := func(margins string) string {
+		return fmt.Sprintf("min(calc(100vw - %s), calc((100vh - 10rem) * %.4f), %dpx)", margins, ratio, size.Width)
+	}
+	v.PageSizes = "(min-width: 40rem) " + page("9rem") + ", " + page("2rem")
 	// No caption yet (the metadata parsers are to come): its place in its
 	// album, so that a screen reader says which photo it is. Not the album's
 	// title: the page says that, as does a manifest, once.

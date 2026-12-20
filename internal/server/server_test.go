@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/store"
+	"github.com/wisborg/shoebox/web"
 )
 
 // fixture is a Shoebox of two albums: a published one, whose title would be
@@ -321,9 +323,14 @@ func TestPhotoPage(t *testing.T) {
 		if want := fmt.Sprintf(`<span class="count">%d of 3</span>`, i+1); !strings.Contains(body, want) {
 			t.Errorf("photo %d: no %s", i, want)
 		}
-		p, _ := f.st.Photo(t.Context(), id)
+		// Its sizes end at the size it is served at (its largest
+		// rendition), not its own, which is not given away.
+		shown, err := f.st.AlbumShown(t.Context(), f.pub)
+		if err != nil || len(shown) != 3 {
+			t.Fatal(shown, err)
+		}
 		if !strings.Contains(body, "/media/"+id+"/") || !strings.Contains(body, `sizes="(min-width: 40rem) min(calc(100vw - 9rem), calc((100vh - 10rem) * `) ||
-			!strings.Contains(body, fmt.Sprintf(`), %dpx)"`, p.Width)) {
+			!strings.Contains(body, fmt.Sprintf(`), %dpx)"`, served(shown[i]).Width)) {
 			t.Errorf("photo %d:\n%s", i, body)
 		}
 		// Its own title and heading, its place in its album.
@@ -823,4 +830,20 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// PageSizes assumes the photo page's layout: the window less main's 1rem
+// each side, and from 40rem up the photo's 3.5rem more each side for the
+// arrows -- 9rem. Should the stylesheet change them, this fails, not the
+// sizes go stale in silence.
+func TestPageSizesFollowTheSheet(t *testing.T) {
+	sheet, err := fs.ReadFile(web.Static, "static/shoebox.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []string{"main { padding: 1rem; }", "@media (min-width: 40rem) { .photo { padding-inline: 3.5rem; } }"} {
+		if !strings.Contains(string(sheet), rule) {
+			t.Errorf("shoebox.css has no %q, which PageSizes assumes", rule)
+		}
+	}
 }
