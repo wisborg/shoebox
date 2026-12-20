@@ -29,9 +29,10 @@ import (
 // is one whose meaning hangs on another given so (a reference, a status).
 //
 // Text is given as it was written, but for its encoding's byte-order mark
-// and White_Space at either end (text): what of it a page should show is
-// for the step that chooses what to show (docs/plan.md, "metadata text as
-// read").
+// and White_Space at either end (text), and, of a Unicode UserComment, the
+// spaces padding it, a final dagger with them (unpadded): what of it a
+// page should show is for the step that chooses what to show (docs/plan.md,
+// "metadata text as read").
 type Metadata struct {
 	// Description: IFD0's, and the Exif IFD's comment.
 	ImageDescription string
@@ -370,7 +371,7 @@ func Read(tiff []byte) (*Metadata, error) {
 		XPTitle:          xp(ifd0.get(tagXPTitle)),
 		XPComment:        xp(ifd0.get(tagXPComment)),
 		XPSubject:        xp(ifd0.get(tagXPSubject)),
-		XPKeywords:       keywords(xp(ifd0.get(tagXPKeywords))),
+		XPKeywords:       xpKeywords(ifd0.get(tagXPKeywords)),
 
 		Make:            ascii(ifd0.get(tagMake)),
 		Model:           ascii(ifd0.get(tagModel)),
@@ -459,13 +460,34 @@ func xp(e *entry) string {
 	return utf16Text(e.value, binary.LittleEndian)
 }
 
-// keywords is s's parts between semicolons, each trimmed, none empty.
-func keywords(s string) []string {
+// xpKeywords is XPKeywords' keywords: its UTF-16, up to its first NUL,
+// split between semicolons before it is decoded, so that one keyword not
+// UTF-16 -- a surrogate unpaired -- is left out alone, not with the rest;
+// each trimmed, none empty.
+func xpKeywords(e *entry) []string {
+	if e == nil || e.typ != typByte {
+		return nil
+	}
+	v := e.value
+	for i := 0; i+1 < len(v); i += 2 {
+		if v[i] == 0 && v[i+1] == 0 {
+			v = v[:i]
+			break
+		}
+	}
 	var out []string
-	for k := range strings.SplitSeq(s, ";") {
-		if k = strings.TrimSpace(k); k != "" {
+	for len(v) > 0 {
+		part, rest := v, []byte(nil)
+		for i := 0; i+1 < len(v); i += 2 {
+			if v[i] == ';' && v[i+1] == 0 {
+				part, rest = v[:i], v[i+2:]
+				break
+			}
+		}
+		if k := utf16Text(part, binary.LittleEndian); k != "" {
 			out = append(out, k)
 		}
+		v = rest
 	}
 	return out
 }
