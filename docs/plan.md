@@ -828,6 +828,7 @@ parallel import, duplicates, albums within albums, site themes.*
 | sources | topic folders and Apple Photos, mostly JPEG and HEIC | [HEIC, and Apple Photos](#heic-and-apple-photos) |
 | albums within albums | one kind of album, holding photos, albums or both; access inherited by default | [Albums within albums](#albums-within-albums) |
 | a small photo's size | served at its own size, which gives its pixel size away, rather than only below it | [The media pipeline](#the-media-pipeline) |
+| an EXIF comment in UTF-16 with no byte-order mark | not read: its byte order cannot be told from its bytes without showing some captions as garbage (Windows writes little-endian into big-endian camera EXIF); such captions are in the XP tags and XMP too (2026-12-20) | `internal/exif` (`userComment`) |
 | album titles' order | Unicode's default collation (CLDR's root), numbers by their value, emoji as one symbol (before digits and letters) but for the few shown as text and drawn as Latin letters (ℹ, Ⓜ, ™, 🅰), which stay with them unless an emoji is asked for (U+FE0F directly after one, or a pictograph that is an emoji joined to it), until site settings choose a language | `internal/store` (`byTitle`) |
 
 Still to be settled by measurement rather than preference: the SQLite driver (phase 2), whether

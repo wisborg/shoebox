@@ -316,6 +316,8 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"a copyright of three parts":           {0, raw(tagCopyright, typASCII, 7, []byte("A\x00B\x00C\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "B" }},
 		"a copyright not UTF-8":                {0, raw(tagCopyright, typASCII, 6, []byte("A\x00\xf8\x00\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "" }},
 		"a copyright of BYTEs":                 {0, raw(tagCopyright, typByte, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "" }},
+		"a description of nothing to see":      {0, raw(tagImageDescription, typASCII, 7, []byte("\xe2\x80\x8b \xe2\x81\xa6\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of a mark and a letter": {0, raw(tagImageDescription, typASCII, 5, []byte("\xe2\x80\x8ex\x00")), false, func(m *Metadata) { m.ImageDescription = "\u200ex" }},
 		"a description of spaces":              {0, asc(tagImageDescription, "    "), false, func(m *Metadata) { m.ImageDescription = "" }},
 		"a make of BYTEs":                      {0, raw(tagMake, typByte, 6, []byte("Maker\x00")), false, func(m *Metadata) { m.Make = "" }},
 		"a model past the bytes":               {0, raw(tagModel, typASCII, 1<<30, nil), false, func(m *Metadata) { m.Model, m.CutShort = "", true }},
@@ -586,8 +588,9 @@ func TestNoFixAtZero(t *testing.T) {
 	}
 }
 
-// A comment in Unicode is UTF-16 in the TIFF's byte order, or the other
-// by its byte-order mark.
+// A comment in Unicode is UTF-16, read by its byte-order mark, either way
+// round: with none, it is not read, as its order cannot be told
+// (userComment).
 func TestUserCommentInUnicode(t *testing.T) {
 	// A family, of three emoji and two zero-width joiners (written so, not
 	// as the characters, which are invisible in source).
@@ -611,70 +614,30 @@ func TestUserCommentInUnicode(t *testing.T) {
 			b    []byte
 			want string
 		}{
-			"in the TIFF's order":                    {enc(o, false, " Søen 🌊 "), "Søen 🌊"},
-			"in it, marked":                          {enc(o, true, "Søen"), "Søen"},
-			"in the other, marked":                   {enc(other, true, "Søen 🌊"), "Søen 🌊"},
-			"to a NUL":                               {append(enc(o, false, "Søen"), 0, 0, 'x', 0), "Søen"},
-			"of an odd number of bytes":              {append(enc(o, false, "Søen"), 0), ""},
-			"in the other, unmarked":                 {enc(other, false, "On a hill, Søen"), "On a hill, Søen"},
-			"in the other, to a NUL":                 {append(enc(other, false, "On a hill"), 0, 0, 'x', 'y'), "On a hill"},
-			"in its own, not Latin":                  {enc(o, false, "東京"), ""},
-			"in its own, one U+xx00":                 {enc(o, false, "一"), ""},
-			"in the other, with ’":                   {enc(other, false, "Ann’s birthday"), "Ann’s birthday"},
-			"in the other, with – Ł":                 {enc(other, false, "Kraków – Łódź"), "Kraków – Łódź"},
-			"in the other, with €":                   {enc(other, false, "Price: 5 €"), "Price: 5 €"},
-			"in the other, not all Latin":            {enc(other, false, "Tokyo 東京"), ""},
-			"in the other, not Latin, marked":        {enc(other, true, "東京"), "東京"},
-			"in the other, with a mark":              {enc(other, true, "On a hill"), "On a hill"},
-			"in its own, one U+xx00 of more":         {enc(o, false, "一 is one"), ""},
-			"in its own, two U+xx00 of more":         {enc(o, false, "一伀 and more text"), ""},
-			"in its own, of fewer scripts":           {enc(o, false, "一一一中"), ""},
-			"Han either way, in its own":             {enc(o, false, "也也"), ""},
-			"two U+xx00 alone":                       {enc(o, false, "一一"), "NN"},
-			"Cyrillic, in its own":                   {enc(o, false, "Москва"), "Москва"},
-			"Cyrillic, in the other":                 {enc(other, false, "Москва"), "Москва"},
-			"Greek, in the other":                    {enc(other, false, "Αθήνα"), "Αθήνα"},
-			"Japanese, in its own":                   {enc(o, false, "東京タワー"), ""},
-			"Japanese, in the other":                 {enc(other, false, "東京タワー"), ""},
-			"Polish, in the other":                   {enc(other, false, "Łódź"), "Łódź"},
-			"an emoji joined, in the other":          {enc(other, false, family), family},
-			"Han of printable bytes":                 {enc(o, false, "也也也也"), ""},
-			"Common either way, as many low":         {enc(o, false, "‰‰"), "‰‰"},
-			"zeros and spaces, in the other":         {enc(other, false, "00 0"), "00 0"},
-			"one letter, in the other":               {enc(other, false, "A"), ""},
-			"one letter, in its own":                 {enc(o, false, "A"), "A"},
-			"a soft hyphen, in its own":              {enc(o, false, "Mom's party\u00ad"), "Mom's party\u00ad"},
-			"a direction mark, in the other":         {enc(other, false, "Summer \u200eholiday"), "Summer \u200eholiday"},
-			"a word joiner, in the other":            {enc(other, false, "Hello\u2060World"), "Hello\u2060World"},
-			"ASCII and a NUL, called Unicode":        {[]byte("UNICODE\x00Hello world\x00"), ""},
-			"kana and an ellipsis":                   {enc(o, false, "そうか…"), ""},
-			"padded with two spaces":                 {append(enc(o, false, "On a hill"), ' ', ' '), "On a hill"},
-			"two spaces alone":                       {[]byte("UNICODE\x00  "), ""},
-			"Han of low bytes 00-02, let through":    {enc(o, false, "一丁"), "NŎ"},
-			"Han of low bytes 00-02, the other":      {enc(other, false, "一丁"), "NŎ"},
-			"Hangul of low bytes 00-02, let through": {enc(o, false, "가각"), "¬Ƭ"},
-			"Hangul, in its own":                     {enc(o, false, "한국"), ""},
-			"Hangul, in the other":                   {enc(other, false, "한국"), ""},
-			"capitals, in its own":                   {enc(o, false, "ХОР ТОРТ СССР"), "ХОР ТОРТ СССР"},
-			"capitals, in the other":                 {enc(other, false, "ХОР ТОРТ СССР"), "ХОР ТОРТ СССР"},
-			"Greek in Latin, in its own":             {enc(o, false, "Shot on α7, 10 kΩ"), "Shot on α7, 10 kΩ"},
-			"Greek in Latin, in the other":           {enc(other, false, "Shot on α7, 10 kΩ"), "Shot on α7, 10 kΩ"},
-			"digits called Unicode":                  {[]byte("UNICODE\x002003 02 03"), ""},
-			"a year called Unicode":                  {[]byte("UNICODE\x002005"), ""},
-			"U+xx00 alone, read as Latin":            {enc(o, false, "────"), "%%%%"},
-			"ASCII called Unicode":                   {[]byte("UNICODE\x00On a hill!"), ""},
-			"of private use either way":              {append([]byte("UNICODE\x00"), 0xf8, 0xf8, 0xf8, 0xf8), ""},
-			"ending in a dagger":                     {enc(o, false, "Died 1944 †"), "Died 1944"},
-			"ending in a dagger, the other":          {enc(other, false, "Farfar †"), "Farfar"},
-			"in its own, half U+xx00":                {enc(o, false, "一伀ab"), ""},
-			"in the other, to a NUL, then more":      {append(append(enc(other, false, "Hi there"), 0, 0), enc(o, false, "abcdefghijklmnopqrstuvwxyz")[8:]...), "Hi there"},
-			"padded with spaces":                     {append(enc(o, false, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
-			"padded with three spaces":               {append(enc(o, false, "On a hill"), ' ', ' ', ' '), "On a hill"},
-			"its last a space, padded":               {append(enc(o, false, "On a hill "), ' ', ' ', ' '), "On a hill"},
-			"in the other, padded":                   {append(enc(other, false, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
-			"in its own, after a NUL":                {append(enc(o, false, "Søen"), 0, 0, 'x', 0), "Søen"},
-			"its code padded":                        {append([]byte("UNICODE "), enc(o, false, "Søen")[8:]...), "Søen"},
-			"padded after its NUL":                   {append(enc(o, false, "Søen"), 0, 0, ' ', ' ', ' '), "Søen"},
+			"marked, in the TIFF's order":      {enc(o, true, " Søen 🌊 "), "Søen 🌊"},
+			"marked, in the other":             {enc(other, true, "Søen 🌊"), "Søen 🌊"},
+			"marked, not Latin":                {enc(other, true, "東京タワー"), "東京タワー"},
+			"marked, an emoji joined":          {enc(other, true, family), family},
+			"marked, to a NUL":                 {append(enc(o, true, "Søen"), 0, 0, 'x', 0), "Søen"},
+			"marked, then more after a NUL":    {append(append(enc(other, true, "Hi there"), 0, 0), 'a', 0, 'b', 0), "Hi there"},
+			"marked, of an odd number":         {append(enc(o, true, "Søen"), 0), ""},
+			"marked, padded after its NUL":     {append(enc(o, true, "Søen"), 0, 0, ' ', ' ', ' '), "Søen"},
+			"marked, padded with spaces":       {append(enc(o, true, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
+			"marked, padded with three":        {append(enc(o, true, "On a hill"), ' ', ' ', ' '), "On a hill"},
+			"marked, padded with two":          {append(enc(o, true, "On a hill"), ' ', ' '), "On a hill"},
+			"marked, a space last, padded":     {append(enc(o, true, "On a hill "), ' ', ' ', ' '), "On a hill"},
+			"marked, in the other, padded":     {append(enc(other, true, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
+			"marked, a dagger last":            {enc(o, true, "Farfar †"), "Farfar"},
+			"marked, nothing to see":           {enc(o, true, "\u200b\u2066 "), ""},
+			"marked, its code padded":          {append([]byte("UNICODE "), enc(o, true, "Søen")[8:]...), "Søen"},
+			"marked, the mark alone":           {enc(o, true, ""), ""},
+			"unmarked, in the TIFF's order":    {enc(o, false, "On a hill"), ""},
+			"unmarked, in the other":           {enc(other, false, "On a hill"), ""},
+			"unmarked, beginning with 0xfe":    {append([]byte("UNICODE\x00"), 0xfe, 0x41, 0, 0x41), ""},
+			"unmarked, beginning with 0xff":    {append([]byte("UNICODE\x00"), 0xff, 0x41, 0, 0x41), ""},
+			"marked, nothing to see, to a NUL": {append(enc(o, true, "\u200b"), 0, 0, 'x', 0), ""},
+			"unmarked, not Latin":              {enc(o, false, "東京"), ""},
+			"ASCII called Unicode":             {[]byte("UNICODE\x00On a hill!"), ""},
 		} {
 			b := file(o, nil, []ent{raw(tagUserComment, typUndefined, uint32(len(c.b)), c.b)}, nil)
 			m, err := Read(b)
@@ -682,55 +645,8 @@ func TestUserCommentInUnicode(t *testing.T) {
 				t.Fatal(err)
 			}
 			if m.UserComment != c.want {
-				t.Errorf("%v, %s: %q, %v; want %q", o, name, m.UserComment, err, c.want)
+				t.Errorf("%v, %s: %q; want %q", o, name, m.UserComment, c.want)
 			}
-		}
-	}
-}
-
-// plain takes a reading for plain text if every character is of the
-// blocks of plainText, or an emoji, and there is at least one.
-func TestPlain(t *testing.T) {
-	u16 := func(units ...uint16) []byte {
-		var b []byte
-		for _, u := range units {
-			b = binary.BigEndian.AppendUint16(b, u)
-		}
-		return b
-	}
-	of := func(s string) []byte { return u16(utf16.Encode([]rune(s))...) }
-	for name, c := range map[string]struct {
-		v    []byte
-		want bool
-	}{
-		"ASCII":                  {of("On a hill"), true},
-		"Latin past Latin-1":     {of("Łódź – Ann’s €5"), true},
-		"Greek in Latin":         {of("Shot on α7, 10 kΩ"), true},
-		"Cyrillic":               {of("Москва"), true},
-		"tab and lines":          {u16('a', '\t', '\n', '\r'), true},
-		"joiners and marks":      {u16('a', 0x200d, 0x200e, 0x2060, 'b'), true},
-		"an emoji, shown as one": {of("a\U0001F600\ufe0f"), true},
-		"nothing":                {nil, false},
-		"a control":              {u16('a', 0x0007), false},
-		"DEL":                    {u16('a', 0x007f), false},
-		"a C1 control":           {u16('a', 0x0085), false},
-		"Han":                    {u16('a', 0x6100), false},
-		"kana":                   {of("と"), false},
-		"CJK symbols":            {u16(0x3230, 0x3033), false},
-		"of private use":         {u16('a', 0xe000), false},
-		"a pair not a symbol":    {of("a\U00020000"), false},
-		"a high surrogate last":  {u16('a', 0xd83d), false},
-		"a high, then no low":    {u16(0xd83d, 'a'), false},
-		"a low first":            {u16(0xde00, 'a'), false},
-		"each block's ends":      {u16(0x20, 0x7e, 0xa0, 0x24f, 0x370, 0x4ff, 0x2000, 0x206f, 0x20a0, 0x20cf), true},
-	} {
-		if got := plain(c.v, binary.BigEndian); got != c.want {
-			t.Errorf("%s: %v", name, got)
-		}
-	}
-	for _, u := range []uint16{0x1f, 0x7f, 0x9f, 0x250, 0x36f, 0x500, 0x1fff, 0x2070, 0x209f, 0x20d0, 0xfe0e} {
-		if plain(u16(u), binary.BigEndian) {
-			t.Errorf("%U: plain", u)
 		}
 	}
 }

@@ -402,11 +402,25 @@ func Read(tiff []byte) (*Metadata, error) {
 // else "". EXIF's ASCII is often UTF-8 in practice, and other text than
 // that -- Latin-1, Shift JIS -- is not told apart by its bytes, so it is
 // not guessed at.
+//
+// Text with nothing to see in it -- spaces, or format characters alone, a
+// joiner or a direction mark -- is "" too, not a caption that shows
+// nothing (visible).
 func text(v []byte) string {
 	if !utf8.Valid(v) {
 		return ""
 	}
-	return strings.TrimSpace(string(v))
+	return visible(strings.TrimSpace(string(v)))
+}
+
+// visible is s, if it has a character to see in it; else "".
+func visible(s string) string {
+	for _, r := range s {
+		if unicode.IsGraphic(r) && !unicode.IsSpace(r) {
+			return s
+		}
+	}
+	return ""
 }
 
 // ascii is an ASCII entry's text, up to its first NUL; or a UTF8
@@ -458,13 +472,16 @@ func keywords(s string) []string {
 	return out
 }
 
-// userComment is UserComment's text, if its character code is ASCII or
-// Unicode -- the code's name padded to eight bytes with NULs, as the
-// format has it, or spaces, as many cameras write it. Unicode is UTF-16:
-// in the byte order of a byte-order mark it begins with, else in the
-// order its text is plainly in (commentOrder) -- or, of text not plainly
-// in either, not read. JIS, and a code of eight NULs ("undefined"), are not
-// read.
+// userComment is UserComment's text, if its character code is ASCII, or
+// Unicode with a byte-order mark -- the code's name padded to eight bytes
+// with NULs, as the format has it, or spaces, as many cameras write it.
+// Unicode with no mark is not read: the format leaves its byte order
+// open, writers differ (most write the TIFF's, Windows little-endian
+// whatever the TIFF's), and every rule tried for telling it from the text
+// read some captions as garbage, which a caption shown to anyone must not
+// be, or refused others. Such a caption is nearly always in the XP tags or
+// XMP too, whose encodings are given (decided with the user, 2026-12-20).
+// JIS, and a code of eight NULs ("undefined"), are not read either.
 func (r reader) userComment(e *entry) string {
 	if e == nil || e.typ != typUndefined || len(e.value) < 8 {
 		return ""
@@ -476,15 +493,16 @@ func (r reader) userComment(e *entry) string {
 			v = v[:i]
 		}
 		return text(v)
-	case codeIs(code, "UNICODE"):
-		v = unpadded(v)
-		order, ok := commentOrder(v, r.order)
-		if !ok {
-			return ""
-		}
-		return utf16Text(v, order)
+	case codeIs(code, "UNICODE") && marked(v):
+		return utf16Text(unpadded(v), r.order)
 	}
 	return ""
+}
+
+// marked reports whether UTF-16 v begins with a byte-order mark, either
+// way round.
+func marked(v []byte) bool {
+	return len(v) >= 2 && (v[0] == 0xfe && v[1] == 0xff || v[0] == 0xff && v[1] == 0xfe)
 }
 
 // codeIs reports whether code, UserComment's eight bytes, is name padded
@@ -492,101 +510,6 @@ func (r reader) userComment(e *entry) string {
 func codeIs(code []byte, name string) bool {
 	rest, ok := bytes.CutPrefix(code, []byte(name))
 	return ok && len(bytes.Trim(rest, "\x00 ")) == 0
-}
-
-// commentOrder is the byte order of a Unicode UserComment v, in a TIFF of
-// order, and whether it can be told. A byte-order mark says it. Without
-// one, the format leaves it open, and writers differ -- most write the
-// TIFF's, Windows little-endian whatever the TIFF's -- so v is read both
-// ways round, and is taken only in an order in which it is plain text
-// (plain): the TIFF's, if it is so in that; else the other, if it is so in
-// that, and of two code units or more. Else it is not read: text of other
-// scripts, or of these read the wrong way round, cannot be told apart
-// byte by byte -- "水と火" one way round is "㑬栰歰" the other -- and a
-// caption shown as garbage is worse than none. Windows and the photo
-// programs put such text in the XP tags and XMP too, whose encodings are
-// given.
-//
-// Plain text read the wrong way round is not plain: a Latin letter is
-// then CJK (U+4100 for "A"), a Cyrillic one U+xx04, mostly of no block
-// plain allows. What is let through wrong is text every character of
-// which lands in plain's blocks the wrong way round: CJK or Hangul all of
-// code points of a low byte of 00 to 02, as "一一", "一丁" or "가각", or
-// symbols of U+xx00, as "────", which read the other way round as Latin
-// ("NN", "NŎ", "¬Ƭ", "%%%%"); and one CJK character written the other way
-// round, which may read in the TIFF's order as a letter. One code point in
-// 85 is of such a low byte, so text of two of them is one in 7,000, and of
-// more, past belief. Asking more of plain text -- mostly ASCII, say --
-// refuses "Łódź". ASCII digits called Unicode, as some cameras label
-// them, read as CJK symbols either way ("20" is U+3230) and are refused.
-func commentOrder(v []byte, order binary.ByteOrder) (binary.ByteOrder, bool) {
-	v = toNUL(v)
-	if len(v) >= 2 && (order.Uint16(v) == 0xfeff || order.Uint16(v) == 0xfffe) {
-		return order, true // utf16Text reads it by its mark
-	}
-	switch o := other(order); {
-	case plain(v, order):
-		return order, true
-	case len(v) >= 4 && plain(v, o):
-		return o, true
-	}
-	return nil, false
-}
-
-// toNUL is UTF-16 v up to its first NUL code unit, which is two zero bytes
-// at an even offset either way round.
-func toNUL(v []byte) []byte {
-	for i := 0; i+1 < len(v); i += 2 {
-		if v[i] == 0 && v[i+1] == 0 {
-			return v[:i]
-		}
-	}
-	return v
-}
-
-// plain reports whether UTF-16 v, read in order, is of the characters of
-// plainText, or emoji, and not empty.
-func plain(v []byte, order binary.ByteOrder) bool {
-	for i := 0; i+1 < len(v); i += 2 {
-		u := order.Uint16(v[i:])
-		if !utf16.IsSurrogate(rune(u)) {
-			if !plainText(u) {
-				return false
-			}
-			continue
-		}
-		// A pair, of an emoji or another symbol.
-		if i+3 >= len(v) {
-			return false
-		}
-		r := utf16.DecodeRune(rune(u), rune(order.Uint16(v[i+2:])))
-		if r == utf8.RuneError || !unicode.In(r, unicode.So, unicode.Sk) {
-			return false
-		}
-		i += 2
-	}
-	return len(v) > 0
-}
-
-// plainText reports whether code unit u is of the text of a caption in the
-// Latin, Greek or Cyrillic alphabets: printable ASCII, tab and line
-// breaks; Latin-1 past its controls; Latin Extended-A and -B; Greek and
-// Cyrillic; general punctuation (with the joiners, and direction marks)
-// and currency signs; and the selector that asks an emoji to be shown as
-// one.
-func plainText(u uint16) bool {
-	switch {
-	case u == '\t' || u == '\n' || u == '\r':
-	case 0x20 <= u && u <= 0x7e:
-	case 0xa0 <= u && u <= 0x24f:
-	case 0x370 <= u && u <= 0x4ff:
-	case 0x2000 <= u && u <= 0x206f:
-	case 0x20a0 <= u && u <= 0x20cf:
-	case u == 0xfe0f:
-	default:
-		return false
-	}
-	return true
 }
 
 // unpadded is UTF-16 v without the spaces a writer padded the field with
@@ -630,7 +553,7 @@ func utf16Text(v []byte, order binary.ByteOrder) string {
 		u := order.Uint16(v[i:])
 		switch {
 		case u == 0:
-			return strings.TrimSpace(b.String())
+			return visible(strings.TrimSpace(b.String()))
 		case utf16.IsSurrogate(rune(u)):
 			// A low surrogate first, or a high one not followed by a low,
 			// DecodeRune gives as RuneError.
@@ -651,7 +574,7 @@ func utf16Text(v []byte, order binary.ByteOrder) string {
 	if len(v)%2 != 0 {
 		return ""
 	}
-	return strings.TrimSpace(b.String())
+	return visible(strings.TrimSpace(b.String()))
 }
 
 // rational is the i-th value of a RATIONAL entry of count values, and
