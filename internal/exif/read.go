@@ -28,8 +28,10 @@ import (
 // and differently, past the bytes, not UTF-8 -- is its zero value, and so
 // is one whose meaning hangs on another given so (a reference, a status).
 //
-// Text is given as it was written, trimmed of spaces at either end (text):
-// what of it a page should show is for the step that chooses what to show.
+// Text is given as it was written, but for its encoding's byte-order mark
+// and White_Space at either end (text): what of it a page should show is
+// for the step that chooses what to show (docs/plan.md, "metadata text as
+// read").
 type Metadata struct {
 	// Description: IFD0's, and the Exif IFD's comment.
 	ImageDescription string
@@ -400,18 +402,18 @@ func Read(tiff []byte) (*Metadata, error) {
 	return m, nil
 }
 
-// text is v as a string, its spaces at either end trimmed, if it is UTF-8;
-// else "". EXIF's ASCII is often UTF-8 in practice, and other text than
-// that -- Latin-1, Shift JIS -- is not told apart by its bytes, so it is
-// not guessed at.
+// text is v as a string, if it is UTF-8 -- dropping UTF-8's byte-order
+// mark, which is the encoding's, not the text's, as utf16Text drops
+// UTF-16's, and trimming White_Space at either end; else "". EXIF's ASCII
+// is often UTF-8 in practice, and other text than that -- Latin-1, Shift
+// JIS -- is not told apart by its bytes, so it is not guessed at.
 //
-// Text is as it was written, but for its spaces at either end: which of
-// its characters a page should show -- controls, format characters, text
-// with nothing to see in it -- is for the step that chooses what to show,
-// alike for EXIF, XMP and IPTC, not for each reader.
-//
-// A byte-order mark UTF-8 begins with is the encoding's, not the text's,
-// and is dropped first, as utf16Text drops UTF-16's.
+// That is all that is done to it: which of its characters a page should
+// show -- controls, format characters, text with nothing to see in it --
+// is for the step that chooses what to show, alike for EXIF, XMP and IPTC,
+// not for each reader. The mark is dropped from every ASCII field, the
+// GPS references and status among them: a mark before "N" is the
+// encoding's, and the "N" is as the format says.
 func text(v []byte) string {
 	if !utf8.Valid(v) {
 		return ""

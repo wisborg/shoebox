@@ -287,7 +287,10 @@ func TestReadIFD0Alone(t *testing.T) {
 }
 
 // Each field given otherwise than the format says is left out, and the
-// others are read as ever.
+// others are read as ever; and text that is as the format says is given
+// as written, but for its encoding's mark and its spaces at either end,
+// whatever characters it has (the cases "a description, ..." and the XP
+// keywords').
 func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 	// noExif is m with no Exif IFD's fields: IFD0's and the GPS IFD's.
 	noExif := func(m *Metadata) {
@@ -333,6 +336,9 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"a description of nothing to see":      {0, asc(tagImageDescription, "\u200b\u2800"), false, func(m *Metadata) { m.ImageDescription = "\u200b\u2800" }},
 		"XP keywords, one invisible":           {0, xpTag(tagXPKeywords, "lake;\u200b;walk"), false, func(m *Metadata) { m.XPKeywords = []string{"lake", "\u200b", "walk"} }},
 		"XP keywords, one a control":           {0, xpTag(tagXPKeywords, "lake;\u0007;walk"), false, func(m *Metadata) { m.XPKeywords = []string{"lake", "\a", "walk"} }},
+		"a copyright, UTF-8's mark first":      {0, raw(tagCopyright, typASCII, 10, []byte("\xef\xbb\xbfAnn\x00Ed\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "Ed" }},
+		"a comment, UTF-8's mark first":        {1, raw(tagUserComment, typUndefined, 20, []byte("ASCII\x00\x00\x00\xef\xbb\xbfOn a hill")), false, func(m *Metadata) {}},
+		"a hemisphere, UTF-8's mark first":     {2, raw(gpsLatitudeRef, typASCII, 5, []byte("\xef\xbb\xbfN\x00")), false, func(m *Metadata) {}},
 		"a description of spaces":              {0, asc(tagImageDescription, "    "), false, func(m *Metadata) { m.ImageDescription = "" }},
 		"a make of BYTEs":                      {0, raw(tagMake, typByte, 6, []byte("Maker\x00")), false, func(m *Metadata) { m.Make = "" }},
 		"a model past the bytes":               {0, raw(tagModel, typASCII, 1<<30, nil), false, func(m *Metadata) { m.Model, m.CutShort = "", true }},
@@ -644,6 +650,7 @@ func TestUserCommentInUnicode(t *testing.T) {
 			"marked, in the other, padded":  {append(enc(other, true, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
 			"marked, a dagger last":         {enc(o, true, "Farfar †"), "Farfar"},
 			"marked, its code padded":       {append([]byte("UNICODE "), enc(o, true, "Søen")[8:]...), "Søen"},
+			"marked, and marked again":      {append(enc(o, true, ""), enc(o, true, "Søen")[8:]...), "\ufeffSøen"},
 			"marked, the mark alone":        {enc(o, true, ""), ""},
 			"unmarked, in the TIFF's order": {enc(o, false, "On a hill"), ""},
 			"unmarked, in the other":        {enc(other, false, "On a hill"), ""},
