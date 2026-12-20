@@ -1,7 +1,10 @@
-// Package exif reads what Shoebox needs of a photo's EXIF: for now, the
-// orientation its pixels are to be turned to. EXIF is a TIFF structure;
-// what is read here is bounded by the bytes given, and anything that is
-// not as the format says is refused, never guessed at.
+// Package exif reads what Shoebox needs of a photo's EXIF: the
+// orientation its pixels are to be turned to (Orientation), and what it
+// says of the photo's description, camera, time and place (Read). EXIF is
+// a TIFF structure; what is read here is bounded by the bytes given, and
+// anything that is not as the format says is refused, never guessed at --
+// the orientation whole, since a photo shown wrong is worse than one shown
+// as stored, and Read's fields each on its own.
 package exif
 
 import (
@@ -20,28 +23,13 @@ const tagOrientation = 0x0112
 // Orientation returns the Orientation tag of IFD0 of tiff, a TIFF
 // structure as EXIF holds one: 1 to 8, as TIFF 6.0 numbers them.
 func Orientation(tiff []byte) (int, error) {
-	if len(tiff) < 8 {
-		return 0, errors.New("exif: shorter than a TIFF header")
+	order, ifd, err := header(tiff)
+	if err != nil {
+		return 0, err
 	}
-	var order binary.ByteOrder
-	switch string(tiff[:2]) {
-	case "II":
-		order = binary.LittleEndian
-	case "MM":
-		order = binary.BigEndian
-	default:
-		return 0, fmt.Errorf("exif: byte order %q is neither II nor MM", tiff[:2])
-	}
-	if order.Uint16(tiff[2:]) != 42 {
-		return 0, errors.New("exif: not a TIFF structure (no 42)")
-	}
-	ifd := uint64(order.Uint32(tiff[4:]))
-	if ifd < 8 || ifd+2 > uint64(len(tiff)) {
-		return 0, fmt.Errorf("exif: IFD0 at %d, outside the %d bytes", ifd, len(tiff))
-	}
-	n := uint64(order.Uint16(tiff[ifd:]))
-	if ifd+2+n*12 > uint64(len(tiff)) {
-		return 0, fmt.Errorf("exif: IFD0's %d entries run past the %d bytes", n, len(tiff))
+	n, err := entries(tiff, order, ifd)
+	if err != nil {
+		return 0, err
 	}
 	// Every entry looked at: a second orientation, which TIFF does not
 	// allow, may say otherwise than the first, and which is meant is not
@@ -69,4 +57,37 @@ func Orientation(tiff []byte) (int, error) {
 		return 0, ErrNoOrientation
 	}
 	return found, nil
+}
+
+// header reads a TIFF header: its byte order, and where IFD0 is.
+func header(tiff []byte) (binary.ByteOrder, uint64, error) {
+	if len(tiff) < 8 {
+		return nil, 0, errors.New("exif: shorter than a TIFF header")
+	}
+	var order binary.ByteOrder
+	switch string(tiff[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return nil, 0, fmt.Errorf("exif: byte order %q is neither II nor MM", tiff[:2])
+	}
+	if order.Uint16(tiff[2:]) != 42 {
+		return nil, 0, errors.New("exif: not a TIFF structure (no 42)")
+	}
+	return order, uint64(order.Uint32(tiff[4:])), nil
+}
+
+// entries is the number of entries of the IFD at off, all of which are
+// within the bytes.
+func entries(tiff []byte, order binary.ByteOrder, off uint64) (uint64, error) {
+	if off < 8 || off+2 > uint64(len(tiff)) {
+		return 0, fmt.Errorf("exif: an IFD at %d, outside the %d bytes", off, len(tiff))
+	}
+	n := uint64(order.Uint16(tiff[off:]))
+	if off+2+n*12 > uint64(len(tiff)) {
+		return 0, fmt.Errorf("exif: an IFD's %d entries run past the %d bytes", n, len(tiff))
+	}
+	return n, nil
 }

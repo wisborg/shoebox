@@ -1,0 +1,643 @@
+package exif
+
+import (
+	"bytes"
+	"encoding/binary"
+	"strings"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// Metadata is what a TIFF structure says of a photo, by the classes of
+// docs/plan.md ("Metadata, and who may see it"): its description, the
+// camera, the time it was taken, and the place. Each field is as its tag
+// is, named after it; which of several saying alike is to be shown is
+// not decided here. A field the photo does not give, or gives otherwise
+// than the format says -- of another type, twice, past the bytes, not
+// UTF-8 -- is its zero value: EXIF from cameras of 1999 on is often
+// malformed, and one bad field does not cost the others, but neither is
+// it guessed at.
+type Metadata struct {
+	// Description: IFD0's, and the Exif IFD's comment.
+	ImageDescription string
+	Artist           string
+	Copyright        string
+	UserComment      string
+	// Windows's own, in IFD0, as Explorer writes them (UTF-16). Keywords
+	// are XPKeywords' parts, between semicolons.
+	XPTitle    string
+	XPComment  string
+	XPSubject  string
+	XPKeywords []string
+
+	// Camera.
+	Make, Model         string
+	LensMake, LensModel string
+	ExposureTime        Rational // seconds
+	FNumber             Rational
+	FocalLength         Rational // millimetres
+	FocalLength35mm     int      // in 35 mm film's terms; 0 if not given
+	ISO                 int      // 0 if not given
+
+	// Time: DateTimeOriginal, with its fraction of a second and its
+	// offset from UTC if they are given.
+	Taken *Time
+
+	// Location, and when it was fixed, by the satellites' clock (UTC).
+	Place   *Place
+	GPSTime *time.Time
+
+	// What IFD0 may hold of other formats, as it holds it: a TIFF file's
+	// XMP packet and IPTC-IIM records, which a JPEG has as segments of its
+	// own instead. Copies, not of the bytes given.
+	XMP, IPTC []byte
+}
+
+// Rational is a RATIONAL, exactly as written. Its zero value is "not
+// given": none read has a denominator of zero.
+type Rational struct{ Num, Den uint32 }
+
+// Float is r's value.
+func (r Rational) Float() float64 { return float64(r.Num) / float64(r.Den) }
+
+// Time is a time a photo was taken. Zoned: At is in its offset from UTC.
+// If not, At is in UTC only as a carrier: its clock is the camera's, in a
+// zone not known.
+type Time struct {
+	At    time.Time
+	Zoned bool
+}
+
+// Place is where a photo was taken, in degrees, north and east positive.
+type Place struct {
+	Latitude, Longitude float64
+	Altitude            *float64 // metres above sea level
+	Direction           *Direction
+	Accuracy            *float64 // metres
+}
+
+// Direction is the way the camera faced, in degrees clockwise from north:
+// true north, or magnetic.
+type Direction struct {
+	Degrees  float64
+	Magnetic bool
+}
+
+// Tags read.
+const (
+	tagImageDescription = 0x010e
+	tagMake             = 0x010f
+	tagModel            = 0x0110
+	tagArtist           = 0x013b
+	tagXMP              = 0x02bc
+	tagCopyright        = 0x8298
+	tagIPTC             = 0x83bb
+	tagExifIFD          = 0x8769
+	tagGPSIFD           = 0x8825
+	tagXPTitle          = 0x9c9b
+	tagXPComment        = 0x9c9c
+	tagXPKeywords       = 0x9c9e
+	tagXPSubject        = 0x9c9f
+
+	tagExposureTime       = 0x829a
+	tagFNumber            = 0x829d
+	tagISO                = 0x8827
+	tagISOSpeed           = 0x8833
+	tagDateTimeOriginal   = 0x9003
+	tagOffsetTimeOriginal = 0x9011
+	tagFocalLength        = 0x920a
+	tagUserComment        = 0x9286
+	tagSubSecTimeOriginal = 0x9291
+	tagFocalLength35mm    = 0xa405
+	tagLensMake           = 0xa433
+	tagLensModel          = 0xa434
+
+	gpsLatitudeRef     = 0x01
+	gpsLatitude        = 0x02
+	gpsLongitudeRef    = 0x03
+	gpsLongitude       = 0x04
+	gpsAltitudeRef     = 0x05
+	gpsAltitude        = 0x06
+	gpsTimeStamp       = 0x07
+	gpsStatus          = 0x09
+	gpsImgDirectionRef = 0x10
+	gpsImgDirection    = 0x11
+	gpsDateStamp       = 0x1d
+	gpsHPositioningErr = 0x1f
+)
+
+// Types, by TIFF's numbers.
+const (
+	typByte      = 1
+	typASCII     = 2
+	typShort     = 3
+	typLong      = 4
+	typRational  = 5
+	typUndefined = 7
+	typIFD       = 13
+)
+
+// typeSize is the size in bytes of one value of each type TIFF and EXIF
+// name; 0 for a type of no such number.
+var typeSize = [...]int{1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
+
+// entry is one entry of an IFD: its type, its count, and its values'
+// bytes -- nil if its type is not one of TIFF's, or they are not within
+// the bytes given. dup: its tag is in the IFD more than once, which TIFF
+// does not allow, and which of them is meant is not guessed at.
+type entry struct {
+	typ   uint16
+	count uint32
+	value []byte
+	dup   bool
+}
+
+// ifd is an IFD's entries, by tag. A nil ifd has none.
+type ifd map[uint16]*entry
+
+// get is the entry of tag, if it is there once and its values are read;
+// else nil.
+func (d ifd) get(tag uint16) *entry {
+	e := d[tag]
+	if e == nil || e.dup || e.value == nil {
+		return nil
+	}
+	return e
+}
+
+type reader struct {
+	b     []byte
+	order binary.ByteOrder
+}
+
+// readIFD reads the IFD at off. One that runs past the bytes is an error;
+// an entry whose values do, or are of a type of no number, is kept with
+// no values, so that a second of its tag is still seen as one.
+func (r reader) readIFD(off uint64) (ifd, error) {
+	n, err := entries(r.b, r.order, off)
+	if err != nil {
+		return nil, err
+	}
+	d := make(ifd, n)
+	for i := range n {
+		raw := r.b[off+2+i*12:][:12]
+		tag := r.order.Uint16(raw)
+		if e, ok := d[tag]; ok {
+			e.dup = true
+			continue
+		}
+		e := &entry{typ: r.order.Uint16(raw[2:]), count: r.order.Uint32(raw[4:])}
+		if int(e.typ) < len(typeSize) && typeSize[e.typ] > 0 {
+			switch size := uint64(typeSize[e.typ]) * uint64(e.count); {
+			case size <= 4:
+				e.value = raw[8 : 8+size]
+			default:
+				if at := uint64(r.order.Uint32(raw[8:])); at+size <= uint64(len(r.b)) {
+					e.value = r.b[at : at+size]
+				}
+			}
+		}
+		d[tag] = e
+	}
+	return d, nil
+}
+
+// Read returns what tiff, a TIFF structure as EXIF holds one (or a TIFF
+// file), says of the photo: IFD0's fields, and those of its Exif and GPS
+// IFDs. A header not TIFF's, or an IFD0 past the bytes given, is an error;
+// an Exif or GPS IFD that is not there to be read is taken as none.
+func Read(tiff []byte) (*Metadata, error) {
+	order, off, err := header(tiff)
+	if err != nil {
+		return nil, err
+	}
+	r := reader{tiff, order}
+	ifd0, err := r.readIFD(off)
+	if err != nil {
+		return nil, err
+	}
+	// An IFD pointed at twice, or IFD0 pointed at, is read once: its tags
+	// are of one IFD, not of each that points at it.
+	seen := map[uint64]bool{off: true}
+	sub := func(tag uint16) ifd {
+		e := ifd0.get(tag)
+		if e == nil || (e.typ != typLong && e.typ != typIFD) || e.count != 1 {
+			return nil
+		}
+		at := uint64(order.Uint32(e.value))
+		if seen[at] {
+			return nil
+		}
+		seen[at] = true
+		d, err := r.readIFD(at)
+		if err != nil {
+			return nil
+		}
+		return d
+	}
+	exifIFD, gps := sub(tagExifIFD), sub(tagGPSIFD)
+
+	m := &Metadata{
+		ImageDescription: ascii(ifd0.get(tagImageDescription)),
+		Artist:           ascii(ifd0.get(tagArtist)),
+		Copyright:        ascii(ifd0.get(tagCopyright)),
+		UserComment:      r.userComment(exifIFD.get(tagUserComment)),
+		XPTitle:          xp(ifd0.get(tagXPTitle)),
+		XPComment:        xp(ifd0.get(tagXPComment)),
+		XPSubject:        xp(ifd0.get(tagXPSubject)),
+		XPKeywords:       keywords(xp(ifd0.get(tagXPKeywords))),
+
+		Make:            ascii(ifd0.get(tagMake)),
+		Model:           ascii(ifd0.get(tagModel)),
+		LensMake:        ascii(exifIFD.get(tagLensMake)),
+		LensModel:       ascii(exifIFD.get(tagLensModel)),
+		ExposureTime:    r.measure(exifIFD.get(tagExposureTime)),
+		FNumber:         r.measure(exifIFD.get(tagFNumber)),
+		FocalLength:     r.measure(exifIFD.get(tagFocalLength)),
+		FocalLength35mm: r.short(exifIFD.get(tagFocalLength35mm)),
+		ISO:             r.iso(exifIFD),
+
+		Taken:   r.taken(exifIFD),
+		Place:   r.place(gps),
+		GPSTime: r.gpsTime(gps),
+
+		XMP:  block(ifd0.get(tagXMP), typByte, typUndefined),
+		IPTC: block(ifd0.get(tagIPTC), typLong, typUndefined),
+	}
+	return m, nil
+}
+
+// text is v as a string, its spaces at either end trimmed, if it is UTF-8;
+// else "". EXIF's ASCII is often UTF-8 in practice, and other text than
+// that -- Latin-1, Shift JIS -- is not told apart by its bytes, so it is
+// not guessed at.
+func text(v []byte) string {
+	if !utf8.Valid(v) {
+		return ""
+	}
+	return strings.TrimSpace(string(v))
+}
+
+// ascii is an ASCII entry's text, up to its first NUL.
+func ascii(e *entry) string {
+	if e == nil || e.typ != typASCII {
+		return ""
+	}
+	v := e.value
+	if i := bytes.IndexByte(v, 0); i >= 0 {
+		v = v[:i]
+	}
+	return text(v)
+}
+
+// xp is a Windows XP tag's text: UTF-16, little-endian whatever the TIFF's
+// byte order, of BYTEs, up to its first NUL.
+func xp(e *entry) string {
+	if e == nil || e.typ != typByte {
+		return ""
+	}
+	return utf16Text(e.value, binary.LittleEndian)
+}
+
+// keywords is s's parts between semicolons, each trimmed, none empty.
+func keywords(s string) []string {
+	var out []string
+	for k := range strings.SplitSeq(s, ";") {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// userComment is UserComment's text, if its character code is ASCII or
+// Unicode (UTF-16, by a byte-order mark if it begins with one, else in
+// the TIFF's byte order, as writers use). JIS, and a code of eight NULs
+// ("undefined"), are not read.
+func (r reader) userComment(e *entry) string {
+	if e == nil || e.typ != typUndefined || len(e.value) < 8 {
+		return ""
+	}
+	code, v := string(e.value[:8]), e.value[8:]
+	switch code {
+	case "ASCII\x00\x00\x00":
+		if i := bytes.IndexByte(v, 0); i >= 0 {
+			v = v[:i]
+		}
+		return text(v)
+	case "UNICODE\x00":
+		return utf16Text(v, r.order)
+	}
+	return ""
+}
+
+// utf16Text is v as UTF-16 in order (or the other, by a byte-order mark it
+// begins with), up to its first NUL, trimmed; "" if it is not UTF-16: of
+// an odd number of bytes, or with a surrogate unpaired.
+func utf16Text(v []byte, order binary.ByteOrder) string {
+	if len(v)%2 != 0 {
+		return ""
+	}
+	if len(v) >= 2 {
+		switch order.Uint16(v) {
+		case 0xfeff:
+			v = v[2:]
+		case 0xfffe:
+			v = v[2:]
+			if order == binary.ByteOrder(binary.LittleEndian) {
+				order = binary.BigEndian
+			} else {
+				order = binary.LittleEndian
+			}
+		}
+	}
+	var b strings.Builder
+	for i := 0; i+1 < len(v); i += 2 {
+		u := order.Uint16(v[i:])
+		switch {
+		case u == 0:
+			return strings.TrimSpace(b.String())
+		case utf16.IsSurrogate(rune(u)):
+			// A low surrogate first, or a high one not followed by a low,
+			// DecodeRune gives as RuneError.
+			if i+3 >= len(v) {
+				return ""
+			}
+			lo := order.Uint16(v[i+2:])
+			r := utf16.DecodeRune(rune(u), rune(lo))
+			if r == utf8.RuneError {
+				return ""
+			}
+			b.WriteRune(r)
+			i += 2
+		default:
+			b.WriteRune(rune(u))
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// rational is the i-th value of a RATIONAL entry of count values, if its
+// denominator is not zero.
+func (r reader) rational(e *entry, count uint32, i int) (Rational, bool) {
+	if e == nil || e.typ != typRational || e.count != count {
+		return Rational{}, false
+	}
+	v := e.value[i*8:]
+	q := Rational{r.order.Uint32(v), r.order.Uint32(v[4:])}
+	return q, q.Den != 0
+}
+
+// measure is a single RATIONAL that measures something -- an exposure, an
+// aperture, a focal length -- of which zero is none.
+func (r reader) measure(e *entry) Rational {
+	if q, ok := r.rational(e, 1, 0); ok && q.Num != 0 {
+		return q
+	}
+	return Rational{}
+}
+
+// short is a single SHORT; 0 if there is none.
+func (r reader) short(e *entry) int {
+	if e == nil || e.typ != typShort || e.count != 1 {
+		return 0
+	}
+	return int(r.order.Uint16(e.value))
+}
+
+// iso is the photo's ISO speed: PhotographicSensitivity's first value
+// (its count is any), or, where it is 65535 -- which EXIF 2.3 has it be
+// for any speed past it -- ISOSpeed's, a LONG, if that is given.
+func (r reader) iso(d ifd) int {
+	e := d.get(tagISO)
+	if e == nil || e.typ != typShort || e.count < 1 {
+		return 0
+	}
+	v := int(r.order.Uint16(e.value))
+	if v == 0xffff {
+		if s := d.get(tagISOSpeed); s != nil && s.typ == typLong && s.count == 1 {
+			if speed := r.order.Uint32(s.value); speed > 0xffff {
+				return int(speed)
+			}
+		}
+	}
+	return v
+}
+
+// taken is DateTimeOriginal, with SubSecTimeOriginal's fraction and
+// OffsetTimeOriginal's offset if each is given and as the format says.
+// Only the original: DateTimeDigitized is when a print was scanned, and
+// IFD0's DateTime when the file was last changed.
+func (r reader) taken(d ifd) *Time {
+	at, ok := dateTime(ascii(d.get(tagDateTimeOriginal)))
+	if !ok {
+		return nil
+	}
+	if ns, ok := fraction(ascii(d.get(tagSubSecTimeOriginal))); ok {
+		at = at.Add(time.Duration(ns))
+	}
+	t := &Time{At: at}
+	if zone, ok := offset(ascii(d.get(tagOffsetTimeOriginal))); ok {
+		y, mo, day := at.Date()
+		h, mi, s := at.Clock()
+		t.At, t.Zoned = time.Date(y, mo, day, h, mi, s, at.Nanosecond(), zone), true
+	}
+	return t
+}
+
+// digits is s's value, if it is all decimal digits (and not empty).
+func digits(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n := 0
+	for _, c := range []byte(s) {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+// date is "YYYY:MM:DD" read, if it is a date of the calendar: not one of
+// blanks or zeros, which cameras write when they know none, nor a 30th of
+// February.
+func date(s string) (y, mo, d int, ok bool) {
+	if len(s) != 10 || s[4] != ':' || s[7] != ':' {
+		return 0, 0, 0, false
+	}
+	y, okY := digits(s[:4])
+	mo, okM := digits(s[5:7])
+	d, okD := digits(s[8:])
+	if !okY || !okM || !okD {
+		return 0, 0, 0, false
+	}
+	t := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
+	if t.Year() != y || int(t.Month()) != mo || t.Day() != d {
+		return 0, 0, 0, false
+	}
+	return y, mo, d, true
+}
+
+// dateTime is EXIF's "YYYY:MM:DD HH:MM:SS" read, in UTC as a carrier.
+func dateTime(s string) (time.Time, bool) {
+	if len(s) != 19 || s[10] != ' ' || s[13] != ':' || s[16] != ':' {
+		return time.Time{}, false
+	}
+	y, mo, d, ok := date(s[:10])
+	h, okH := digits(s[11:13])
+	mi, okM := digits(s[14:16])
+	sec, okS := digits(s[17:])
+	if !ok || !okH || !okM || !okS || h > 23 || mi > 59 || sec > 59 {
+		return time.Time{}, false
+	}
+	return time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC), true
+}
+
+// fraction is a SubSecTime's digits as nanoseconds: they are the decimal
+// fraction of a second, of whatever number of digits; past nine, of
+// nothing a nanosecond holds.
+func fraction(s string) (int, bool) {
+	if _, ok := digits(s); !ok {
+		return 0, false
+	}
+	s = (s + "000000000")[:9]
+	ns, _ := digits(s)
+	return ns, true
+}
+
+// offset is an OffsetTime's "+HH:MM" or "-HH:MM", as a zone.
+func offset(s string) (*time.Location, bool) {
+	if len(s) != 6 || (s[0] != '+' && s[0] != '-') || s[3] != ':' {
+		return nil, false
+	}
+	h, okH := digits(s[1:3])
+	m, okM := digits(s[4:])
+	if !okH || !okM || h > 23 || m > 59 {
+		return nil, false
+	}
+	secs := h*3600 + m*60
+	if s[0] == '-' {
+		secs = -secs
+	}
+	return time.FixedZone("", secs), true
+}
+
+// place is where the GPS IFD says the photo was taken, if it gives a
+// latitude and a longitude, each with its hemisphere. Not if its status
+// is V, a fix not made, nor if it is exactly 0, 0: a camera that has no
+// fix writes zeros, and a photo taken just there, at sea off Africa, is
+// less likely than one with no fix at all.
+func (r reader) place(g ifd) *Place {
+	if ascii(g.get(gpsStatus)) == "V" {
+		return nil
+	}
+	lat, okLat := r.coordinate(g.get(gpsLatitude), ascii(g.get(gpsLatitudeRef)), "N", "S", 90)
+	lon, okLon := r.coordinate(g.get(gpsLongitude), ascii(g.get(gpsLongitudeRef)), "E", "W", 180)
+	if !okLat || !okLon || (lat == 0 && lon == 0) {
+		return nil
+	}
+	p := &Place{Latitude: lat, Longitude: lon}
+	if a, ok := r.rational(g.get(gpsAltitude), 1, 0); ok {
+		// Above sea level, unless the reference says below; one that says
+		// neither leaves the altitude unknown. The reference's default, as
+		// the format has it, is above.
+		switch ref := g.get(gpsAltitudeRef); {
+		case ref == nil:
+			p.Altitude = ptr(a.Float())
+		case ref.typ == typByte && ref.count == 1 && ref.value[0] == 0:
+			p.Altitude = ptr(a.Float())
+		case ref.typ == typByte && ref.count == 1 && ref.value[0] == 1:
+			p.Altitude = ptr(-a.Float())
+		}
+	}
+	if q, ok := r.rational(g.get(gpsImgDirection), 1, 0); ok && q.Float() <= 360 {
+		deg := q.Float()
+		if deg == 360 {
+			deg = 0
+		}
+		// True north, unless magnetic is said; the format's default is
+		// true north.
+		switch ascii(g.get(gpsImgDirectionRef)) {
+		case "", "T":
+			p.Direction = &Direction{Degrees: deg}
+		case "M":
+			p.Direction = &Direction{Degrees: deg, Magnetic: true}
+		}
+	}
+	if q, ok := r.rational(g.get(gpsHPositioningErr), 1, 0); ok {
+		p.Accuracy = ptr(q.Float())
+	}
+	return p
+}
+
+func ptr(f float64) *float64 { return &f }
+
+// coordinate is a latitude or longitude: three RATIONALs, of degrees,
+// minutes and seconds (minutes and seconds each under 60, all of them
+// under limit), positive in the hemisphere of ref pos, negative in neg's.
+func (r reader) coordinate(e *entry, ref, pos, neg string, limit float64) (float64, bool) {
+	var dms [3]float64
+	for i := range dms {
+		q, ok := r.rational(e, 3, i)
+		if !ok {
+			return 0, false
+		}
+		dms[i] = q.Float()
+	}
+	if dms[1] >= 60 || dms[2] >= 60 {
+		return 0, false
+	}
+	v := dms[0] + dms[1]/60 + dms[2]/3600
+	if v > limit {
+		return 0, false
+	}
+	switch ref {
+	case pos:
+		return v, true
+	case neg:
+		return -v, true
+	}
+	return 0, false
+}
+
+// gpsTime is when the GPS fix was made, in UTC: GPSDateStamp's date and
+// GPSTimeStamp's hours, minutes and seconds -- whole hours and minutes,
+// the seconds of any fraction, which is read exactly, to the nanosecond.
+func (r reader) gpsTime(g ifd) *time.Time {
+	y, mo, d, ok := date(ascii(g.get(gpsDateStamp)))
+	if !ok {
+		return nil
+	}
+	var hms [3]Rational
+	for i := range hms {
+		if hms[i], ok = r.rational(g.get(gpsTimeStamp), 3, i); !ok {
+			return nil
+		}
+	}
+	if hms[0].Num%hms[0].Den != 0 || hms[1].Num%hms[1].Den != 0 {
+		return nil
+	}
+	h, m, s := hms[0].Num/hms[0].Den, hms[1].Num/hms[1].Den, hms[2].Num/hms[2].Den
+	if h > 23 || m > 59 || s > 59 {
+		return nil
+	}
+	ns := uint64(hms[2].Num%hms[2].Den) * 1e9 / uint64(hms[2].Den)
+	t := time.Date(y, time.Month(mo), d, int(h), int(m), int(s), int(ns), time.UTC)
+	return &t
+}
+
+// block is a copy of an entry's bytes, if it is of one of the types.
+func block(e *entry, types ...uint16) []byte {
+	if e == nil {
+		return nil
+	}
+	for _, t := range types {
+		if e.typ == t && len(e.value) > 0 {
+			return bytes.Clone(e.value)
+		}
+	}
+	return nil
+}
