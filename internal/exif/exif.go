@@ -19,9 +19,9 @@ import (
 var ErrNoOrientation = errors.New("exif: no orientation tag")
 
 // ErrCutShort is an IFD0 that runs past the bytes, of whose entries within
-// them none is the orientation, or the orientation is not followed by one
-// of a later tag: it, or a second, may have been in those cut off, so how
-// the pixels are to be shown is not known.
+// them none is the orientation, or not all in the order of their tags, or
+// the orientation is the last: it, or a second, may have been in those cut
+// off, so how the pixels are to be shown is not known.
 var ErrCutShort = errors.New("exif: IFD0 cut short, and an orientation may be in what was cut off")
 
 // tagOrientation is TIFF's Orientation tag, in IFD0.
@@ -43,15 +43,18 @@ func Orientation(tiff []byte) (int, error) {
 	r := reader{b: tiff, order: order}
 	// Every entry looked at: a second orientation, which TIFF does not
 	// allow, may say otherwise than the first, and which is meant is not
-	// guessed at.
-	found, at := 0, uint64(0)
+	// guessed at. One that says the same -- software that writes a tag
+	// again, unchanged -- says nothing the first did not, as Read has it.
+	found, at, sorted, last := 0, uint64(0), true, uint16(0)
 	for i := range n {
 		raw := tiff[off+2+i*12:][:12]
-		if order.Uint16(raw) != tagOrientation {
-			continue
+		tag := order.Uint16(raw)
+		if i > 0 && tag <= last {
+			sorted = false
 		}
-		if found != 0 {
-			return 0, errors.New("exif: two orientations")
+		last = tag
+		if tag != tagOrientation {
+			continue
 		}
 		v, ok := r.unsigned(r.entry(raw))
 		if !ok {
@@ -60,15 +63,18 @@ func Orientation(tiff []byte) (int, error) {
 		if v < 1 || v > 8 {
 			return 0, fmt.Errorf("exif: orientation %d, not 1 to 8", v)
 		}
+		if found != 0 && int(v) != found {
+			return 0, errors.New("exif: two orientations, which differ")
+		}
 		found, at = int(v), i
 	}
 	// Of an IFD0 cut short, an orientation may have a second after it, cut
-	// off -- unless the entry after it, within the bytes, is of a later tag:
-	// TIFF has entries in the order of their tags, and of an IFD0 that
-	// keeps that order, a second would follow the first. Not of one that
-	// does not, as many early writers leave it.
+	// off -- unless every entry within the bytes is of a later tag than the
+	// one before it, as TIFF has them, and the orientation is not the last
+	// of them: in an IFD0 that keeps that order, a second would follow the
+	// first. Not in one that does not, as many early writers leave it.
 	switch {
-	case !whole && (found == 0 || at == n-1 || order.Uint16(tiff[off+2+(at+1)*12:]) <= tagOrientation):
+	case !whole && (found == 0 || !sorted || at == n-1):
 		return 0, ErrCutShort
 	case found == 0:
 		return 0, ErrNoOrientation

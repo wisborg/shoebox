@@ -462,9 +462,9 @@ func keywords(s string) []string {
 // Unicode -- the code's name padded to eight bytes with NULs, as the
 // format has it, or spaces, as many cameras write it. Unicode is UTF-16:
 // in the byte order of a byte-order mark it begins with, else in the
-// TIFF's, as most writers have it, unless it is plainly Latin text in the
-// other order (swapped), as some writers (Windows's own) have it whatever
-// the TIFF's. JIS, and a code of eight NULs ("undefined"), are not read.
+// order its text is plainly in (commentOrder) -- or, of text not plainly
+// in either, not read. JIS, and a code of eight NULs ("undefined"), are not
+// read.
 func (r reader) userComment(e *entry) string {
 	if e == nil || e.typ != typUndefined || len(e.value) < 8 {
 		return ""
@@ -487,45 +487,44 @@ func (r reader) userComment(e *entry) string {
 	return ""
 }
 
+// codeIs reports whether code, UserComment's eight bytes, is name padded
+// with NULs or spaces.
+func codeIs(code []byte, name string) bool {
+	rest, ok := bytes.CutPrefix(code, []byte(name))
+	return ok && len(bytes.Trim(rest, "\x00 ")) == 0
+}
+
 // commentOrder is the byte order of a Unicode UserComment v, in a TIFF of
 // order, and whether it can be told. A byte-order mark says it. Without
 // one, the format leaves it open, and writers differ -- most write the
 // TIFF's, Windows little-endian whatever the TIFF's -- so v is read both
-// ways round (fit): a reading with a code point not assigned, of private
-// use, or an invisible control or format character is not text anyone
-// wrote; of two that are, the one of fewer scripts is, as the wrong order
-// scatters text of one alphabet over several ("Москва" read the wrong way
-// round is of Lepcha and Han). Of two of as many, the other order is
-// taken if the TIFF's reads as swapped Latin (swapped), else the TIFF's:
-// "On a hill" read either way is of one script, Latin or Han. Of none,
-// it is not told; nor of bytes plainly ASCII text (printable), called
-// Unicode, not UTF-16.
+// ways round, and the order is told only where a reading is plainly Latin
+// text (latin). Latin read the wrong way round is Han, never Latin, so
+// that much can be told; text of other scripts cannot be, byte by byte --
+// "水と火" one way round is "㑬栰歰" the other, Han and kana both -- and is
+// not read: a caption shown as garbage is worse than none, and Windows and
+// the photo programs put such text in the XP tags and XMP too, whose
+// encodings are given. Of two Latin readings, the one with more
+// characters below U+0100 is the text (zeros and spaces read the wrong way
+// round are ideographic spaces and en quads, of the Common script too);
+// of as many, the TIFF's. The other order is taken only of two characters
+// or more: one CJK character of the TIFF's order may be a Latin letter
+// the other way round ("一", U+4E00, is "N"), and is not read.
 func commentOrder(v []byte, order binary.ByteOrder) (binary.ByteOrder, bool) {
 	v = toNUL(v)
 	if len(v) >= 2 && (order.Uint16(v) == 0xfeff || order.Uint16(v) == 0xfffe) {
 		return order, true // utf16Text reads it by its mark
 	}
-	if printable(v) {
-		return nil, false
-	}
 	o := other(order)
-	in, fitIn := scripts(v, order)
-	out, fitOut := scripts(v, o)
+	in, latinIn := latin(v, order)
+	out, latinOut := latin(v, o)
 	switch {
-	case fitIn && !fitOut:
+	case latinIn && (!latinOut || in >= out):
 		return order, true
-	case fitOut && !fitIn:
-		return o, true
-	case !fitIn:
-		return nil, false
-	case in < out:
-		return order, true
-	case out < in:
-		return o, true
-	case swapped(v, order):
+	case latinOut && len(v) >= 4:
 		return o, true
 	}
-	return order, true
+	return nil, false
 }
 
 // toNUL is UTF-16 v up to its first NUL code unit, which is two zero bytes
@@ -539,33 +538,15 @@ func toNUL(v []byte) []byte {
 	return v
 }
 
-// printable reports whether v reads plainly as ASCII text: eight bytes
-// or more, all printable ASCII, a space among them. CJK read as UTF-16 is
-// often of printable bytes too -- 也 is "N_" -- but seldom four
-// characters of them with a byte of 0x20, which is rare in CJK and in
-// every sentence of ASCII. A single word of ASCII called Unicode is not
-// told from CJK.
-func printable(v []byte) bool {
-	for _, c := range v {
-		if c < 0x20 || c > 0x7e {
-			return false
-		}
-	}
-	return len(v) >= 8 && bytes.IndexByte(v, ' ') >= 0
-}
-
-// maxJudged is how many characters of a comment are looked at to tell its
-// byte order: enough to tell, and no more, whatever its length.
-const maxJudged = 256
-
-// scripts is the number of scripts the characters of UTF-16 v, read in
-// order, are of (but Common's and Inherited's, which all scripts share),
-// and whether every one is fit for text: assigned, not of private use,
-// not a surrogate unpaired, and not a control or format character other
-// than tab, line breaks and the joiners emoji and some scripts use.
-func scripts(v []byte, order binary.ByteOrder) (int, bool) {
-	seen := map[*unicode.RangeTable]bool{}
-	for i, n := 0, 0; i+1 < len(v) && n < maxJudged; i, n = i+2, n+1 {
+// latin reports whether UTF-16 v, read in order, is Latin text: every
+// character of the Latin script, or of Common's or Inherited's, which
+// every script shares -- digits, punctuation, spaces, symbols, emoji,
+// combining marks, format characters such as a soft hyphen or a
+// direction mark -- none a control but tab and line breaks, and no
+// surrogate unpaired. Its count is of the characters below U+0100.
+func latin(v []byte, order binary.ByteOrder) (int, bool) {
+	low := 0
+	for i := 0; i+1 < len(v); i += 2 {
 		r := rune(order.Uint16(v[i:]))
 		if utf16.IsSurrogate(r) {
 			if i+3 >= len(v) {
@@ -577,77 +558,32 @@ func scripts(v []byte, order binary.ByteOrder) (int, bool) {
 			i += 2
 		}
 		switch {
-		case r == '\t' || r == '\n' || r == '\r' || r == 0x200c || r == 0x200d:
-			continue
-		case !unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Zs):
-			return 0, false // unassigned, private use, a control, a format character
+		case r == '\t' || r == '\n' || r == '\r':
+		case unicode.Is(unicode.Cc, r):
+			return 0, false
+		case !unicode.In(r, unicode.Latin, unicode.Common, unicode.Inherited):
+			return 0, false // another script's, or unassigned, or of private use
 		}
-		if t := script(r); t != nil {
-			seen[t] = true
-		}
-	}
-	return len(seen), true
-}
-
-// script is the script r is of, or nil if Common or Inherited, or none.
-func script(r rune) *unicode.RangeTable {
-	if unicode.Is(unicode.Common, r) || unicode.Is(unicode.Inherited, r) {
-		return nil
-	}
-	for _, t := range unicode.Scripts {
-		if unicode.Is(t, r) {
-			return t
+		if r < 0x100 {
+			low++
 		}
 	}
-	return nil
-}
-
-// codeIs reports whether code, UserComment's eight bytes, is name padded
-// with NULs or spaces.
-func codeIs(code []byte, name string) bool {
-	rest, ok := bytes.CutPrefix(code, []byte(name))
-	return ok && len(bytes.Trim(rest, "\x00 ")) == 0
+	return low, true
 }
 
 // unpadded is UTF-16 v without the spaces a writer padded the field with
 // as bytes, not code units -- read as UTF-16, two of them are U+2020, a
-// dagger. Trimmed to an odd length, the first of them was of the last code
-// unit, a space, in the order that ends with its byte, and is kept. Of the
-// rest, two alone are a dagger, as in "Farfar \u2020", and are kept: no
-// one pads with exactly two, as often as a caption ends with a dagger.
+// dagger, which would be shown where no one wrote one. Trimmed to an odd
+// length, the first of them was of the last code unit, a space, in the
+// order that ends with its byte, and is kept. A dagger that does end a
+// comment is trimmed with them: it cannot be told from two spaces of
+// padding, and a mark lost is better than one made up.
 func unpadded(v []byte) []byte {
 	t := bytes.TrimRight(v, " ")
-	run := len(v) - len(t)
-	if run > 0 && len(t)%2 != 0 {
-		t, run = v[:len(t)+1], run-1
-	}
-	if run == 2 {
-		return v
+	if len(t)%2 != 0 && len(t) < len(v) {
+		t = v[:len(t)+1]
 	}
 	return t
-}
-
-// swapped reports whether UTF-16 v, of no NUL (toNUL), reads, in order,
-// as Latin text in the other: whether more than half its code units, and
-// at least two, are U+xx00 (xx not 0). Latin letters, digits, spaces and
-// Latin-1's accented letters are each such a unit the other way round, so
-// text mostly of them -- with its punctuation, its other letters, a word
-// of another script -- is; in order, they are U+00xx, never U+xx00. Text
-// of another script in order is not taken for it from three characters
-// on: in CJK, a code point of U+xx00 is one in 256. One character, or two,
-// of U+xx00 are not told apart from Latin the other way round ("一一",
-// U+4E00 twice, or "NN"): two are read as Latin (commentOrder asks this
-// only of readings of as many scripts), one in order.
-func swapped(v []byte, order binary.ByteOrder) bool {
-	n, high := 0, 0
-	for i := 0; i+1 < len(v); i += 2 {
-		u := order.Uint16(v[i:])
-		n++
-		if u&0xff == 0 {
-			high++
-		}
-	}
-	return high >= 2 && 2*high > n
 }
 
 // other is the byte order that is not order.

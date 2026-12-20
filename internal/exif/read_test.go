@@ -618,32 +618,43 @@ func TestUserCommentInUnicode(t *testing.T) {
 			"of an odd number of bytes":         {append(enc(o, false, "Søen"), 0), ""},
 			"in the other, unmarked":            {enc(other, false, "On a hill, Søen"), "On a hill, Søen"},
 			"in the other, to a NUL":            {append(enc(other, false, "On a hill"), 0, 0, 'x', 'y'), "On a hill"},
-			"in its own, not Latin":             {enc(o, false, "東京"), "東京"},
-			"in its own, one U+xx00":            {enc(o, false, "一"), "一"},
+			"in its own, not Latin":             {enc(o, false, "東京"), ""},
+			"in its own, one U+xx00":            {enc(o, false, "一"), ""},
 			"in the other, with ’":              {enc(other, false, "Ann’s birthday"), "Ann’s birthday"},
 			"in the other, with – Ł":            {enc(other, false, "Kraków – Łódź"), "Kraków – Łódź"},
 			"in the other, with €":              {enc(other, false, "Price: 5 €"), "Price: 5 €"},
-			"in the other, not all Latin":       {enc(other, false, "Tokyo 東京"), "Tokyo 東京"},
+			"in the other, not all Latin":       {enc(other, false, "Tokyo 東京"), ""},
 			"in the other, not Latin, marked":   {enc(other, true, "東京"), "東京"},
 			"in the other, with a mark":         {enc(other, true, "On a hill"), "On a hill"},
-			"in its own, one U+xx00 of more":    {enc(o, false, "一 is one"), "一 is one"},
-			"in its own, two U+xx00 of more":    {enc(o, false, "一伀 and more text"), "一伀 and more text"},
-			"in its own, of fewer scripts":      {enc(o, false, "一一一中"), "一一一中"},
-			"Han either way, in its own":        {enc(o, false, "也也"), "也也"},
+			"in its own, one U+xx00 of more":    {enc(o, false, "一 is one"), ""},
+			"in its own, two U+xx00 of more":    {enc(o, false, "一伀 and more text"), ""},
+			"in its own, of fewer scripts":      {enc(o, false, "一一一中"), ""},
+			"Han either way, in its own":        {enc(o, false, "也也"), ""},
 			"two U+xx00 alone":                  {enc(o, false, "一一"), "NN"},
-			"Cyrillic, in its own":              {enc(o, false, "Москва"), "Москва"},
-			"Cyrillic, in the other":            {enc(other, false, "Москва"), "Москва"},
-			"Greek, in the other":               {enc(other, false, "Αθήνα"), "Αθήνα"},
-			"Japanese, in its own":              {enc(o, false, "東京タワー"), "東京タワー"},
-			"Japanese, in the other":            {enc(other, false, "東京タワー"), "東京タワー"},
+			"Cyrillic, in its own":              {enc(o, false, "Москва"), ""},
+			"Cyrillic, in the other":            {enc(other, false, "Москва"), ""},
+			"Greek, in the other":               {enc(other, false, "Αθήνα"), ""},
+			"Japanese, in its own":              {enc(o, false, "東京タワー"), ""},
+			"Japanese, in the other":            {enc(other, false, "東京タワー"), ""},
 			"Polish, in the other":              {enc(other, false, "Łódź"), "Łódź"},
 			"an emoji joined, in the other":     {enc(other, false, family), family},
-			"Han of printable bytes":            {enc(o, false, "也也也也"), "也也也也"},
+			"Han of printable bytes":            {enc(o, false, "也也也也"), ""},
+			"Common either way, as many low":    {enc(o, false, "‰‰"), "‰‰"},
+			"zeros and spaces, in the other":    {enc(other, false, "00 0"), "00 0"},
+			"one letter, in the other":          {enc(other, false, "A"), ""},
+			"one letter, in its own":            {enc(o, false, "A"), "A"},
+			"a soft hyphen, in its own":         {enc(o, false, "Mom's party\u00ad"), "Mom's party\u00ad"},
+			"a direction mark, in the other":    {enc(other, false, "Summer \u200eholiday"), "Summer \u200eholiday"},
+			"a word joiner, in the other":       {enc(other, false, "Hello\u2060World"), "Hello\u2060World"},
+			"ASCII and a NUL, called Unicode":   {[]byte("UNICODE\x00Hello world\x00"), ""},
+			"kana and an ellipsis":              {enc(o, false, "そうか…"), ""},
+			"padded with two spaces":            {append(enc(o, false, "On a hill"), ' ', ' '), "On a hill"},
+			"two spaces alone":                  {[]byte("UNICODE\x00  "), ""},
 			"ASCII called Unicode":              {[]byte("UNICODE\x00On a hill!"), ""},
 			"of private use either way":         {append([]byte("UNICODE\x00"), 0xf8, 0xf8, 0xf8, 0xf8), ""},
-			"ending in a dagger":                {enc(o, false, "Died 1944 †"), "Died 1944 †"},
-			"ending in a dagger, the other":     {enc(other, false, "Farfar †"), "Farfar †"},
-			"in its own, half U+xx00":           {enc(o, false, "一伀ab"), "一伀ab"},
+			"ending in a dagger":                {enc(o, false, "Died 1944 †"), "Died 1944"},
+			"ending in a dagger, the other":     {enc(other, false, "Farfar †"), "Farfar"},
+			"in its own, half U+xx00":           {enc(o, false, "一伀ab"), ""},
 			"in the other, to a NUL, then more": {append(append(enc(other, false, "Hi there"), 0, 0), enc(o, false, "abcdefghijklmnopqrstuvwxyz")[8:]...), "Hi there"},
 			"padded with spaces":                {append(enc(o, false, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
 			"padded with three spaces":          {append(enc(o, false, "On a hill"), ' ', ' ', ' '), "On a hill"},
@@ -665,26 +676,9 @@ func TestUserCommentInUnicode(t *testing.T) {
 	}
 }
 
-// printable takes eight printable ASCII bytes or more, a space among
-// them, for ASCII text.
-func TestPrintable(t *testing.T) {
-	for v, want := range map[string]bool{
-		"abc defg":         true,
-		"abc def":          false, // seven
-		"abcdefgh":         false, // no space
-		"abc defg\x7f":     false,
-		"abc defg\x1f":     false,
-		"abc\xc3\xb8 defg": false,
-	} {
-		if got := printable([]byte(v)); got != want {
-			t.Errorf("%q: %v", v, got)
-		}
-	}
-}
-
-// scripts counts the scripts of a reading of UTF-16, but Common's and
-// Inherited's, and refuses one with a character no one writes.
-func TestScripts(t *testing.T) {
+// latin takes a reading for Latin text if every character is of the Latin
+// script or of Common's or Inherited's, and counts those below U+0100.
+func TestLatin(t *testing.T) {
 	u16 := func(units ...uint16) []byte {
 		var b []byte
 		for _, u := range units {
@@ -693,28 +687,32 @@ func TestScripts(t *testing.T) {
 		return b
 	}
 	of := func(s string) []byte { return u16(utf16.Encode([]rune(s))...) }
-	long := append(of(strings.Repeat("a", maxJudged)), u16(0xe000)...)
 	for name, c := range map[string]struct {
-		v       []byte
-		scripts int
-		fit     bool
+		v     []byte
+		low   int
+		latin bool
 	}{
-		"Cyrillic":               {of("Москва"), 1, true},
-		"Latin and Han":          {of("Tokyo 東京"), 2, true},
-		"Common alone":           {of("123 !?"), 0, true},
-		"a combining mark":       {u16('e', 0x0301), 1, true},
-		"joiners, tab and lines": {u16('a', 0x200d, 'b', 0x200c, '\t', '\n', '\r'), 1, true},
-		"a pair":                 {of("a\U0001F600"), 1, true},
-		"of private use":         {u16('a', 0xe000), 0, false},
-		"a format character":     {u16('a', 0x200b), 0, false},
-		"a control":              {u16('a', 0x0007), 0, false},
-		"unassigned":             {u16('a', 0x0378), 0, false},
-		"a high surrogate last":  {u16('a', 0xd83d), 0, false},
-		"a high, then no low":    {u16(0xd83d, 'a'), 0, false},
-		"past what is judged":    {long, 1, true},
+		"ASCII":                 {of("On a hill"), 9, true},
+		"Latin past U+0100":     {of("Łódź – Ann’s €5"), 10, true},
+		"a combining mark":      {u16('e', 0x0301), 1, true},
+		"format characters":     {u16('a', 0x00ad, 0x200b, 0x200e, 0x2060, 'b'), 3, true},
+		"tab and lines":         {u16('a', '\t', '\n', '\r'), 4, true},
+		"an emoji, a pair":      {of("a\U0001F600"), 1, true},
+		"U+0100 not below it":   {u16('a', 0x0100), 1, true},
+		"Common alone":          {of("2003"), 4, true},
+		"Common, CJK's":         {u16(0x3000, 0x2000), 0, true},
+		"Cyrillic":              {of("Москва"), 0, false},
+		"Han":                   {u16('a', 0x6100), 0, false},
+		"kana":                  {of("と"), 0, false},
+		"of private use":        {u16('a', 0xe000), 0, false},
+		"a control":             {u16('a', 0x0007), 0, false},
+		"unassigned":            {u16('a', 0x0378), 0, false},
+		"a high surrogate last": {u16('a', 0xd83d), 0, false},
+		"a high, then no low":   {u16(0xd83d, 'a'), 0, false},
+		"a low first":           {u16(0xde00, 'a'), 0, false},
 	} {
-		if n, fit := scripts(c.v, binary.BigEndian); n != c.scripts || fit != c.fit {
-			t.Errorf("%s: %d, %v; want %d, %v", name, n, fit, c.scripts, c.fit)
+		if low, ok := latin(c.v, binary.BigEndian); low != c.low || ok != c.latin {
+			t.Errorf("%s: %d, %v; want %d, %v", name, low, ok, c.low, c.latin)
 		}
 	}
 }

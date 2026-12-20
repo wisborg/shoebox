@@ -79,13 +79,23 @@ func FuzzOrientation(f *testing.F) {
 	})
 }
 
-// Two orientations, which TIFF does not allow, are refused, whether they
-// agree or not: which is meant is not guessed at.
-func TestTwoOrientationsAreRefused(t *testing.T) {
-	for _, second := range []uint32{6, 3} {
-		tiff := build(binary.BigEndian, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{tagOrientation, 3, 1, second})
-		if got, err := Orientation(tiff); err == nil {
-			t.Errorf("orientations 6 and %d: %d", second, got)
+// Two orientations, which TIFF does not allow, are refused if they differ:
+// which is meant is not guessed at. Alike, of whatever type, they say one
+// thing, as software that writes a tag again unchanged leaves them.
+func TestTwoOrientations(t *testing.T) {
+	for name, c := range map[string]struct {
+		second [4]uint32
+		want   int
+	}{
+		"differing":          {[4]uint32{tagOrientation, 3, 1, 3}, 0},
+		"alike":              {[4]uint32{tagOrientation, 3, 1, 6}, 6},
+		"alike, as a BYTE":   {[4]uint32{tagOrientation, 1, 1, 0x0600}, 6},
+		"the second not 1-8": {[4]uint32{tagOrientation, 3, 1, 9}, 0},
+	} {
+		tiff := build(binary.BigEndian, [4]uint32{tagOrientation, 3, 1, 6}, c.second)
+		got, err := Orientation(tiff)
+		if c.want == 0 && err == nil || c.want != 0 && (err != nil || got != c.want) {
+			t.Errorf("%s: %d, %v; want %d", name, got, err, c.want)
 		}
 	}
 }
@@ -133,6 +143,19 @@ func TestOrientationOfIFDCutShort(t *testing.T) {
 		end = 8 + 2 + 2*12 + 6
 		if got, err := Orientation(unsorted[:end:end]); !errors.Is(err, ErrCutShort) {
 			t.Errorf("%v, unsorted, cut before the second orientation: %d, %v; want ErrCutShort", order, got, err)
+		}
+		// Out of order before the orientation, or after it, though the entry
+		// just after it is of a later tag.
+		for name, es := range map[string][][4]uint32{
+			"out of order before":         {{0x011b, 3, 1, 72}, {tagOrientation, 3, 1, 6}, {0x011a, 3, 1, 72}, {tagOrientation, 3, 1, 3}},
+			"an orientation twice, alike": {{0x010f, 2, 3, 0}, {tagOrientation, 3, 1, 6}, {tagOrientation, 3, 1, 6}, {0x011a, 3, 1, 72}, {0x011b, 3, 1, 72}},
+			"out of order after":          {{tagOrientation, 3, 1, 6}, {0x011a, 3, 1, 72}, {0x010f, 2, 3, 0}, {tagOrientation, 3, 1, 3}},
+		} {
+			b := build(order, es...)
+			end := 8 + 2 + (len(es)-1)*12 + 6
+			if got, err := Orientation(b[:end:end]); !errors.Is(err, ErrCutShort) {
+				t.Errorf("%v, %s, cut short: %d, %v; want ErrCutShort", order, name, got, err)
+			}
 		}
 	}
 }
