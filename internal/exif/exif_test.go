@@ -49,12 +49,13 @@ func TestOrientationRefuses(t *testing.T) {
 	good := build(binary.LittleEndian, [4]uint32{tagOrientation, 3, 1, 6})
 	for name, tiff := range map[string][]byte{
 		"nothing":              nil,
-		"short":                good[:7],
+		"short":                good[:7:7],
 		"no byte order":        append([]byte("XX"), good[2:]...),
 		"no 42":                append(append([]byte{}, good[:2]...), append([]byte{43, 0}, good[4:]...)...),
 		"IFD past the end":     func() []byte { b := append([]byte{}, good...); b[4] = 200; return b }(),
-		"entries past the end": good[:len(good)-10], // so none is read
-		"a LONG":               build(binary.LittleEndian, [4]uint32{tagOrientation, 4, 1, 6}),
+		"entries past the end": good[: len(good)-10 : len(good)-10], // so none is read
+		"a RATIONAL":           build(binary.LittleEndian, [4]uint32{tagOrientation, 5, 1, 6}),
+		"an ASCII":             build(binary.LittleEndian, [4]uint32{tagOrientation, 2, 1, 6}),
 		"two of them":          build(binary.LittleEndian, [4]uint32{tagOrientation, 3, 2, 6}),
 		"nine":                 build(binary.LittleEndian, [4]uint32{tagOrientation, 3, 1, 9}),
 		"none":                 build(binary.LittleEndian, [4]uint32{tagOrientation, 3, 1, 0}),
@@ -108,5 +109,37 @@ func TestOrientationOfIFDCutShort(t *testing.T) {
 				t.Errorf("%v, cut short %d bytes into the second entry: %d, %v", order, into, got, err)
 			}
 		}
+	}
+}
+
+// An orientation of any unsigned type, BYTE, SHORT or LONG, is read, as
+// TIFF has a reader take one.
+func TestOrientationOfAnyUnsignedType(t *testing.T) {
+	for _, order := range []binary.AppendByteOrder{binary.LittleEndian, binary.BigEndian} {
+		for typ, value := range map[uint16][]byte{
+			1: {6, 0, 0, 0},
+			3: order.AppendUint16([]byte{}, 6),
+			4: order.AppendUint32([]byte{}, 6),
+		} {
+			tiff := build(order, [4]uint32{tagOrientation, uint32(typ), 1, 0})
+			copy(tiff[8+2+8:], append(value, 0, 0, 0, 0)[:4])
+			if got, err := Orientation(tiff); err != nil || got != 6 {
+				t.Errorf("%v, type %d: %d, %v", order, typ, got, err)
+			}
+		}
+	}
+}
+
+// An IFD0 cut short with no orientation in what there is of it is not
+// taken to have none: the orientation may have been cut off.
+func TestOrientationCutOff(t *testing.T) {
+	tiff := build(binary.LittleEndian, [4]uint32{0x010f, 2, 3, 0}, [4]uint32{tagOrientation, 3, 1, 6})
+	cut := tiff[: 8+2+12+6 : 8+2+12+6]
+	if _, err := Orientation(cut); !errors.Is(err, ErrCutShort) {
+		t.Errorf("cut short: %v, want ErrCutShort", err)
+	}
+	whole := build(binary.LittleEndian, [4]uint32{0x010f, 2, 3, 0})
+	if _, err := Orientation(whole); !errors.Is(err, ErrNoOrientation) {
+		t.Errorf("whole: %v, want ErrNoOrientation", err)
 	}
 }

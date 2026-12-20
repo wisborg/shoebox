@@ -18,20 +18,28 @@ import (
 // pixels are as they are to be shown (orientation 1).
 var ErrNoOrientation = errors.New("exif: no orientation tag")
 
+// ErrCutShort is an IFD0 that runs past the bytes, of whose entries within
+// them none is the orientation: it may have been in those cut off, so the
+// pixels are not known to be as they are to be shown.
+var ErrCutShort = errors.New("exif: IFD0 cut short, with no orientation in what there is of it")
+
 // tagOrientation is TIFF's Orientation tag, in IFD0.
 const tagOrientation = 0x0112
 
 // Orientation returns the Orientation tag of IFD0 of tiff, a TIFF
-// structure as EXIF holds one: 1 to 8, as TIFF 6.0 numbers them.
+// structure as EXIF holds one: 1 to 8, as TIFF 6.0 numbers them, of one
+// unsigned integer of any type (BYTE, SHORT or LONG), as TIFF has a reader
+// take one.
 func Orientation(tiff []byte) (int, error) {
 	order, off, err := header(tiff)
 	if err != nil {
 		return 0, err
 	}
-	n, err := entries(tiff, order, off)
+	n, whole, err := entries(tiff, order, off)
 	if err != nil {
 		return 0, err
 	}
+	r := reader{b: tiff, order: order}
 	// Every entry looked at: a second orientation, which TIFF does not
 	// allow, may say otherwise than the first, and which is meant is not
 	// guessed at.
@@ -44,17 +52,19 @@ func Orientation(tiff []byte) (int, error) {
 		if found != 0 {
 			return 0, errors.New("exif: two orientations")
 		}
-		// SHORT (3), one of them, held in the entry itself.
-		if typ, count := order.Uint16(raw[2:]), order.Uint32(raw[4:]); typ != 3 || count != 1 {
-			return 0, fmt.Errorf("exif: an orientation of type %d and count %d, not one SHORT", typ, count)
+		v, ok := r.unsigned(r.entry(raw))
+		if !ok {
+			return 0, fmt.Errorf("exif: an orientation of type %d and count %d, not one unsigned integer", order.Uint16(raw[2:]), order.Uint32(raw[4:]))
 		}
-		v := int(order.Uint16(raw[8:]))
 		if v < 1 || v > 8 {
 			return 0, fmt.Errorf("exif: orientation %d, not 1 to 8", v)
 		}
-		found = v
+		found = int(v)
 	}
-	if found == 0 {
+	switch {
+	case found == 0 && !whole:
+		return 0, ErrCutShort
+	case found == 0:
 		return 0, ErrNoOrientation
 	}
 	return found, nil
@@ -82,10 +92,12 @@ func header(tiff []byte) (binary.ByteOrder, uint64, error) {
 
 // entries is the number of entries of the IFD at off that are within the
 // bytes: all it says it has, or, of one cut short or miscounted, those
-// that fit. An IFD not within the bytes at all is an error.
-func entries(tiff []byte, order binary.ByteOrder, off uint64) (uint64, error) {
+// that fit; whole reports which. An IFD not within the bytes at all is an
+// error.
+func entries(tiff []byte, order binary.ByteOrder, off uint64) (n uint64, whole bool, err error) {
 	if off < 8 || off+2 > uint64(len(tiff)) {
-		return 0, fmt.Errorf("exif: an IFD at %d, outside the %d bytes", off, len(tiff))
+		return 0, false, fmt.Errorf("exif: an IFD at %d, outside the %d bytes", off, len(tiff))
 	}
-	return min(uint64(order.Uint16(tiff[off:])), (uint64(len(tiff))-off-2)/12), nil
+	said, fit := uint64(order.Uint16(tiff[off:])), (uint64(len(tiff))-off-2)/12
+	return min(said, fit), said <= fit, nil
 }

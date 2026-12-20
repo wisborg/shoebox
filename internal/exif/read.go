@@ -3,6 +3,7 @@ package exif
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -23,9 +24,9 @@ import (
 // entries within them, 0/0 for minutes or seconds not used, a pad byte
 // after a terminating NUL -- and one bad field does not cost the others.
 // But what is not plain is not guessed at: a field the photo does not
-// give, or gives otherwise than the format says -- of another type, twice,
-// past the bytes, not UTF-8 -- is its zero value, and so is one whose
-// meaning hangs on another given so (a reference, a status).
+// give, or gives otherwise than the format says -- of another type, twice
+// and differently, past the bytes, not UTF-8 -- is its zero value, and so
+// is one whose meaning hangs on another given so (a reference, a status).
 type Metadata struct {
 	// Description: IFD0's, and the Exif IFD's comment.
 	ImageDescription string
@@ -58,6 +59,11 @@ type Metadata struct {
 	// Location, and when it was fixed, by the satellites' clock (UTC).
 	Place   *Place
 	GPSTime *time.Time
+
+	// CutShort: an IFD read ran past the bytes, cut short or miscounted, and
+	// was read for the entries within them; a field missing may have been
+	// in those cut off.
+	CutShort bool
 
 	// What IFD0 may hold of other formats, as it holds it: a TIFF file's
 	// XMP packet and IPTC-IIM records, which a JPEG has as segments of its
@@ -188,8 +194,9 @@ var typeSize = [...]int{1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10
 
 // entry is one entry of an IFD: its type, its count, and its values'
 // bytes -- nil if its type is not one of TIFF's, or they are not within
-// the bytes given. dup: its tag is in the IFD more than once, which TIFF
-// does not allow, and which of them is meant is not guessed at.
+// the bytes given. dup: its tag is in the IFD more than once, and not
+// alike, which TIFF does not allow, and which of them is meant is not
+// guessed at.
 type entry struct {
 	typ   uint16
 	count uint32
@@ -217,6 +224,8 @@ func (d ifd) given(tag uint16) bool { return d[tag] != nil }
 type reader struct {
 	b     []byte
 	order binary.ByteOrder
+	// cut is set by readIFD if an IFD runs past b.
+	cut *bool
 }
 
 // readIFD reads the IFD at off. One not within the bytes is an error; one
@@ -225,9 +234,12 @@ type reader struct {
 // within them, or are of a type of no number, is kept with no values, so
 // that a second of its tag is still seen as one.
 func (r reader) readIFD(off uint64) (ifd, error) {
-	n, err := entries(r.b, r.order, off)
+	n, whole, err := entries(r.b, r.order, off)
 	if err != nil {
 		return nil, err
+	}
+	if !whole && r.cut != nil {
+		*r.cut = true
 	}
 	d := make(ifd, n)
 	for i := range n {
@@ -298,7 +310,8 @@ func Read(tiff []byte) (*Metadata, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := reader{tiff, order}
+	var cut bool
+	r := reader{tiff, order, &cut}
 	ifd0, err := r.readIFD(off)
 	if err != nil {
 		return nil, err
@@ -358,6 +371,7 @@ func Read(tiff []byte) (*Metadata, error) {
 			m.GPSTime = r.gpsTime(gps)
 		}
 	}
+	m.CutShort = cut
 	return m, nil
 }
 
@@ -422,24 +436,66 @@ func keywords(s string) []string {
 }
 
 // userComment is UserComment's text, if its character code is ASCII or
-// Unicode (UTF-16, by a byte-order mark if it begins with one, else in
-// the TIFF's byte order, as writers use). JIS, and a code of eight NULs
-// ("undefined"), are not read.
+// Unicode -- the code's name padded to eight bytes with NULs, as the
+// format has it, or spaces, as many cameras write it. Unicode is UTF-16:
+// in the byte order of a byte-order mark it begins with, else in the
+// TIFF's, as most writers have it, unless that gives text of which every
+// code unit is U+xx00 -- which no one writes, and which is what text of
+// the first 256 code points, Latin, gives in the other order, as some
+// writers (Windows's own) have it whatever the TIFF's. JIS, and a code of
+// eight NULs ("undefined"), are not read.
 func (r reader) userComment(e *entry) string {
 	if e == nil || e.typ != typUndefined || len(e.value) < 8 {
 		return ""
 	}
-	code, v := string(e.value[:8]), e.value[8:]
-	switch code {
-	case "ASCII\x00\x00\x00":
+	code, v := e.value[:8], e.value[8:]
+	switch {
+	case codeIs(code, "ASCII"):
 		if i := bytes.IndexByte(v, 0); i >= 0 {
 			v = v[:i]
 		}
 		return text(v)
-	case "UNICODE\x00":
+	case codeIs(code, "UNICODE"):
+		if swapped(v, r.order) {
+			return utf16Text(v, other(r.order))
+		}
 		return utf16Text(v, r.order)
 	}
 	return ""
+}
+
+// codeIs reports whether code, UserComment's eight bytes, is name padded
+// with NULs or spaces.
+func codeIs(code []byte, name string) bool {
+	rest, ok := bytes.CutPrefix(code, []byte(name))
+	return ok && len(bytes.Trim(rest, "\x00 ")) == 0
+}
+
+// swapped reports whether UTF-16 v, read in order up to its first NUL, is
+// all of code units U+xx00 (xx not 0): Latin text in the other order. A
+// byte-order mark, either way round, is not such a unit, so v with one is
+// never swapped: the mark says the order.
+func swapped(v []byte, order binary.ByteOrder) bool {
+	any := false
+	for i := 0; i+1 < len(v); i += 2 {
+		u := order.Uint16(v[i:])
+		if u == 0 {
+			break
+		}
+		if u&0xff != 0 {
+			return false
+		}
+		any = true
+	}
+	return any
+}
+
+// other is the byte order that is not order.
+func other(order binary.ByteOrder) binary.ByteOrder {
+	if order == binary.ByteOrder(binary.LittleEndian) {
+		return binary.BigEndian
+	}
+	return binary.LittleEndian
 }
 
 // utf16Text is v as UTF-16 in order (or the other, by a byte-order mark it
@@ -452,12 +508,7 @@ func utf16Text(v []byte, order binary.ByteOrder) string {
 		case 0xfeff:
 			v = v[2:]
 		case 0xfffe:
-			v = v[2:]
-			if order == binary.ByteOrder(binary.LittleEndian) {
-				order = binary.BigEndian
-			} else {
-				order = binary.LittleEndian
-			}
+			v, order = v[2:], other(order)
 		}
 	}
 	var b strings.Builder
@@ -509,9 +560,18 @@ func (r reader) measure(e *entry) Rational {
 	return Rational{}
 }
 
-// count is a single unsigned integer (unsigned); 0 if there is none.
+// count is a single unsigned integer (unsigned); 0 if there is none, or
+// if it is past what an int of 32 bits holds, which no count of a camera's
+// is.
 func (r reader) count(e *entry) int {
-	v, _ := r.unsigned(e)
+	return bounded(r.unsigned(e))
+}
+
+// bounded is v, if ok and it is within an int of 32 bits; else 0.
+func bounded(v uint32, ok bool) int {
+	if !ok || v > math.MaxInt32 {
+		return 0
+	}
 	return int(v)
 }
 
@@ -539,9 +599,9 @@ var sensitivity = [...]uint16{
 // is then a floor, not the speed, and another of the three tags measures
 // another thing.
 func (r reader) iso(d ifd) int {
-	v, _ := r.first(d.get(tagISO)) // 0 if not given
+	v, ok := r.first(d.get(tagISO))
 	if v != 0xffff {
-		return int(v)
+		return bounded(v, ok)
 	}
 	kind := uint32(0)
 	if d.given(tagSensitivityType) {
@@ -551,7 +611,7 @@ func (r reader) iso(d ifd) int {
 		}
 	}
 	if speed, ok := r.unsigned(d.get(sensitivity[kind])); ok && speed >= 0xffff {
-		return int(speed)
+		return bounded(speed, ok)
 	}
 	return 0
 }
@@ -688,8 +748,9 @@ func fixed(g ifd) bool {
 // latitude and a longitude, each with its hemisphere. Not if it is exactly
 // 0, 0: a camera that has no fix writes zeros, and a photo taken just
 // there, at sea off Africa, is less likely than one with no fix at all.
-// Each reference, if not given, is as the format's default has it; one
-// given but not readable leaves its field out.
+// The hemispheres must be given; the altitude's and the direction's
+// references, if not given, are as the format's defaults have them, and
+// one given but not readable leaves its field out.
 func (r reader) place(g ifd) *Place {
 	lat, okLat := r.coordinate(g.get(gpsLatitude), ascii(g.get(gpsLatitudeRef)), "N", "S", 90)
 	lon, okLon := r.coordinate(g.get(gpsLongitude), ascii(g.get(gpsLongitudeRef)), "E", "W", 180)
