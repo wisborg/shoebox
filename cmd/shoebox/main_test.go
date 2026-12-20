@@ -276,9 +276,9 @@ func TestUsage(t *testing.T) {
 			t.Errorf("%q: %v, want errUsage", args, err)
 		}
 	}
-	// Said once, by the flag package, with the usage.
+	// Not said by the flag package: by exit, once (TestUsageSaysWhy).
 	out, errs, err := shoebox(t, "import", "-nope", "x")
-	if !errors.Is(err, errFlags) || out != "" || strings.Count(errs, "-nope") != 1 || !strings.Contains(errs, "usage:") {
+	if !errors.Is(err, errUsage) || out != "" || errs != "" {
 		t.Errorf("an unknown flag: %v, %q, %q", err, out, errs)
 	}
 	if _, _, err := shoebox(t, "albums", "-h"); !errors.Is(err, flag.ErrHelp) {
@@ -296,11 +296,10 @@ func TestExit(t *testing.T) {
 		said   string
 	}{
 		{nil, 0, ""},
-		{flag.ErrHelp, 0, ""},
+		{flag.ErrHelp, 0, usage},
 		{errUsage, 2, usage},
 		// What is wrong, said before the usage.
 		{usageError{`album takes an album, not 2: "a" "b"`}, 2, "shoebox: album takes an album, not 2: \"a\" \"b\"\n" + usage},
-		{errFlags, 2, ""},
 		// A file's name in an error is printed as the progress prints it.
 		{fmt.Errorf("x\x1b]0;owned\x07\r\u202e.jpg: %w", context.Canceled), 1, "shoebox: \"x\\x1b]0;owned\\a\\r\\u202e.jpg: context canceled\"\n"},
 		// Several errors, joined: a line each.
@@ -602,9 +601,11 @@ func TestParseOptionsAnywhere(t *testing.T) {
 		args []string
 		want error
 	}{
-		{[]string{"id", "-title"}, errFlags}, // a value missing
-		{[]string{"id", "-nope"}, errFlags},
+		{[]string{"id", "-title"}, errUsage}, // a value missing
+		{[]string{"id", "-nope"}, errUsage},
+		{[]string{"id", "-publish=maybe"}, errUsage},
 		{[]string{"id", "-h"}, flag.ErrHelp},
+		{[]string{"id", "--help"}, flag.ErrHelp},
 	} {
 		fs := flag.NewFlagSet("shoebox album", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -629,6 +630,11 @@ func TestUsageSaysWhy(t *testing.T) {
 		{[]string{"album", "a", "-publish", "b"}, `album takes an album, not 2: "a" "b"`},
 		{[]string{"albums", "x\x1b"}, `albums takes no arguments: "x\x1b"`},
 		{[]string{"serve", "x"}, `serve takes no arguments: "x"`},
+		{[]string{"albums", "x", "-\x1b]0;owned\a"}, `albums has no option "-\x1b]0;owned\a"`}, // not echoed raw
+		{[]string{"album", "id", "-title"}, `album: "-title" needs a value`},
+		{[]string{"album", "id", "-publish=\u202eyes"}, `album: "-publish=\u202eyes" takes true or false`},
+		{[]string{"album", "id", "-publish", "-unpublish"}, "album takes -publish or -unpublish, not both"},
+		{[]string{"-data", "d", "albums"}, `an option goes after its command: "-data"`},
 		{[]string{"serve", "Cafe\u0301"}, `serve takes no arguments: "Cafe\u0301"`}, // a mark, not left to sit on the quote
 	} {
 		_, _, err := shoebox(t, c.args...)
@@ -644,7 +650,9 @@ func TestUsageSaysWhy(t *testing.T) {
 func TestAlbumOptionsAfter(t *testing.T) {
 	data := t.TempDir()
 	folder := filepath.Join(t.TempDir(), "Trip")
-	os.Mkdir(folder, 0o700)
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	writePhoto(t, filepath.Join(folder, "p.jpg"))
 	if _, _, err := shoebox(t, "import", folder, "-data", data); err != nil {
 		t.Fatal(err)

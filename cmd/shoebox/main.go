@@ -131,7 +131,11 @@ func watch(parent context.Context) (context.Context, func()) {
 // exits with: 0, or 2 for a command line not as usage says, or 1.
 func exit(stderr io.Writer, err error) int {
 	switch {
-	case err == nil, errors.Is(err, flag.ErrHelp):
+	case err == nil:
+		return 0
+	case errors.Is(err, flag.ErrHelp):
+		// -h, asked of a command, as the flag package would answer it.
+		fmt.Fprint(stderr, usage)
 		return 0
 	case errors.Is(err, errUsage):
 		var u usageError
@@ -141,8 +145,6 @@ func exit(stderr io.Writer, err error) int {
 			fmt.Fprintln(stderr, "shoebox: "+u.reason)
 		}
 		fmt.Fprint(stderr, usage)
-		return 2
-	case errors.Is(err, errFlags):
 		return 2
 	}
 	// An error can carry a file's name, or a title typed: printed as the
@@ -207,10 +209,6 @@ func typed(args []string) string {
 	return strings.Join(q, " ")
 }
 
-// errFlags is a command line whose flags are not its command's: the flag
-// package has said so already, and shown the usage.
-var errFlags = errors.New("flags")
-
 // run runs the command line args.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
@@ -218,8 +216,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	cmd, args := args[0], args[1:]
 	fs := flag.NewFlagSet("shoebox "+cmd, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	// The flag package says nothing itself: what is wrong with an option is
+	// said by parse, quoted, as the flag package's own words would show an
+	// option's name as it was typed, escapes and all.
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	data := fs.String("data", "data", "the data `directory`")
 	switch cmd {
 	case "import":
@@ -248,7 +249,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if *publish && *unpublish {
-			return errors.New("album: -publish and -unpublish together")
+			return usageError{"album takes -publish or -unpublish, not both"}
 		}
 		titled := false
 		fs.Visit(func(f *flag.Flag) { titled = titled || f.Name == "title" })
@@ -256,6 +257,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil
+	}
+	if len(cmd) > 1 && cmd[0] == '-' {
+		return usageError{"an option goes after its command: " + typed([]string{cmd})}
 	}
 	return usageError{"no command " + typed([]string{cmd})}
 }
@@ -267,9 +271,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 // so options and arguments are told apart here first, in one pass, by the
 // flag package's own rules -- an option that takes a value takes the next
 // argument, unless it is written -name=value; "-" alone is an argument;
-// "--" ends the options -- and the flag package parses the options alone,
-// so that it still says what is wrong with one.
+// "--" ends the options -- and the flag package parses the options alone.
+// What is wrong with an option is found in that pass and said here,
+// quoted (typed): an option the command has not, one missing its value,
+// a boolean given another value than true or false.
 func parse(fs *flag.FlagSet, args []string, n int, what string) ([]string, error) {
+	cmd := strings.TrimPrefix(fs.Name(), "shoebox ")
 	var opts, rest []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -282,18 +289,31 @@ func parse(fs *flag.FlagSet, args []string, n int, what string) ([]string, error
 			continue
 		}
 		opts = append(opts, a)
-		name, _, valued := strings.Cut(strings.TrimPrefix(a[1:], "-"), "=")
-		if f := fs.Lookup(name); f != nil && !valued && !isBool(f) && i+1 < len(args) {
+		name, value, valued := strings.Cut(strings.TrimPrefix(a[1:], "-"), "=")
+		f := fs.Lookup(name)
+		switch {
+		case f == nil && (name == "h" || name == "help"):
+			return nil, flag.ErrHelp
+		case f == nil:
+			return nil, usageError{cmd + " has no option " + typed([]string{a})}
+		case isBool(f):
+			if _, err := strconv.ParseBool(value); valued && err != nil {
+				return nil, usageError{cmd + ": " + typed([]string{a}) + " takes true or false"}
+			}
+		case valued:
+		case i+1 < len(args):
 			i++
 			opts = append(opts, args[i])
+		default:
+			return nil, usageError{cmd + ": " + typed([]string{a}) + " needs a value"}
 		}
 	}
-	if err := fs.Parse(opts); errors.Is(err, flag.ErrHelp) {
-		return nil, err
-	} else if err != nil {
-		return nil, errFlags
+	// What the pass let through, the flag package takes: were the two ever
+	// to disagree -- a word taken for a value that is none, or the other
+	// way about -- it is said, not passed over.
+	if err := fs.Parse(opts); err != nil || fs.NArg() != 0 {
+		return nil, usageError{cmd + ": the options are not as usage says: " + typed(opts)}
 	}
-	cmd := strings.TrimPrefix(fs.Name(), "shoebox ")
 	switch {
 	case len(rest) == n:
 		return rest, nil
