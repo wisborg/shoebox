@@ -409,11 +409,14 @@ func Read(tiff []byte) (*Metadata, error) {
 // its characters a page should show -- controls, format characters, text
 // with nothing to see in it -- is for the step that chooses what to show,
 // alike for EXIF, XMP and IPTC, not for each reader.
+//
+// A byte-order mark UTF-8 begins with is the encoding's, not the text's,
+// and is dropped first, as utf16Text drops UTF-16's.
 func text(v []byte) string {
 	if !utf8.Valid(v) {
 		return ""
 	}
-	return strings.TrimSpace(string(v))
+	return strings.TrimSpace(string(bytes.TrimPrefix(v, []byte("\xef\xbb\xbf"))))
 }
 
 // ascii is an ASCII entry's text, up to its first NUL; or a UTF8

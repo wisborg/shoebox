@@ -306,16 +306,33 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 	noTaken := func(m *Metadata) { m.Taken = nil }
 	noFix := func(m *Metadata) { m.Place, m.GPSTime = nil, nil }
 	cases := map[string]change{
-		"a description not UTF-8":              {0, raw(tagImageDescription, typASCII, 4, []byte("F\xf8r\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
-		"a description of UTF8":                {0, raw(tagImageDescription, typUTF8, 6, []byte("S\xc3\xb8en\x00")), false, func(m *Metadata) { m.ImageDescription = "Søen" }},
-		"a model of UTF8 not UTF-8":            {0, raw(tagModel, typUTF8, 3, []byte("\xf8x\x00")), false, func(m *Metadata) { m.Model = "" }},
-		"an editor's copyright alone":          {0, raw(tagCopyright, typASCII, 6, []byte(" \x00Ed\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "Ed" }},
-		"a photographer's copyright alone":     {0, asc(tagCopyright, "Ann"), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "" }},
-		"a copyright of UTF8":                  {0, raw(tagCopyright, typUTF8, 8, []byte("Ann\x00S\xc3\xb8\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "Sø" }},
-		"a copyright's editor not ended":       {0, raw(tagCopyright, typASCII, 16, []byte("(c) Ann\x00 Example")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "(c) Ann", "" }},
-		"a copyright of three parts":           {0, raw(tagCopyright, typASCII, 7, []byte("A\x00B\x00C\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "B" }},
-		"a copyright not UTF-8":                {0, raw(tagCopyright, typASCII, 6, []byte("A\x00\xf8\x00\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "" }},
-		"a copyright of BYTEs":                 {0, raw(tagCopyright, typByte, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "" }},
+		"a description not UTF-8":          {0, raw(tagImageDescription, typASCII, 4, []byte("F\xf8r\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of UTF8":            {0, raw(tagImageDescription, typUTF8, 6, []byte("S\xc3\xb8en\x00")), false, func(m *Metadata) { m.ImageDescription = "Søen" }},
+		"a model of UTF8 not UTF-8":        {0, raw(tagModel, typUTF8, 3, []byte("\xf8x\x00")), false, func(m *Metadata) { m.Model = "" }},
+		"an editor's copyright alone":      {0, raw(tagCopyright, typASCII, 6, []byte(" \x00Ed\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "Ed" }},
+		"a photographer's copyright alone": {0, asc(tagCopyright, "Ann"), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "" }},
+		"a copyright of UTF8":              {0, raw(tagCopyright, typUTF8, 8, []byte("Ann\x00S\xc3\xb8\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "Sø" }},
+		"a copyright's editor not ended":   {0, raw(tagCopyright, typASCII, 16, []byte("(c) Ann\x00 Example")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "(c) Ann", "" }},
+		"a copyright of three parts":       {0, raw(tagCopyright, typASCII, 7, []byte("A\x00B\x00C\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "B" }},
+		"a copyright not UTF-8":            {0, raw(tagCopyright, typASCII, 6, []byte("A\x00\xf8\x00\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "" }},
+		"a copyright of BYTEs":             {0, raw(tagCopyright, typByte, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "" }},
+		// UTF-8's byte-order mark is the encoding's, and dropped; the rest
+		// is as written, but for its spaces at either end (text).
+		"a description, UTF-8's mark first": {0, raw(tagImageDescription, typASCII, 11, []byte("\xef\xbb\xbf  Soen \x00")), false, func(m *Metadata) { m.ImageDescription = "Soen" }},
+		"a description, two marks first":    {0, raw(tagImageDescription, typASCII, 11, []byte("\xef\xbb\xbf\xef\xbb\xbfSoen\x00")), false, func(m *Metadata) { m.ImageDescription = "\ufeffSoen" }},
+		"a description, a mark inside":      {0, raw(tagImageDescription, typASCII, 6, []byte("a\xe2\x80\x8eb\x00")), false, func(m *Metadata) { m.ImageDescription = "a\u200eb" }},
+		"a description, a mark first":       {0, raw(tagImageDescription, typASCII, 5, []byte("\xe2\x80\x8ex\x00")), false, func(m *Metadata) { m.ImageDescription = "\u200ex" }},
+		"a description of lines":            {0, raw(tagImageDescription, typASCII, 8, []byte("a\nb\tc\vd\x00")), false, func(m *Metadata) { m.ImageDescription = "a\nb\tc\vd" }},
+		"a description of a control":        {0, raw(tagImageDescription, typASCII, 5, []byte("ab\x07c\x00")), false, func(m *Metadata) { m.ImageDescription = "ab\ac" }},
+		"a description of private use":      {0, raw(tagImageDescription, typASCII, 4, []byte("\xef\xa3\xbf\x00")), false, func(m *Metadata) { m.ImageDescription = "\uf8ff" }},
+		"a description of a flag's tags": {0, asc(tagImageDescription, "Holiday \U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"), false, func(m *Metadata) {
+			m.ImageDescription = "Holiday \U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"
+		}},
+		"a description, a joiner last":         {0, asc(tagImageDescription, "\u0d05\u0d35\u0d28\u0d4d\u200d"), false, func(m *Metadata) { m.ImageDescription = "\u0d05\u0d35\u0d28\u0d4d\u200d" }},
+		"a description, an ayah's end":         {0, asc(tagImageDescription, "\u06dd\u0661\u0662"), false, func(m *Metadata) { m.ImageDescription = "\u06dd\u0661\u0662" }},
+		"a description of nothing to see":      {0, asc(tagImageDescription, "\u200b\u2800"), false, func(m *Metadata) { m.ImageDescription = "\u200b\u2800" }},
+		"XP keywords, one invisible":           {0, xpTag(tagXPKeywords, "lake;\u200b;walk"), false, func(m *Metadata) { m.XPKeywords = []string{"lake", "\u200b", "walk"} }},
+		"XP keywords, one a control":           {0, xpTag(tagXPKeywords, "lake;\u0007;walk"), false, func(m *Metadata) { m.XPKeywords = []string{"lake", "\a", "walk"} }},
 		"a description of spaces":              {0, asc(tagImageDescription, "    "), false, func(m *Metadata) { m.ImageDescription = "" }},
 		"a make of BYTEs":                      {0, raw(tagMake, typByte, 6, []byte("Maker\x00")), false, func(m *Metadata) { m.Make = "" }},
 		"a model past the bytes":               {0, raw(tagModel, typASCII, 1<<30, nil), false, func(m *Metadata) { m.Model, m.CutShort = "", true }},
