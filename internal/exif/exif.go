@@ -43,8 +43,11 @@ func Orientation(tiff []byte) (int, error) {
 	r := reader{b: tiff, order: order}
 	// Every entry looked at: a second orientation, which TIFF does not
 	// allow, may say otherwise than the first, and which is meant is not
-	// guessed at. One that says the same -- software that writes a tag
-	// again, unchanged -- says nothing the first did not, as Read has it.
+	// guessed at. One of the same value, of whatever unsigned type --
+	// software that writes a tag again, unchanged -- says nothing the first
+	// did not. (Read, for its fields of every type, asks of a tag twice the
+	// same type, count and bytes; an orientation is a number, and is asked
+	// only that.)
 	found, at, sorted, last := 0, uint64(0), true, uint16(0)
 	for i := range n {
 		raw := tiff[off+2+i*12:][:12]

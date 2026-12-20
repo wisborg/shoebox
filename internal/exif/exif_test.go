@@ -101,8 +101,9 @@ func TestTwoOrientations(t *testing.T) {
 }
 
 // An IFD0 cut short or miscounted has its orientation read of the entries
-// within the bytes, as Read reads the rest -- if the entry after it is of
-// a later tag, so that no second orientation was cut off.
+// within the bytes, as Read reads the rest -- if they are all in the order
+// of their tags, and the orientation is not the last of them, so that no
+// second orientation was cut off.
 func TestOrientationOfIFDCutShort(t *testing.T) {
 	for _, order := range []binary.AppendByteOrder{binary.LittleEndian, binary.BigEndian} {
 		put := func(b []byte, v uint16) {

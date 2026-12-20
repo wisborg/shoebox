@@ -498,30 +498,36 @@ func codeIs(code []byte, name string) bool {
 // order, and whether it can be told. A byte-order mark says it. Without
 // one, the format leaves it open, and writers differ -- most write the
 // TIFF's, Windows little-endian whatever the TIFF's -- so v is read both
-// ways round, and the order is told only where a reading is plainly Latin
-// text (latin). Latin read the wrong way round is Han, never Latin, so
-// that much can be told; text of other scripts cannot be, byte by byte --
-// "水と火" one way round is "㑬栰歰" the other, Han and kana both -- and is
-// not read: a caption shown as garbage is worse than none, and Windows and
-// the photo programs put such text in the XP tags and XMP too, whose
-// encodings are given. Of two Latin readings, the one with more
-// characters below U+0100 is the text (zeros and spaces read the wrong way
-// round are ideographic spaces and en quads, of the Common script too);
-// of as many, the TIFF's. The other order is taken only of two characters
-// or more: one CJK character of the TIFF's order may be a Latin letter
-// the other way round ("一", U+4E00, is "N"), and is not read.
+// ways round, and is taken only in an order in which it is plain text
+// (plain): the TIFF's, if it is so in that; else the other, if it is so in
+// that, and of two code units or more. Else it is not read: text of other
+// scripts, or of these read the wrong way round, cannot be told apart
+// byte by byte -- "水と火" one way round is "㑬栰歰" the other -- and a
+// caption shown as garbage is worse than none. Windows and the photo
+// programs put such text in the XP tags and XMP too, whose encodings are
+// given.
+//
+// Plain text read the wrong way round is not plain: a Latin letter is
+// then CJK (U+4100 for "A"), a Cyrillic one U+xx04, mostly of no block
+// plain allows. What is let through wrong is text every character of
+// which lands in plain's blocks the wrong way round: CJK or Hangul all of
+// code points of a low byte of 00 to 02, as "一一", "一丁" or "가각", or
+// symbols of U+xx00, as "────", which read the other way round as Latin
+// ("NN", "NŎ", "¬Ƭ", "%%%%"); and one CJK character written the other way
+// round, which may read in the TIFF's order as a letter. One code point in
+// 85 is of such a low byte, so text of two of them is one in 7,000, and of
+// more, past belief. Asking more of plain text -- mostly ASCII, say --
+// refuses "Łódź". ASCII digits called Unicode, as some cameras label
+// them, read as CJK symbols either way ("20" is U+3230) and are refused.
 func commentOrder(v []byte, order binary.ByteOrder) (binary.ByteOrder, bool) {
 	v = toNUL(v)
 	if len(v) >= 2 && (order.Uint16(v) == 0xfeff || order.Uint16(v) == 0xfffe) {
 		return order, true // utf16Text reads it by its mark
 	}
-	o := other(order)
-	in, latinIn := latin(v, order)
-	out, latinOut := latin(v, o)
-	switch {
-	case latinIn && (!latinOut || in >= out):
+	switch o := other(order); {
+	case plain(v, order):
 		return order, true
-	case latinOut && len(v) >= 4:
+	case len(v) >= 4 && plain(v, o):
 		return o, true
 	}
 	return nil, false
@@ -538,37 +544,49 @@ func toNUL(v []byte) []byte {
 	return v
 }
 
-// latin reports whether UTF-16 v, read in order, is Latin text: every
-// character of the Latin script, or of Common's or Inherited's, which
-// every script shares -- digits, punctuation, spaces, symbols, emoji,
-// combining marks, format characters such as a soft hyphen or a
-// direction mark -- none a control but tab and line breaks, and no
-// surrogate unpaired. Its count is of the characters below U+0100.
-func latin(v []byte, order binary.ByteOrder) (int, bool) {
-	low := 0
+// plain reports whether UTF-16 v, read in order, is of the characters of
+// plainText, or emoji, and not empty.
+func plain(v []byte, order binary.ByteOrder) bool {
 	for i := 0; i+1 < len(v); i += 2 {
-		r := rune(order.Uint16(v[i:]))
-		if utf16.IsSurrogate(r) {
-			if i+3 >= len(v) {
-				return 0, false
+		u := order.Uint16(v[i:])
+		if !utf16.IsSurrogate(rune(u)) {
+			if !plainText(u) {
+				return false
 			}
-			if r = utf16.DecodeRune(r, rune(order.Uint16(v[i+2:]))); r == utf8.RuneError {
-				return 0, false
-			}
-			i += 2
+			continue
 		}
-		switch {
-		case r == '\t' || r == '\n' || r == '\r':
-		case unicode.Is(unicode.Cc, r):
-			return 0, false
-		case !unicode.In(r, unicode.Latin, unicode.Common, unicode.Inherited):
-			return 0, false // another script's, or unassigned, or of private use
+		// A pair, of an emoji or another symbol.
+		if i+3 >= len(v) {
+			return false
 		}
-		if r < 0x100 {
-			low++
+		r := utf16.DecodeRune(rune(u), rune(order.Uint16(v[i+2:])))
+		if r == utf8.RuneError || !unicode.In(r, unicode.So, unicode.Sk) {
+			return false
 		}
+		i += 2
 	}
-	return low, true
+	return len(v) > 0
+}
+
+// plainText reports whether code unit u is of the text of a caption in the
+// Latin, Greek or Cyrillic alphabets: printable ASCII, tab and line
+// breaks; Latin-1 past its controls; Latin Extended-A and -B; Greek and
+// Cyrillic; general punctuation (with the joiners, and direction marks)
+// and currency signs; and the selector that asks an emoji to be shown as
+// one.
+func plainText(u uint16) bool {
+	switch {
+	case u == '\t' || u == '\n' || u == '\r':
+	case 0x20 <= u && u <= 0x7e:
+	case 0xa0 <= u && u <= 0x24f:
+	case 0x370 <= u && u <= 0x4ff:
+	case 0x2000 <= u && u <= 0x206f:
+	case 0x20a0 <= u && u <= 0x20cf:
+	case u == 0xfe0f:
+	default:
+		return false
+	}
+	return true
 }
 
 // unpadded is UTF-16 v without the spaces a writer padded the field with
