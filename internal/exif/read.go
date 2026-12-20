@@ -402,25 +402,53 @@ func Read(tiff []byte) (*Metadata, error) {
 // else "". EXIF's ASCII is often UTF-8 in practice, and other text than
 // that -- Latin-1, Shift JIS -- is not told apart by its bytes, so it is
 // not guessed at.
-//
-// Text with nothing to see in it -- spaces, or format characters alone, a
-// joiner or a direction mark -- is "" too, not a caption that shows
-// nothing (visible).
+// It is then made clean.
 func text(v []byte) string {
 	if !utf8.Valid(v) {
 		return ""
 	}
-	return visible(strings.TrimSpace(string(v)))
+	return clean(string(v))
 }
 
-// visible is s, if it has a character to see in it; else "".
-func visible(s string) string {
+// clean is s as a field's text: trimmed of spaces and format characters at
+// either end -- a byte-order mark, a zero-width space -- which are of no
+// caption, and make one caption look like two; or "" if it is not text, of
+// a control other than tab and line breaks, or a noncharacter; or "" if,
+// trimmed, it has nothing to see in it (invisible), not a caption that
+// shows nothing.
+func clean(s string) string {
 	for _, r := range s {
-		if unicode.IsGraphic(r) && !unicode.IsSpace(r) {
+		if r != '\t' && r != '\n' && r != '\r' && unicode.Is(unicode.Cc, r) || noncharacter(r) {
+			return ""
+		}
+	}
+	s = strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) })
+	for _, r := range s {
+		if !invisible(r) {
 			return s
 		}
 	}
 	return ""
+}
+
+// noncharacter reports whether r is one of Unicode's noncharacters, set
+// aside never to be text: U+FDD0 to U+FDEF, and the last two of each
+// plane.
+func noncharacter(r rune) bool {
+	return 0xfdd0 <= r && r <= 0xfdef || r&0xfffe == 0xfffe
+}
+
+// invisible reports whether r, of text clean has trimmed, shows nothing on
+// its own: a mark, which shows on another character, variation selectors
+// among them; a character Unicode has be ignored where it
+// cannot be shown (Hangul's fillers, Khmer's inherent vowels, the grapheme
+// joiner); or the Braille blank. Controls and format characters need no
+// asking, nor spaces: clean has refused the first and trimmed the others
+// from the ends, so text of them alone is none. Characters of private use, and those
+// newer than Go's tables, are taken to show something: they are meant to,
+// and the verdict would otherwise change with the toolchain.
+func invisible(r rune) bool {
+	return r == 0x2800 || unicode.In(r, unicode.Mn, unicode.Me, unicode.Other_Default_Ignorable_Code_Point)
 }
 
 // ascii is an ASCII entry's text, up to its first NUL; or a UTF8
@@ -461,11 +489,11 @@ func xp(e *entry) string {
 	return utf16Text(e.value, binary.LittleEndian)
 }
 
-// keywords is s's parts between semicolons, each trimmed, none empty.
+// keywords is s's parts between semicolons, each made clean, none empty.
 func keywords(s string) []string {
 	var out []string
 	for k := range strings.SplitSeq(s, ";") {
-		if k = strings.TrimSpace(k); k != "" {
+		if k = clean(k); k != "" {
 			out = append(out, k)
 		}
 	}
@@ -536,9 +564,9 @@ func other(order binary.ByteOrder) binary.ByteOrder {
 }
 
 // utf16Text is v as UTF-16 in order (or the other, by a byte-order mark it
-// begins with), up to its first NUL, trimmed; "" if it is not UTF-16:
+// begins with), up to its first NUL, made clean; "" if it is not UTF-16 --
 // with a surrogate unpaired, or of an odd number of bytes before a NUL (a
-// byte after one is padding).
+// byte after one is padding) -- or not clean.
 func utf16Text(v []byte, order binary.ByteOrder) string {
 	if len(v) >= 2 {
 		switch order.Uint16(v) {
@@ -553,7 +581,7 @@ func utf16Text(v []byte, order binary.ByteOrder) string {
 		u := order.Uint16(v[i:])
 		switch {
 		case u == 0:
-			return visible(strings.TrimSpace(b.String()))
+			return clean(b.String())
 		case utf16.IsSurrogate(rune(u)):
 			// A low surrogate first, or a high one not followed by a low,
 			// DecodeRune gives as RuneError.
@@ -574,7 +602,7 @@ func utf16Text(v []byte, order binary.ByteOrder) string {
 	if len(v)%2 != 0 {
 		return ""
 	}
-	return visible(strings.TrimSpace(b.String()))
+	return clean(b.String())
 }
 
 // rational is the i-th value of a RATIONAL entry of count values, and

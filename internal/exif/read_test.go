@@ -306,50 +306,67 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 	noTaken := func(m *Metadata) { m.Taken = nil }
 	noFix := func(m *Metadata) { m.Place, m.GPSTime = nil, nil }
 	cases := map[string]change{
-		"a description not UTF-8":              {0, raw(tagImageDescription, typASCII, 4, []byte("F\xf8r\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
-		"a description of UTF8":                {0, raw(tagImageDescription, typUTF8, 6, []byte("S\xc3\xb8en\x00")), false, func(m *Metadata) { m.ImageDescription = "Søen" }},
-		"a model of UTF8 not UTF-8":            {0, raw(tagModel, typUTF8, 3, []byte("\xf8x\x00")), false, func(m *Metadata) { m.Model = "" }},
-		"an editor's copyright alone":          {0, raw(tagCopyright, typASCII, 6, []byte(" \x00Ed\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "Ed" }},
-		"a photographer's copyright alone":     {0, asc(tagCopyright, "Ann"), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "" }},
-		"a copyright of UTF8":                  {0, raw(tagCopyright, typUTF8, 8, []byte("Ann\x00S\xc3\xb8\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "Sø" }},
-		"a copyright's editor not ended":       {0, raw(tagCopyright, typASCII, 16, []byte("(c) Ann\x00 Example")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "(c) Ann", "" }},
-		"a copyright of three parts":           {0, raw(tagCopyright, typASCII, 7, []byte("A\x00B\x00C\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "B" }},
-		"a copyright not UTF-8":                {0, raw(tagCopyright, typASCII, 6, []byte("A\x00\xf8\x00\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "" }},
-		"a copyright of BYTEs":                 {0, raw(tagCopyright, typByte, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "" }},
-		"a description of nothing to see":      {0, raw(tagImageDescription, typASCII, 7, []byte("\xe2\x80\x8b \xe2\x81\xa6\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
-		"a description of a mark and a letter": {0, raw(tagImageDescription, typASCII, 5, []byte("\xe2\x80\x8ex\x00")), false, func(m *Metadata) { m.ImageDescription = "\u200ex" }},
-		"a description of spaces":              {0, asc(tagImageDescription, "    "), false, func(m *Metadata) { m.ImageDescription = "" }},
-		"a make of BYTEs":                      {0, raw(tagMake, typByte, 6, []byte("Maker\x00")), false, func(m *Metadata) { m.Make = "" }},
-		"a model past the bytes":               {0, raw(tagModel, typASCII, 1<<30, nil), false, func(m *Metadata) { m.Model, m.CutShort = "", true }},
-		"a make past the bytes":                {0, ent{tagMake, typASCII, 8, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 0xffff0000) }}, false, func(m *Metadata) { m.Make, m.CutShort = "", true }},
-		"an ISO of an IFD":                     {1, ent{tagISO, typIFD, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 400) }}, false, func(m *Metadata) { m.ISO = 0 }},
-		"a flash of an IFD":                    {1, ent{tagFlash, typIFD, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 1) }}, false, func(m *Metadata) { m.Flash = nil }},
-		"an artist of no type":                 {0, raw(tagArtist, 99, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Artist = "" }},
-		"an XP title of odd length":            {0, raw(tagXPTitle, typByte, 5, []byte{'A', 0, 'B', 0, 'C'}), false, func(m *Metadata) { m.XPTitle = "" }},
-		"an XP title padded":                   {0, raw(tagXPTitle, typByte, 7, []byte{'A', 0, 'B', 0, 0, 0, ' '}), false, func(m *Metadata) { m.XPTitle = "AB" }},
-		"an XP title half a pair":              {0, raw(tagXPTitle, typByte, 6, []byte{'A', 0, 0x3d, 0xd8, 0, 0}), false, func(m *Metadata) { m.XPTitle = "" }},
-		"an XP title a low first":              {0, raw(tagXPTitle, typByte, 8, []byte{0x00, 0xdc, 0x3d, 0xd8, 'A', 0, 0, 0}), false, func(m *Metadata) { m.XPTitle = "" }},
-		"an XP title of SHORTs":                {0, shorts(tagXPTitle, 'A', 0), false, func(m *Metadata) { m.XPTitle = "" }},
-		"no XP keywords but ;":                 {0, xpTag(tagXPKeywords, " ; ;"), false, func(m *Metadata) { m.XPKeywords = nil }},
-		"an exposure of 0":                     {1, rats(tagExposureTime, 0, 1), false, func(m *Metadata) { m.ExposureTime = Rational{} }},
-		"an aperture over 0":                   {1, rats(tagFNumber, 18, 0), false, func(m *Metadata) { m.FNumber = Rational{} }},
-		"a focal length of two":                {1, rats(tagFocalLength, 66, 10, 70, 10), false, func(m *Metadata) { m.FocalLength = Rational{} }},
-		"a focal length of a LONG":             {1, long(tagFocalLength, 66), false, func(m *Metadata) { m.FocalLength = Rational{} }},
-		"a 35mm length of two":                 {1, shorts(tagFocalLength35mm, 26, 27), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
-		"an ISO of a LONG":                     {1, long(tagISO, 400), false, func(m *Metadata) {}},
-		"an ISO past an int of 32 bits":        {1, long(tagISO, 0xffffffff), false, func(m *Metadata) { m.ISO = 0 }},
-		"a 35mm length past an int of 32 bits": {1, long(tagFocalLength35mm, 1<<31), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
-		"a 35mm length of an int of 32 bits":   {1, long(tagFocalLength35mm, 1<<31-1), false, func(m *Metadata) { m.FocalLength35mm = 1<<31 - 1 }},
-		"a comment's code padded with spaces":  {1, raw(tagUserComment, typUndefined, 17, []byte("ASCII   On a hill")), false, func(m *Metadata) {}},
-		"a comment's code padded with both":    {1, raw(tagUserComment, typUndefined, 17, []byte("ASCII\x00  On a hill")), false, func(m *Metadata) {}},
-		"a comment's code of another name":     {1, raw(tagUserComment, typUndefined, 17, []byte("ASCIIX  On a hill")), false, func(m *Metadata) { m.UserComment = "" }},
-		"an ISO of a RATIONAL":                 {1, rats(tagISO, 400, 1), false, func(m *Metadata) { m.ISO = 0 }},
-		"a 35mm length of a LONG":              {1, long(tagFocalLength35mm, 26), false, func(m *Metadata) {}},
-		"a 35mm length of an ASCII":            {1, asc(tagFocalLength35mm, "26"), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
-		"an ISO of none":                       {1, raw(tagISO, typShort, 0, nil), false, func(m *Metadata) { m.ISO = 0 }},
-		"a bias of 0":                          {1, ent{tagExposureBias, typSRational, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 0), 1) }}, false, func(m *Metadata) { m.ExposureBias = SRational{0, 1} }},
-		"a bias over 0":                        {1, ent{tagExposureBias, typSRational, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 1), 0) }}, false, func(m *Metadata) { m.ExposureBias = SRational{} }},
-		"a bias of a RATIONAL":                 {1, rats(tagExposureBias, 1, 3), false, func(m *Metadata) { m.ExposureBias = SRational{} }},
+		"a description not UTF-8":               {0, raw(tagImageDescription, typASCII, 4, []byte("F\xf8r\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of UTF8":                 {0, raw(tagImageDescription, typUTF8, 6, []byte("S\xc3\xb8en\x00")), false, func(m *Metadata) { m.ImageDescription = "Søen" }},
+		"a model of UTF8 not UTF-8":             {0, raw(tagModel, typUTF8, 3, []byte("\xf8x\x00")), false, func(m *Metadata) { m.Model = "" }},
+		"an editor's copyright alone":           {0, raw(tagCopyright, typASCII, 6, []byte(" \x00Ed\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "Ed" }},
+		"a photographer's copyright alone":      {0, asc(tagCopyright, "Ann"), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "" }},
+		"a copyright of UTF8":                   {0, raw(tagCopyright, typUTF8, 8, []byte("Ann\x00S\xc3\xb8\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "Sø" }},
+		"a copyright's editor not ended":        {0, raw(tagCopyright, typASCII, 16, []byte("(c) Ann\x00 Example")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "(c) Ann", "" }},
+		"a copyright of three parts":            {0, raw(tagCopyright, typASCII, 7, []byte("A\x00B\x00C\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "B" }},
+		"a copyright not UTF-8":                 {0, raw(tagCopyright, typASCII, 6, []byte("A\x00\xf8\x00\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "" }},
+		"a copyright of BYTEs":                  {0, raw(tagCopyright, typByte, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "" }},
+		"a description of nothing to see":       {0, raw(tagImageDescription, typASCII, 8, []byte("\xe2\x80\x8b \xe2\x81\xa6\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description, a mark first":           {0, raw(tagImageDescription, typASCII, 5, []byte("\xe2\x80\x8ex\x00")), false, func(m *Metadata) { m.ImageDescription = "x" }},
+		"a description, a mark inside":          {0, raw(tagImageDescription, typASCII, 6, []byte("a\xe2\x80\x8eb\x00")), false, func(m *Metadata) { m.ImageDescription = "a\u200eb" }},
+		"a description, UTF-8's mark first":     {0, raw(tagImageDescription, typASCII, 8, []byte("\xef\xbb\xbfSoen\x00")), false, func(m *Metadata) { m.ImageDescription = "Soen" }},
+		"a description of a control":            {0, raw(tagImageDescription, typASCII, 5, []byte("ab\x07c\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of lines":                {0, raw(tagImageDescription, typASCII, 6, []byte("a\nb\tc\x00")), false, func(m *Metadata) { m.ImageDescription = "a\nb\tc" }},
+		"a description of a C1 control":         {0, raw(tagImageDescription, typASCII, 5, []byte("a\xc2\x85b\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of a noncharacter":       {0, raw(tagImageDescription, typASCII, 5, []byte("a\xef\xbf\xbf\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of a filler alone":       {0, raw(tagImageDescription, typASCII, 4, []byte("\xe3\x85\xa4\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of a selector alone":     {0, raw(tagImageDescription, typASCII, 4, []byte("\xef\xb8\x8f\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of the Braille blank":    {0, raw(tagImageDescription, typASCII, 4, []byte("\xe2\xa0\x80\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of a mark alone":         {0, raw(tagImageDescription, typASCII, 3, []byte("\xcc\x81\x00")), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a description of private use":          {0, raw(tagImageDescription, typASCII, 4, []byte("\xef\xa3\xbf\x00")), false, func(m *Metadata) { m.ImageDescription = "\uf8ff" }},
+		"a description not yet assigned":        {0, raw(tagImageDescription, typASCII, 5, []byte("\xf0\xb3\x80\x80\x00")), false, func(m *Metadata) { m.ImageDescription = "\U00033000" }},
+		"XP keywords, one invisible":            {0, xpTag(tagXPKeywords, "lake;\u200b;walk;\u2066"), false, func(m *Metadata) { m.XPKeywords = []string{"lake", "walk"} }},
+		"an XP title of a control":              {0, xpTag(tagXPTitle, "S\u0007"), false, func(m *Metadata) { m.XPTitle = "" }},
+		"an XP title of a noncharacter":         {0, xpTag(tagXPTitle, "S\uffff"), false, func(m *Metadata) { m.XPTitle = "" }},
+		"an XP title of a noncharacter in FDD0": {0, xpTag(tagXPTitle, "S\ufdd0"), false, func(m *Metadata) { m.XPTitle = "" }},
+		"a copyright of nothing to see":         {0, raw(tagCopyright, typASCII, 8, []byte("\xe2\x80\x8b\x00Ed\x00\x00\x00")), false, func(m *Metadata) { m.Copyright = ""; m.CopyrightEditor = "Ed" }},
+		"a description of spaces":               {0, asc(tagImageDescription, "    "), false, func(m *Metadata) { m.ImageDescription = "" }},
+		"a make of BYTEs":                       {0, raw(tagMake, typByte, 6, []byte("Maker\x00")), false, func(m *Metadata) { m.Make = "" }},
+		"a model past the bytes":                {0, raw(tagModel, typASCII, 1<<30, nil), false, func(m *Metadata) { m.Model, m.CutShort = "", true }},
+		"a make past the bytes":                 {0, ent{tagMake, typASCII, 8, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 0xffff0000) }}, false, func(m *Metadata) { m.Make, m.CutShort = "", true }},
+		"an ISO of an IFD":                      {1, ent{tagISO, typIFD, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 400) }}, false, func(m *Metadata) { m.ISO = 0 }},
+		"a flash of an IFD":                     {1, ent{tagFlash, typIFD, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 1) }}, false, func(m *Metadata) { m.Flash = nil }},
+		"an artist of no type":                  {0, raw(tagArtist, 99, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Artist = "" }},
+		"an XP title of odd length":             {0, raw(tagXPTitle, typByte, 5, []byte{'A', 0, 'B', 0, 'C'}), false, func(m *Metadata) { m.XPTitle = "" }},
+		"an XP title padded":                    {0, raw(tagXPTitle, typByte, 7, []byte{'A', 0, 'B', 0, 0, 0, ' '}), false, func(m *Metadata) { m.XPTitle = "AB" }},
+		"an XP title half a pair":               {0, raw(tagXPTitle, typByte, 6, []byte{'A', 0, 0x3d, 0xd8, 0, 0}), false, func(m *Metadata) { m.XPTitle = "" }},
+		"an XP title a low first":               {0, raw(tagXPTitle, typByte, 8, []byte{0x00, 0xdc, 0x3d, 0xd8, 'A', 0, 0, 0}), false, func(m *Metadata) { m.XPTitle = "" }},
+		"an XP title of SHORTs":                 {0, shorts(tagXPTitle, 'A', 0), false, func(m *Metadata) { m.XPTitle = "" }},
+		"no XP keywords but ;":                  {0, xpTag(tagXPKeywords, " ; ;"), false, func(m *Metadata) { m.XPKeywords = nil }},
+		"an exposure of 0":                      {1, rats(tagExposureTime, 0, 1), false, func(m *Metadata) { m.ExposureTime = Rational{} }},
+		"an aperture over 0":                    {1, rats(tagFNumber, 18, 0), false, func(m *Metadata) { m.FNumber = Rational{} }},
+		"a focal length of two":                 {1, rats(tagFocalLength, 66, 10, 70, 10), false, func(m *Metadata) { m.FocalLength = Rational{} }},
+		"a focal length of a LONG":              {1, long(tagFocalLength, 66), false, func(m *Metadata) { m.FocalLength = Rational{} }},
+		"a 35mm length of two":                  {1, shorts(tagFocalLength35mm, 26, 27), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
+		"an ISO of a LONG":                      {1, long(tagISO, 400), false, func(m *Metadata) {}},
+		"an ISO past an int of 32 bits":         {1, long(tagISO, 0xffffffff), false, func(m *Metadata) { m.ISO = 0 }},
+		"a 35mm length past an int of 32 bits":  {1, long(tagFocalLength35mm, 1<<31), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
+		"a 35mm length of an int of 32 bits":    {1, long(tagFocalLength35mm, 1<<31-1), false, func(m *Metadata) { m.FocalLength35mm = 1<<31 - 1 }},
+		"a comment's code padded with spaces":   {1, raw(tagUserComment, typUndefined, 17, []byte("ASCII   On a hill")), false, func(m *Metadata) {}},
+		"a comment's code padded with both":     {1, raw(tagUserComment, typUndefined, 17, []byte("ASCII\x00  On a hill")), false, func(m *Metadata) {}},
+		"a comment's code of another name":      {1, raw(tagUserComment, typUndefined, 17, []byte("ASCIIX  On a hill")), false, func(m *Metadata) { m.UserComment = "" }},
+		"an ISO of a RATIONAL":                  {1, rats(tagISO, 400, 1), false, func(m *Metadata) { m.ISO = 0 }},
+		"a 35mm length of a LONG":               {1, long(tagFocalLength35mm, 26), false, func(m *Metadata) {}},
+		"a 35mm length of an ASCII":             {1, asc(tagFocalLength35mm, "26"), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
+		"an ISO of none":                        {1, raw(tagISO, typShort, 0, nil), false, func(m *Metadata) { m.ISO = 0 }},
+		"a bias of 0":                           {1, ent{tagExposureBias, typSRational, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 0), 1) }}, false, func(m *Metadata) { m.ExposureBias = SRational{0, 1} }},
+		"a bias over 0":                         {1, ent{tagExposureBias, typSRational, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 1), 0) }}, false, func(m *Metadata) { m.ExposureBias = SRational{} }},
+		"a bias of a RATIONAL":                  {1, rats(tagExposureBias, 1, 3), false, func(m *Metadata) { m.ExposureBias = SRational{} }},
 		"a bias of two": {1, ent{tagExposureBias, typSRational, 2, func(o binary.AppendByteOrder) []byte {
 			return o.AppendUint32(o.AppendUint32(o.AppendUint32(o.AppendUint32(nil, 1), 3), 1), 3)
 		}}, false, func(m *Metadata) { m.ExposureBias = SRational{} }},
@@ -630,6 +647,7 @@ func TestUserCommentInUnicode(t *testing.T) {
 			"marked, a dagger last":            {enc(o, true, "Farfar †"), "Farfar"},
 			"marked, nothing to see":           {enc(o, true, "\u200b\u2066 "), ""},
 			"marked, its code padded":          {append([]byte("UNICODE "), enc(o, true, "Søen")[8:]...), "Søen"},
+			"marked, and marked again":         {append(enc(o, true, ""), enc(o, true, "Søen")[8:]...), "Søen"},
 			"marked, the mark alone":           {enc(o, true, ""), ""},
 			"unmarked, in the TIFF's order":    {enc(o, false, "On a hill"), ""},
 			"unmarked, in the other":           {enc(other, false, "On a hill"), ""},
@@ -648,6 +666,30 @@ func TestUserCommentInUnicode(t *testing.T) {
 				t.Errorf("%v, %s: %q; want %q", o, name, m.UserComment, c.want)
 			}
 		}
+	}
+}
+
+// noncharacter knows Unicode's 66 noncharacters, and nothing else.
+func TestNoncharacter(t *testing.T) {
+	for r, want := range map[rune]bool{
+		0xfdcf: false, 0xfdd0: true, 0xfdef: true, 0xfdf0: false,
+		0xfffd: false, 0xfffe: true, 0xffff: true, 0x1fffe: true, 0x10ffff: true, 0x1fffd: false,
+	} {
+		if got := noncharacter(r); got != want {
+			t.Errorf("%U: %v", r, got)
+		}
+	}
+}
+
+// clean has text of a mark alone, of whatever kind, be none.
+func TestCleanOfMarksAlone(t *testing.T) {
+	for _, s := range []string{"\u0301", "\u20dd", "\ufe0f", "\U000E0100", "\u3164", "\u034f", "\u2800"} {
+		if got := clean(s); got != "" {
+			t.Errorf("%+q: %+q", s, got)
+		}
+	}
+	if got := clean("e\u0301"); got != "e\u0301" {
+		t.Errorf("a letter and its mark: %+q", got)
 	}
 }
 
@@ -885,8 +927,8 @@ func FuzzRead(f *testing.F) {
 		}
 		for _, s := range append([]string{m.ImageDescription, m.Artist, m.Copyright, m.CopyrightEditor, m.UserComment, m.XPTitle, m.XPComment, m.XPSubject,
 			m.Make, m.Model, m.LensMake, m.LensModel}, m.XPKeywords...) {
-			if !utf8.ValidString(s) || s != strings.TrimSpace(s) {
-				t.Errorf("%q: not UTF-8, or not trimmed", s)
+			if !utf8.ValidString(s) || s != clean(s) {
+				t.Errorf("%q: not UTF-8, or not clean", s)
 			}
 		}
 		for _, q := range []Rational{m.ExposureTime, m.FNumber, m.FocalLength} {
