@@ -318,7 +318,10 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"a copyright of BYTEs":                 {0, raw(tagCopyright, typByte, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "" }},
 		"a description of spaces":              {0, asc(tagImageDescription, "    "), false, func(m *Metadata) { m.ImageDescription = "" }},
 		"a make of BYTEs":                      {0, raw(tagMake, typByte, 6, []byte("Maker\x00")), false, func(m *Metadata) { m.Make = "" }},
-		"a model past the bytes":               {0, raw(tagModel, typASCII, 1<<30, nil), false, func(m *Metadata) { m.Model = "" }},
+		"a model past the bytes":               {0, raw(tagModel, typASCII, 1<<30, nil), false, func(m *Metadata) { m.Model, m.CutShort = "", true }},
+		"a make past the bytes":                {0, ent{tagMake, typASCII, 8, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 0xffff0000) }}, false, func(m *Metadata) { m.Make, m.CutShort = "", true }},
+		"an ISO of an IFD":                     {1, ent{tagISO, typIFD, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 400) }}, false, func(m *Metadata) { m.ISO = 0 }},
+		"a flash of an IFD":                    {1, ent{tagFlash, typIFD, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(nil, 1) }}, false, func(m *Metadata) { m.Flash = nil }},
 		"an artist of no type":                 {0, raw(tagArtist, 99, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Artist = "" }},
 		"an XP title of odd length":            {0, raw(tagXPTitle, typByte, 5, []byte{'A', 0, 'B', 0, 'C'}), false, func(m *Metadata) { m.XPTitle = "" }},
 		"an XP title padded":                   {0, raw(tagXPTitle, typByte, 7, []byte{'A', 0, 'B', 0, 0, 0, ' '}), false, func(m *Metadata) { m.XPTitle = "AB" }},
@@ -359,6 +362,10 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"a comment of ASCII type": {1, asc(tagUserComment, "ASCII\x00\x00\x00On a hill"), false, func(m *Metadata) { m.UserComment = "" }},
 		"a comment of NULs":       {1, raw(tagUserComment, typUndefined, 16, []byte("ASCII\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")), false, func(m *Metadata) { m.UserComment = "" }},
 		"no exif IFD": {0, long(tagExifIFD, 1<<30), false, func(m *Metadata) {
+			defer func() { m.CutShort = true }()
+			noExif(m)
+		}},
+		"an exif IFD of two IFDs": {0, ent{tagExifIFD, typIFD, 2, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 8), 8) }}, false, func(m *Metadata) {
 			noExif(m)
 		}},
 		"an exif IFD of RATIONAL": {0, rats(tagExifIFD, 8, 1), false, func(m *Metadata) {
@@ -595,17 +602,31 @@ func TestUserCommentInUnicode(t *testing.T) {
 			b    []byte
 			want string
 		}{
-			"in the TIFF's order":       {enc(o, false, " Søen 🌊 "), "Søen 🌊"},
-			"in it, marked":             {enc(o, true, "Søen"), "Søen"},
-			"in the other, marked":      {enc(other, true, "Søen 🌊"), "Søen 🌊"},
-			"to a NUL":                  {append(enc(o, false, "Søen"), 0, 0, 'x', 0), "Søen"},
-			"of an odd number of bytes": {append(enc(o, false, "Søen"), 0), ""},
-			"in the other, unmarked":    {enc(other, false, "On a hill, Søen"), "On a hill, Søen"},
-			"in the other, to a NUL":    {append(enc(other, false, "On a hill"), 0, 0, 'x', 'y'), "On a hill"},
-			"in its own, not Latin":     {enc(o, false, "東京"), "東京"},
-			"in its own, after a NUL":   {append(enc(o, false, "Søen"), 0, 0, 'x', 0), "Søen"},
-			"its code padded":           {append([]byte("UNICODE "), enc(o, false, "Søen")[8:]...), "Søen"},
-			"padded after its NUL":      {append(enc(o, false, "Søen"), 0, 0, ' ', ' ', ' '), "Søen"},
+			"in the TIFF's order":               {enc(o, false, " Søen 🌊 "), "Søen 🌊"},
+			"in it, marked":                     {enc(o, true, "Søen"), "Søen"},
+			"in the other, marked":              {enc(other, true, "Søen 🌊"), "Søen 🌊"},
+			"to a NUL":                          {append(enc(o, false, "Søen"), 0, 0, 'x', 0), "Søen"},
+			"of an odd number of bytes":         {append(enc(o, false, "Søen"), 0), ""},
+			"in the other, unmarked":            {enc(other, false, "On a hill, Søen"), "On a hill, Søen"},
+			"in the other, to a NUL":            {append(enc(other, false, "On a hill"), 0, 0, 'x', 'y'), "On a hill"},
+			"in its own, not Latin":             {enc(o, false, "東京"), "東京"},
+			"in its own, one U+xx00":            {enc(o, false, "一"), "一"},
+			"in the other, with ’":              {enc(other, false, "Ann’s birthday"), "Ann’s birthday"},
+			"in the other, with – Ł":            {enc(other, false, "Kraków – Łódź"), "Kraków – Łódź"},
+			"in the other, with €":              {enc(other, false, "Price: 5 €"), "Price: 5 €"},
+			"in the other, not all Latin":       {enc(other, false, "Tokyo 東京"), "Tokyo 東京"},
+			"in the other, not Latin, marked":   {enc(other, true, "東京"), "東京"},
+			"in the other, with a mark":         {enc(other, true, "On a hill"), "On a hill"},
+			"in its own, two U+xx00":            {enc(o, false, "一 is one"), "一 is one"},
+			"in its own, half U+xx00":           {enc(o, false, "一伀ab"), "一伀ab"},
+			"in the other, to a NUL, then more": {append(append(enc(other, false, "Hi there"), 0, 0), enc(o, false, "abcdefghijklmnopqrstuvwxyz")[8:]...), "Hi there"},
+			"padded with spaces":                {append(enc(o, false, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
+			"padded with three spaces":          {append(enc(o, false, "On a hill"), ' ', ' ', ' '), "On a hill"},
+			"its last a space, padded":          {append(enc(o, false, "On a hill "), ' ', ' ', ' '), "On a hill"},
+			"in the other, padded":              {append(enc(other, false, "On a hill"), ' ', ' ', ' ', ' '), "On a hill"},
+			"in its own, after a NUL":           {append(enc(o, false, "Søen"), 0, 0, 'x', 0), "Søen"},
+			"its code padded":                   {append([]byte("UNICODE "), enc(o, false, "Søen")[8:]...), "Søen"},
+			"padded after its NUL":              {append(enc(o, false, "Søen"), 0, 0, ' ', ' ', ' '), "Søen"},
 		} {
 			b := file(o, nil, []ent{raw(tagUserComment, typUndefined, uint32(len(c.b)), c.b)}, nil)
 			m, err := Read(b)

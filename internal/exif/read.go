@@ -60,9 +60,10 @@ type Metadata struct {
 	Place   *Place
 	GPSTime *time.Time
 
-	// CutShort: an IFD read ran past the bytes, cut short or miscounted, and
-	// was read for the entries within them; a field missing may have been
-	// in those cut off.
+	// CutShort: something pointed at was not within the bytes -- an IFD,
+	// some of an IFD's entries, an entry's values -- as of EXIF cut short,
+	// or written with offsets wrong; a field missing may have been in what
+	// was cut off.
 	CutShort bool
 
 	// What IFD0 may hold of other formats, as it holds it: a TIFF file's
@@ -269,6 +270,8 @@ func (r reader) entry(raw []byte) *entry {
 		default:
 			if at := uint64(r.order.Uint32(raw[8:])); at+size <= uint64(len(r.b)) {
 				e.value = r.b[at : at+size]
+			} else if r.cut != nil {
+				*r.cut = true
 			}
 		}
 	}
@@ -276,8 +279,9 @@ func (r reader) entry(raw []byte) *entry {
 }
 
 // first is the first value of an entry of unsigned integers -- BYTE, SHORT
-// or LONG (or IFD, an offset), which TIFF has a reader take alike for any
-// such field -- of count values at least one; and whether it is one.
+// or LONG, which TIFF has a reader take alike for any such field -- of
+// count values at least one; and whether it is one. Not of TIFF's IFD
+// type, which is an offset, not a number (pointer).
 func (r reader) first(e *entry) (uint32, bool) {
 	if e == nil || e.count < 1 {
 		return 0, false
@@ -287,10 +291,19 @@ func (r reader) first(e *entry) (uint32, bool) {
 		return uint32(e.value[0]), true
 	case typShort:
 		return uint32(r.order.Uint16(e.value)), true
-	case typLong, typIFD:
+	case typLong:
 		return r.order.Uint32(e.value), true
 	}
 	return 0, false
+}
+
+// pointer is an IFD pointer's offset: one unsigned integer, or one of
+// TIFF's IFD type.
+func (r reader) pointer(e *entry) (uint32, bool) {
+	if e != nil && e.typ == typIFD && e.count == 1 {
+		return r.order.Uint32(e.value), true
+	}
+	return r.unsigned(e)
 }
 
 // unsigned is the value of an entry of one unsigned integer (first).
@@ -320,7 +333,7 @@ func Read(tiff []byte) (*Metadata, error) {
 	// are of one IFD, not of each that points at it.
 	seen := map[uint64]bool{off: true}
 	sub := func(tag uint16) ifd {
-		v, ok := r.unsigned(ifd0.get(tag))
+		v, ok := r.pointer(ifd0.get(tag))
 		at := uint64(v)
 		if !ok || seen[at] {
 			return nil
@@ -328,6 +341,7 @@ func Read(tiff []byte) (*Metadata, error) {
 		seen[at] = true
 		d, err := r.readIFD(at)
 		if err != nil {
+			cut = true // pointed at, and not within the bytes
 			return nil
 		}
 		return d
@@ -439,11 +453,9 @@ func keywords(s string) []string {
 // Unicode -- the code's name padded to eight bytes with NULs, as the
 // format has it, or spaces, as many cameras write it. Unicode is UTF-16:
 // in the byte order of a byte-order mark it begins with, else in the
-// TIFF's, as most writers have it, unless that gives text of which every
-// code unit is U+xx00 -- which no one writes, and which is what text of
-// the first 256 code points, Latin, gives in the other order, as some
-// writers (Windows's own) have it whatever the TIFF's. JIS, and a code of
-// eight NULs ("undefined"), are not read.
+// TIFF's, as most writers have it, unless it is plainly Latin text in the
+// other order (swapped), as some writers (Windows's own) have it whatever
+// the TIFF's. JIS, and a code of eight NULs ("undefined"), are not read.
 func (r reader) userComment(e *entry) string {
 	if e == nil || e.typ != typUndefined || len(e.value) < 8 {
 		return ""
@@ -456,6 +468,7 @@ func (r reader) userComment(e *entry) string {
 		}
 		return text(v)
 	case codeIs(code, "UNICODE"):
+		v = unpadded(v)
 		if swapped(v, r.order) {
 			return utf16Text(v, other(r.order))
 		}
@@ -471,23 +484,43 @@ func codeIs(code []byte, name string) bool {
 	return ok && len(bytes.Trim(rest, "\x00 ")) == 0
 }
 
-// swapped reports whether UTF-16 v, read in order up to its first NUL, is
-// all of code units U+xx00 (xx not 0): Latin text in the other order. A
-// byte-order mark, either way round, is not such a unit, so v with one is
-// never swapped: the mark says the order.
+// unpadded is UTF-16 v without the spaces a writer padded the field with
+// as bytes, not code units -- read as UTF-16, two of them are U+2020, a
+// dagger. Trimmed to an odd length, one of them was of the last code unit,
+// a space, in the order that ends with its byte, and is kept.
+func unpadded(v []byte) []byte {
+	t := bytes.TrimRight(v, " ")
+	if len(t)%2 != 0 && len(t) < len(v) {
+		t = v[:len(t)+1]
+	}
+	return t
+}
+
+// swapped reports whether UTF-16 v is in the other order than order:
+// whether, read in order up to its first NUL, more than half its code
+// units, and at least two, are U+xx00 (xx not 0). Latin letters, digits,
+// spaces and Latin-1's accented letters are each such a unit in the other
+// order, so text mostly of them -- with its punctuation, its other
+// letters, a word of another script -- is; in order, they are U+00xx,
+// never U+xx00. Text of another script in order is not taken for it: in
+// CJK, a code point of U+xx00 is one in 256, so more than half of them is
+// past belief from two on. A single character cannot be told apart ("一",
+// U+4E00, or "N" the other way round), and is read in order. A byte-order
+// mark is not of U+xx00 either way round, and with one, utf16Text reads v
+// by it.
 func swapped(v []byte, order binary.ByteOrder) bool {
-	any := false
+	n, high := 0, 0
 	for i := 0; i+1 < len(v); i += 2 {
 		u := order.Uint16(v[i:])
 		if u == 0 {
 			break
 		}
-		if u&0xff != 0 {
-			return false
+		n++
+		if u&0xff == 0 {
+			high++
 		}
-		any = true
 	}
-	return any
+	return high >= 2 && 2*high > n
 }
 
 // other is the byte order that is not order.
