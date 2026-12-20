@@ -6,8 +6,8 @@
 <img src="{{.Photo.Src}}" srcset="{{.Photo.Srcset}}" sizes="{{.Photo.PageSizes}}" width="{{.Photo.Width}}" height="{{.Photo.Height}}" alt="{{.Photo.Alt}}">
 </figure>
 <nav class="steps" aria-label="Photos">
-{{with .Previous}}<a class="step prev" rel="prev" href="/albums/{{$.Album.ID}}/photos/{{.}}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15 5l-7 7 7 7"/></svg><span class="unseen">Previous photo</span></a>{{end}}
+{{with .Previous}}<a class="step prev" rel="prev" href="/albums/{{$.Album.ID}}/photos/{{.}}"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 5l-7 7 7 7"/></svg><span class="unseen">Previous photo</span></a>{{end}}
 <span class="count">{{.Position}} of {{.Total}}</span>
-{{with .Next}}<a class="step next" rel="next" href="/albums/{{$.Album.ID}}/photos/{{.}}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg><span class="unseen">Next photo</span></a>{{end}}
+{{with .Next}}<a class="step next" rel="next" href="/albums/{{$.Album.ID}}/photos/{{.}}"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5l7 7-7 7"/></svg><span class="unseen">Next photo</span></a>{{end}}
 </nav>
 {{end}}

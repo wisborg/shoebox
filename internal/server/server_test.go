@@ -306,15 +306,23 @@ func TestPhotoPage(t *testing.T) {
 		// without its style shows), its icon hidden from it; and the count.
 		named := strings.Contains(body, `<span class="unseen">Previous photo</span></a>`) == prev &&
 			strings.Contains(body, `<span class="unseen">Next photo</span></a>`) == next
-		icons := strings.Count(body, `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">`)
-		if want := btoi(prev) + btoi(next); !named || icons != want {
+		// Each on its side, pointing its way; its icon drawn by its own
+		// attributes, small and stroked, without the stylesheet too.
+		const icon = `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">`
+		if i > 0 && !strings.Contains(body, `<a class="step prev" rel="prev" href="/albums/`+f.pub+`/photos/`+f.pubPhotos[i-1]+`">`+icon+`<path d="M15 5l-7 7 7 7"/></svg>`) {
+			t.Errorf("photo %d: no previous arrow, on its side, pointing back", i)
+		}
+		if i < 2 && !strings.Contains(body, `<a class="step next" rel="next" href="/albums/`+f.pub+`/photos/`+f.pubPhotos[i+1]+`">`+icon+`<path d="M9 5l7 7-7 7"/></svg>`) {
+			t.Errorf("photo %d: no next arrow to %s, on its side, pointing on", i, f.pubPhotos[i+1])
+		}
+		if icons, want := strings.Count(body, icon), btoi(prev)+btoi(next); !named || icons != want {
 			t.Errorf("photo %d: arrows named %v, %d icons, want %d", i, named, icons, want)
 		}
 		if want := fmt.Sprintf(`<span class="count">%d of 3</span>`, i+1); !strings.Contains(body, want) {
 			t.Errorf("photo %d: no %s", i, want)
 		}
 		p, _ := f.st.Photo(t.Context(), id)
-		if !strings.Contains(body, "/media/"+id+"/") || !strings.Contains(body, `sizes="min(calc(100vw - 2rem), calc((100vh - 10rem) * `) ||
+		if !strings.Contains(body, "/media/"+id+"/") || !strings.Contains(body, `sizes="(min-width: 40rem) min(calc(100vw - 9rem), calc((100vh - 10rem) * `) ||
 			!strings.Contains(body, fmt.Sprintf(`), %dpx)"`, p.Width)) {
 			t.Errorf("photo %d:\n%s", i, body)
 		}
@@ -562,9 +570,9 @@ func TestSizes(t *testing.T) {
 		w, h                int
 		cover, tile, onPage string
 	}{
-		{300, 200, "calc(min(100vw - 2rem, 41.5rem) * 1.0000)", "min(calc(100vw - 2rem), 45.00rem)", "min(calc(100vw - 2rem), calc((100vh - 10rem) * 1.5000), 300px)"},
+		{300, 200, "calc(min(100vw - 2rem, 41.5rem) * 1.0000)", "min(calc(100vw - 2rem), 45.00rem)", "(min-width: 40rem) min(calc(100vw - 9rem), calc((100vh - 10rem) * 1.5000), 300px), min(calc(100vw - 2rem), calc((100vh - 10rem) * 1.5000), 300px)"},
 		// A panorama, cropped to 3:2 as a cover: fetched twice as wide.
-		{3000, 1000, "calc(min(100vw - 2rem, 41.5rem) * 2.0000)", "min(calc(100vw - 2rem), 90.00rem)", "min(calc(100vw - 2rem), calc((100vh - 10rem) * 3.0000), 3000px)"},
+		{3000, 1000, "calc(min(100vw - 2rem, 41.5rem) * 2.0000)", "min(calc(100vw - 2rem), 90.00rem)", "(min-width: 40rem) min(calc(100vw - 9rem), calc((100vh - 10rem) * 3.0000), 3000px), min(calc(100vw - 2rem), calc((100vh - 10rem) * 3.0000), 3000px)"},
 	} {
 		v := view(store.Shown{ID: "p", Width: c.w, Height: c.h, Renditions: []store.Size{{Width: c.w, Height: c.h}}}, 1, 1)
 		if v.CoverSizes != c.cover || v.TileSizes != c.tile || v.PageSizes != c.onPage {

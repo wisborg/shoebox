@@ -192,8 +192,10 @@ type photoView struct {
 	// that is cropped. TileSizes: as a tile of an album's grid, of a row's
 	// height (--row, 15rem) and the photo's shape, grown, at the most, to
 	// twice that to fill its row. PageSizes: on its own page, as wide as the
-	// window less its margins, or as its height allows, or as the photo is
-	// (shoebox.css's .photo img: never drawn larger than it is).
+	// window less its margins -- and, on a window 40rem wide or more, less
+	// the room kept for the arrows beside it (shoebox.css's .photo) -- or as
+	// its height allows, or as the photo is (shoebox.css's .photo img: never
+	// drawn larger than it is).
 	CoverSizes, TileSizes, PageSizes string
 	Alt                              string
 }
@@ -255,7 +257,8 @@ func view(p store.Shown, n, total int) photoView {
 	ratio := float64(size.Width) / float64(size.Height)
 	v.CoverSizes = fmt.Sprintf("calc(min(100vw - 2rem, 41.5rem) * %.4f)", max(1, ratio/1.5))
 	v.TileSizes = fmt.Sprintf("min(calc(100vw - 2rem), %.2frem)", 2*rowRem*ratio)
-	v.PageSizes = fmt.Sprintf("min(calc(100vw - 2rem), calc((100vh - 10rem) * %.4f), %dpx)", ratio, size.Width)
+	fits := fmt.Sprintf("calc((100vh - 10rem) * %.4f), %dpx)", ratio, size.Width)
+	v.PageSizes = "(min-width: 40rem) min(calc(100vw - 9rem), " + fits + ", min(calc(100vw - 2rem), " + fits
 	// No caption yet (the metadata parsers are to come): its place in its
 	// album, so that a screen reader says which photo it is. Not the album's
 	// title: the page says that, as does a manifest, once.
