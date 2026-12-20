@@ -129,7 +129,7 @@ func aPhoto() (ifd0, exifIFD, gps []ent) {
 		asc(tagModel, "Model 7"),
 		shorts(tagOrientation, 6),
 		asc(tagArtist, "Ann Example"),
-		raw(tagCopyright, typASCII, 25, []byte("(c) Ann Example\x00(c) Ed\x00")),
+		raw(tagCopyright, typASCII, 23, []byte("(c) Ann Example\x00(c) Ed\x00")),
 		xpTag(tagXPTitle, "Le café"),
 		xpTag(tagXPComment, "A comment"),
 		xpTag(tagXPSubject, "A subject"),
@@ -301,7 +301,8 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		drop bool
 		want func(*Metadata)
 	}
-	noPlace := func(m *Metadata) { m.Place = nil }
+	// With no place, there is no time of a fix either.
+	noPlace := func(m *Metadata) { m.Place, m.GPSTime = nil, nil }
 	noTaken := func(m *Metadata) { m.Taken = nil }
 	noFix := func(m *Metadata) { m.Place, m.GPSTime = nil, nil }
 	cases := map[string]change{
@@ -310,8 +311,9 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"a model of UTF8 not UTF-8":        {0, raw(tagModel, typUTF8, 3, []byte("\xf8x\x00")), false, func(m *Metadata) { m.Model = "" }},
 		"an editor's copyright alone":      {0, raw(tagCopyright, typASCII, 6, []byte(" \x00Ed\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "Ed" }},
 		"a photographer's copyright alone": {0, asc(tagCopyright, "Ann"), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "" }},
-		"a copyright of UTF8":              {0, raw(tagCopyright, typUTF8, 9, []byte("Ann\x00S\xc3\xb8\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "Sø" }},
-		"a copyright of three parts":       {0, raw(tagCopyright, typASCII, 8, []byte("A\x00B\x00C\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "B" }},
+		"a copyright of UTF8":              {0, raw(tagCopyright, typUTF8, 8, []byte("Ann\x00S\xc3\xb8\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "Ann", "Sø" }},
+		"a copyright's editor not ended":   {0, raw(tagCopyright, typASCII, 16, []byte("(c) Ann\x00 Example")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "(c) Ann", "" }},
+		"a copyright of three parts":       {0, raw(tagCopyright, typASCII, 7, []byte("A\x00B\x00C\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "B" }},
 		"a copyright not UTF-8":            {0, raw(tagCopyright, typASCII, 6, []byte("A\x00\xf8\x00\x00\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "A", "" }},
 		"a copyright of BYTEs":             {0, raw(tagCopyright, typByte, 4, []byte("Ann\x00")), false, func(m *Metadata) { m.Copyright, m.CopyrightEditor = "", "" }},
 		"a description of spaces":          {0, asc(tagImageDescription, "    "), false, func(m *Metadata) { m.ImageDescription = "" }},
@@ -329,7 +331,10 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"a focal length of two":            {1, rats(tagFocalLength, 66, 10, 70, 10), false, func(m *Metadata) { m.FocalLength = Rational{} }},
 		"a focal length of a LONG":         {1, long(tagFocalLength, 66), false, func(m *Metadata) { m.FocalLength = Rational{} }},
 		"a 35mm length of two":             {1, shorts(tagFocalLength35mm, 26, 27), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
-		"an ISO of a LONG":                 {1, long(tagISO, 400), false, func(m *Metadata) { m.ISO = 0 }},
+		"an ISO of a LONG":                 {1, long(tagISO, 400), false, func(m *Metadata) {}},
+		"an ISO of a RATIONAL":             {1, rats(tagISO, 400, 1), false, func(m *Metadata) { m.ISO = 0 }},
+		"a 35mm length of a LONG":          {1, long(tagFocalLength35mm, 26), false, func(m *Metadata) {}},
+		"a 35mm length of an ASCII":        {1, asc(tagFocalLength35mm, "26"), false, func(m *Metadata) { m.FocalLength35mm = 0 }},
 		"an ISO of none":                   {1, raw(tagISO, typShort, 0, nil), false, func(m *Metadata) { m.ISO = 0 }},
 		"a bias of 0":                      {1, ent{tagExposureBias, typSRational, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 0), 1) }}, false, func(m *Metadata) { m.ExposureBias = SRational{0, 1} }},
 		"a bias over 0":                    {1, ent{tagExposureBias, typSRational, 1, func(o binary.AppendByteOrder) []byte { return o.AppendUint32(o.AppendUint32(nil, 1), 0) }}, false, func(m *Metadata) { m.ExposureBias = SRational{} }},
@@ -339,7 +344,8 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		}}, false, func(m *Metadata) { m.ExposureBias = SRational{} }},
 		"a flash not fired":       {1, shorts(tagFlash, 0x18), false, func(m *Metadata) { m.Flash = &Flash{} }},
 		"no flash function":       {1, shorts(tagFlash, 0x20), false, func(m *Metadata) { m.Flash = &Flash{NoFlash: true} }},
-		"a flash of a LONG":       {1, long(tagFlash, 1), false, func(m *Metadata) { m.Flash = nil }},
+		"a flash of a LONG":       {1, long(tagFlash, 1), false, func(m *Metadata) { m.Flash = &Flash{Fired: true} }},
+		"a flash of a RATIONAL":   {1, rats(tagFlash, 1, 1), false, func(m *Metadata) { m.Flash = nil }},
 		"an ISO of two":           {1, shorts(tagISO, 800, 400), false, func(m *Metadata) { m.ISO = 800 }},
 		"a comment in JIS":        {1, raw(tagUserComment, typUndefined, 12, []byte("JIS\x00\x00\x00\x00\x00abcd")), false, func(m *Metadata) { m.UserComment = "" }},
 		"a comment undefined":     {1, raw(tagUserComment, typUndefined, 12, []byte("\x00\x00\x00\x00\x00\x00\x00\x00abcd")), false, func(m *Metadata) { m.UserComment = "" }},
@@ -349,7 +355,7 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"no exif IFD": {0, long(tagExifIFD, 1<<30), false, func(m *Metadata) {
 			noExif(m)
 		}},
-		"an exif IFD of SHORT": {0, shorts(tagExifIFD, 8), false, func(m *Metadata) {
+		"an exif IFD of RATIONAL": {0, rats(tagExifIFD, 8, 1), false, func(m *Metadata) {
 			noExif(m)
 		}},
 
@@ -370,7 +376,12 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 		"a 60th minute":          {1, asc(tagDateTimeOriginal, "2024:06:21 18:60:00"), false, noTaken},
 		"a 60th second":          {1, asc(tagDateTimeOriginal, "2024:06:21 18:30:60"), false, noTaken},
 		"a time with a sign":     {1, asc(tagDateTimeOriginal, "2024:06:21 18:30:+5"), false, noTaken},
-		"two times":              {1, asc(tagDateTimeOriginal, "2024:06:21 18:30:05"), false, noTaken},
+		"a time twice":           {1, asc(tagDateTimeOriginal, "2024:06:21 18:30:06"), false, noTaken},
+		"a make twice, as BYTEs": {0, raw(tagMake, typByte, 6, []byte("Maker\x00")), false, func(m *Metadata) { m.Make = "" }},
+		"a make twice, longer":   {0, raw(tagMake, typASCII, 7, []byte("Maker\x00\x00")), false, func(m *Metadata) { m.Make = "" }},
+		"a time twice alike":     {1, asc(tagDateTimeOriginal, "2024:06:21 18:30:05"), false, func(m *Metadata) {}},
+		"a time of year 0":       {1, asc(tagDateTimeOriginal, "0000:01:01 00:00:00"), false, noTaken},
+		"a GPS date of year 0":   {2, asc(gpsDateStamp, "0000:01:01"), false, func(m *Metadata) { m.GPSTime = nil }},
 
 		"no offset": {1, ent{tag: tagOffsetTimeOriginal}, true, func(m *Metadata) {
 			m.Taken = &Time{At: time.Date(2024, 6, 21, 18, 30, 5, 250_000_000, time.UTC)}
@@ -400,40 +411,44 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 			m.Taken = &Time{At: time.Date(2024, 6, 21, 18, 30, 5, 700_000_000, time.FixedZone("", 2*3600)), Zoned: true}
 		}},
 
-		"a void fix":                         {2, asc(gpsStatus, "V"), false, noFix},
-		"a fix of another status":            {2, asc(gpsStatus, "X"), false, noFix},
-		"a fix of a status of BYTE":          {2, raw(gpsStatus, typByte, 2, []byte("A\x00")), false, noFix},
-		"no status":                          {2, ent{tag: gpsStatus}, true, func(m *Metadata) {}},
-		"no latitude's hemisphere":           {2, ent{tag: gpsLatitudeRef}, true, noPlace},
-		"a latitude east":                    {2, asc(gpsLatitudeRef, "E"), false, noPlace},
-		"a longitude north":                  {2, asc(gpsLongitudeRef, "N"), false, noPlace},
-		"a latitude of two":                  {2, rats(gpsLatitude, 35, 1, 10, 1), false, noPlace},
-		"a latitude over 0":                  {2, rats(gpsLatitude, 35, 1, 10, 0, 20, 1), false, noPlace},
-		"a latitude past a pole":             {2, rats(gpsLatitude, 90, 1, 0, 1, 1, 1), false, noPlace},
-		"a longitude past 180":               {2, rats(gpsLongitude, 180, 1, 1, 1, 0, 1), false, noPlace},
-		"minutes and seconds of 0/0":         {2, rats(gpsLatitude, 35, 1, 1050, 100, 0, 0), false, func(m *Metadata) { m.Place.Latitude = 35 + 10.5/60 }},
-		"seconds of 0/0":                     {2, rats(gpsLatitude, 35, 1, 10, 1, 0, 0), false, func(m *Metadata) { m.Place.Latitude = 35 + 10.0/60 }},
-		"degrees of decimals":                {2, rats(gpsLatitude, 351750, 10000, 0, 0, 0, 0), false, func(m *Metadata) { m.Place.Latitude = 35.175 }},
-		"degrees of 0/0":                     {2, rats(gpsLatitude, 0, 0, 10, 1, 20, 1), false, noPlace},
-		"seconds of 5/0":                     {2, rats(gpsLatitude, 35, 1, 10, 1, 5, 0), false, noPlace},
-		"60 minutes":                         {2, rats(gpsLatitude, 35, 1, 60, 1, 0, 1), false, noPlace},
-		"60 seconds":                         {2, rats(gpsLatitude, 35, 1, 10, 1, 60, 1), false, noPlace},
-		"no longitude":                       {2, ent{tag: gpsLongitude}, true, noPlace},
-		"a pole":                             {2, rats(gpsLatitude, 90, 1, 0, 1, 0, 1), false, func(m *Metadata) { m.Place.Latitude = 90 }},
-		"no altitude's reference":            {2, ent{tag: gpsAltitudeRef}, true, func(m *Metadata) {}},
-		"below sea level":                    {2, raw(gpsAltitudeRef, typByte, 1, []byte{1}), false, func(m *Metadata) { m.Place.Altitude = ptr(-15.05) }},
-		"an altitude's reference of 2":       {2, raw(gpsAltitudeRef, typByte, 1, []byte{2}), false, func(m *Metadata) { m.Place.Altitude = nil }},
-		"an altitude's reference of a SHORT": {2, shorts(gpsAltitudeRef, 0), false, func(m *Metadata) { m.Place.Altitude = nil }},
-		"an altitude's reference twice":      {2, raw(gpsAltitudeRef, typByte, 1, []byte{1}), false, func(m *Metadata) { m.Place.Altitude = nil }},
-		"an altitude over 0":                 {2, rats(gpsAltitude, 1505, 0), false, func(m *Metadata) { m.Place.Altitude = nil }},
-		"a direction of 360":                 {2, rats(gpsImgDirection, 360, 1), false, func(m *Metadata) { m.Place.Direction.Degrees = 0 }},
-		"a direction past 360":               {2, rats(gpsImgDirection, 361, 1), false, func(m *Metadata) { m.Place.Direction = nil }},
-		"a direction of no reference":        {2, ent{tag: gpsImgDirectionRef}, true, func(m *Metadata) { m.Place.Direction.Magnetic = false }},
-		"a direction's reference twice":      {2, asc(gpsImgDirectionRef, "M"), false, func(m *Metadata) { m.Place.Direction = nil }},
-		"a direction's reference of BYTE":    {2, raw(gpsImgDirectionRef, typByte, 2, []byte("M\x00")), false, func(m *Metadata) { m.Place.Direction = nil }},
-		"a direction true":                   {2, asc(gpsImgDirectionRef, "T"), false, func(m *Metadata) { m.Place.Direction.Magnetic = false }},
-		"a direction of another reference":   {2, asc(gpsImgDirectionRef, "X"), false, func(m *Metadata) { m.Place.Direction = nil }},
-		"no accuracy":                        {2, ent{tag: gpsHPositioningErr}, true, func(m *Metadata) { m.Place.Accuracy = nil }},
+		"a void fix":                          {2, asc(gpsStatus, "V"), false, noFix},
+		"a fix of another status":             {2, asc(gpsStatus, "X"), false, noFix},
+		"a fix of a status of BYTE":           {2, raw(gpsStatus, typByte, 2, []byte("A\x00")), false, noFix},
+		"no status":                           {2, ent{tag: gpsStatus}, true, func(m *Metadata) {}},
+		"no latitude's hemisphere":            {2, ent{tag: gpsLatitudeRef}, true, noPlace},
+		"a latitude east":                     {2, asc(gpsLatitudeRef, "E"), false, noPlace},
+		"a longitude north":                   {2, asc(gpsLongitudeRef, "N"), false, noPlace},
+		"a latitude of two":                   {2, rats(gpsLatitude, 35, 1, 10, 1), false, noPlace},
+		"a latitude over 0":                   {2, rats(gpsLatitude, 35, 1, 10, 0, 20, 1), false, noPlace},
+		"a latitude past a pole":              {2, rats(gpsLatitude, 90, 1, 0, 1, 1, 1), false, noPlace},
+		"a longitude past 180":                {2, rats(gpsLongitude, 180, 1, 1, 1, 0, 1), false, noPlace},
+		"minutes and seconds of 0/0":          {2, rats(gpsLatitude, 35, 1, 1050, 100, 0, 0), false, func(m *Metadata) { m.Place.Latitude = 35 + 10.5/60 }},
+		"seconds of 0/0":                      {2, rats(gpsLatitude, 35, 1, 10, 1, 0, 0), false, func(m *Metadata) { m.Place.Latitude = 35 + 10.0/60 }},
+		"degrees of decimals":                 {2, rats(gpsLatitude, 351750, 10000, 0, 0, 0, 0), false, func(m *Metadata) { m.Place.Latitude = 35.175 }},
+		"degrees of 0/0":                      {2, rats(gpsLatitude, 0, 0, 10, 1, 20, 1), false, noPlace},
+		"seconds of 5/0":                      {2, rats(gpsLatitude, 35, 1, 10, 1, 5, 0), false, noPlace},
+		"60 minutes":                          {2, rats(gpsLatitude, 35, 1, 60, 1, 0, 1), false, noPlace},
+		"60 seconds":                          {2, rats(gpsLatitude, 35, 1, 10, 1, 60, 1), false, noPlace},
+		"no longitude":                        {2, ent{tag: gpsLongitude}, true, noPlace},
+		"a pole":                              {2, rats(gpsLatitude, 90, 1, 0, 1, 0, 1), false, func(m *Metadata) { m.Place.Latitude = 90 }},
+		"no altitude's reference":             {2, ent{tag: gpsAltitudeRef}, true, func(m *Metadata) {}},
+		"below sea level":                     {2, raw(gpsAltitudeRef, typByte, 1, []byte{1}), false, func(m *Metadata) { m.Place.Altitude = ptr(-15.05) }},
+		"an altitude's reference of 2":        {2, raw(gpsAltitudeRef, typByte, 1, []byte{2}), false, func(m *Metadata) {}},
+		"an altitude's reference of 3":        {2, raw(gpsAltitudeRef, typByte, 1, []byte{3}), false, func(m *Metadata) { m.Place.Altitude = ptr(-15.05) }},
+		"an altitude's reference of 4":        {2, raw(gpsAltitudeRef, typByte, 1, []byte{4}), false, func(m *Metadata) { m.Place.Altitude = nil }},
+		"an altitude's reference of a SHORT":  {2, shorts(gpsAltitudeRef, 1), false, func(m *Metadata) { m.Place.Altitude = ptr(-15.05) }},
+		"an altitude's reference of an ASCII": {2, asc(gpsAltitudeRef, "1"), false, func(m *Metadata) { m.Place.Altitude = nil }},
+		"an altitude's reference twice":       {2, raw(gpsAltitudeRef, typByte, 1, []byte{1}), false, func(m *Metadata) { m.Place.Altitude = nil }},
+		"an altitude over 0":                  {2, rats(gpsAltitude, 1505, 0), false, func(m *Metadata) { m.Place.Altitude = nil }},
+		"a direction of 360":                  {2, rats(gpsImgDirection, 360, 1), false, func(m *Metadata) { m.Place.Direction.Degrees = 0 }},
+		"a direction past 360":                {2, rats(gpsImgDirection, 361, 1), false, func(m *Metadata) { m.Place.Direction = nil }},
+		"a direction of no reference":         {2, ent{tag: gpsImgDirectionRef}, true, func(m *Metadata) { m.Place.Direction.Magnetic = false }},
+		"a direction's reference twice":       {2, asc(gpsImgDirectionRef, "T"), false, func(m *Metadata) { m.Place.Direction = nil }},
+		"a direction's reference twice alike": {2, asc(gpsImgDirectionRef, "M"), false, func(m *Metadata) {}},
+		"a direction's reference of BYTE":     {2, raw(gpsImgDirectionRef, typByte, 2, []byte("M\x00")), false, func(m *Metadata) { m.Place.Direction = nil }},
+		"a direction true":                    {2, asc(gpsImgDirectionRef, "T"), false, func(m *Metadata) { m.Place.Direction.Magnetic = false }},
+		"a direction of another reference":    {2, asc(gpsImgDirectionRef, "X"), false, func(m *Metadata) { m.Place.Direction = nil }},
+		"no accuracy":                         {2, ent{tag: gpsHPositioningErr}, true, func(m *Metadata) { m.Place.Accuracy = nil }},
 
 		"a GPS date of zeros":   {2, asc(gpsDateStamp, "0000:00:00"), false, func(m *Metadata) { m.GPSTime = nil }},
 		"a GPS time of two":     {2, rats(gpsTimeStamp, 16, 1, 30, 1), false, func(m *Metadata) { m.GPSTime = nil }},
@@ -456,7 +471,7 @@ func TestReadLeavesOutWhatIsNotAsTheFormatSays(t *testing.T) {
 				es = append(es[:i:i], es[i+1:]...)
 			case c.drop:
 				t.Fatalf("%s: no tag %#x to drop", name, c.e.tag)
-			case name == "two times" || strings.HasSuffix(name, "twice"):
+			case strings.Contains(name, "twice"):
 				es = append(es, c.e) // a second of the tag
 			case i < len(es):
 				es[i] = c.e
@@ -502,14 +517,21 @@ func TestAnIFDIsReadOnce(t *testing.T) {
 		// IFD0, at 8 if there is no Exif IFD, pointed at by the GPS pointer,
 		// is not read again as the GPS IFD.
 		got, err = Read(file(o, []ent{long(tagGPSIFD, 8), asc(gpsLatitudeRef, "N")}, nil, nil))
-		if err != nil || got.Place != nil {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Place != nil {
 			t.Fatalf("%v: %s, %v", o, show(got.Place), err)
 		}
 		// Pointed at by the GPS pointer alone, the IFD above is a place: its
 		// pointer, made the GPS pointer.
 		b := file(o, nil, append(exifIFD, gps...), nil)
 		b = []byte(strings.Replace(string(b), string(o.AppendUint16(nil, tagExifIFD)), string(o.AppendUint16(nil, tagGPSIFD)), 1))
-		if got, err = Read(b); err != nil || got.Place == nil || got.ISO != 0 {
+		got, err = Read(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Place == nil || got.ISO != 0 {
 			t.Errorf("%v: as the GPS IFD alone, place %s, ISO %d, %v", o, show(got.Place), got.ISO, err)
 		}
 	}
@@ -532,7 +554,10 @@ func TestNoFixAtZero(t *testing.T) {
 				asc(gpsLatitudeRef, "N"), rats(gpsLatitude, c.lat...),
 				asc(gpsLongitudeRef, "E"), rats(gpsLongitude, c.lon...),
 			}))
-			if err != nil || (m.Place != nil) != c.want {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (m.Place != nil) != c.want {
 				t.Errorf("%v, %s: place %s, %v", o, name, show(m.Place), err)
 			}
 		}
@@ -570,7 +595,10 @@ func TestUserCommentInUnicode(t *testing.T) {
 		} {
 			b := file(o, nil, []ent{raw(tagUserComment, typUndefined, uint32(len(c.b)), c.b)}, nil)
 			m, err := Read(b)
-			if err != nil || m.UserComment != c.want {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.UserComment != c.want {
 				t.Errorf("%v, %s: %q, %v; want %q", o, name, m.UserComment, err, c.want)
 			}
 		}
@@ -578,21 +606,27 @@ func TestUserCommentInUnicode(t *testing.T) {
 }
 
 // Past 65535, which EXIF 2.3 has PhotographicSensitivity be for any speed
-// past it, the speed is ISOSpeed's.
+// from it on, the speed is ISOSpeed's, with no SensitivityType given; or
+// none, 65535 being a floor, not a speed -- unless ISOSpeed says it is.
 func TestISOPast65535(t *testing.T) {
 	for _, o := range orders {
 		for name, c := range map[string]struct {
 			es   []ent
 			want int
 		}{
-			"ISOSpeed's":           {[]ent{shorts(tagISO, 65535), long(tagISOSpeed, 102400)}, 102400},
-			"no ISOSpeed":          {[]ent{shorts(tagISO, 65535)}, 65535},
-			"an ISOSpeed below it": {[]ent{shorts(tagISO, 65535), long(tagISOSpeed, 400)}, 65535},
-			"an ISOSpeed unasked":  {[]ent{shorts(tagISO, 6400), long(tagISOSpeed, 102400)}, 6400},
-			"an ISOSpeed of SHORT": {[]ent{shorts(tagISO, 65535), shorts(tagISOSpeed, 1)}, 65535},
+			"ISOSpeed's":              {[]ent{shorts(tagISO, 65535), long(tagISOSpeed, 102400)}, 102400},
+			"no ISOSpeed":             {[]ent{shorts(tagISO, 65535)}, 0},
+			"an ISOSpeed below it":    {[]ent{shorts(tagISO, 65535), long(tagISOSpeed, 400)}, 0},
+			"an ISOSpeed of 65535":    {[]ent{shorts(tagISO, 65535), long(tagISOSpeed, 65535)}, 65535},
+			"an ISOSpeed unasked":     {[]ent{shorts(tagISO, 6400), long(tagISOSpeed, 102400)}, 6400},
+			"an ISOSpeed of SHORT":    {[]ent{shorts(tagISO, 65535), shorts(tagISOSpeed, 1)}, 0},
+			"an ISOSpeed of RATIONAL": {[]ent{shorts(tagISO, 65535), rats(tagISOSpeed, 102400, 1)}, 0},
 		} {
 			m, err := Read(file(o, nil, c.es, nil))
-			if err != nil || m.ISO != c.want {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.ISO != c.want {
 				t.Errorf("%v, %s: %d, %v; want %d", o, name, m.ISO, err, c.want)
 			}
 		}
@@ -610,7 +644,10 @@ func TestBlocks(t *testing.T) {
 			raw(tagIPTC, typLong, uint32(len(iptc)/4), iptc),
 		}, nil, nil)
 		m, err := Read(b)
-		if err != nil || string(m.XMP) != string(xmp) || string(m.IPTC) != string(iptc) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(m.XMP) != string(xmp) || string(m.IPTC) != string(iptc) {
 			t.Fatalf("%v: %q, %q, %v", o, m.XMP, m.IPTC, err)
 		}
 		// Of the other types of bytes, as writers use.
@@ -620,7 +657,10 @@ func TestBlocks(t *testing.T) {
 				raw(tagXMP, typs[0], uint32(len(xmp4)/typeSize[typs[0]]), xmp4),
 				raw(tagIPTC, typs[1], uint32(len(iptc)), iptc),
 			}, nil, nil))
-			if err != nil || string(m.XMP) != string(xmp4) || string(m.IPTC) != string(iptc) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(m.XMP) != string(xmp4) || string(m.IPTC) != string(iptc) {
 				t.Errorf("%v, types %v: %q, %q, %v", o, typs, m.XMP, m.IPTC, err)
 			}
 		}
@@ -635,7 +675,10 @@ func TestBlocks(t *testing.T) {
 			"IPTC of SHORTs": shorts(tagIPTC, 0x1c02, 5),
 		} {
 			m, err := Read(file(o, []ent{e}, nil, nil))
-			if err != nil || m.XMP != nil || m.IPTC != nil {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.XMP != nil || m.IPTC != nil {
 				t.Errorf("%v, %s: %q, %q, %v", o, name, m.XMP, m.IPTC, err)
 			}
 		}
@@ -673,21 +716,60 @@ func TestReadIFDsCutShort(t *testing.T) {
 		// Model's entry, Make's is whole.
 		b := file(o, []ent{asc(tagMake, "Mak"), asc(tagModel, "Mod")}, nil, nil)
 		ifd0 := len(b) - (2 + 2*12 + 4)
-		m, err := Read(b[:ifd0+2+12+6])
-		if err != nil || m.Make != "Mak" || m.Model != "" {
+		m, err := Read(b[: ifd0+2+12+6 : ifd0+2+12+6])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Make != "Mak" || m.Model != "" {
 			t.Errorf("%v: IFD0 cut short: %q, %q, %v", o, m.Make, m.Model, err)
 		}
 		// An Exif IFD, at 8, counted one entry more than it has: what
 		// follows it is read as its last, which is no tag read here.
 		b = file(o, nil, []ent{shorts(tagISO, 400), asc(tagLensModel, "Lens 2")}, nil)
 		put(o, b[8:], 3)
-		if m, err = Read(b); err != nil || m.ISO != 400 || m.LensModel != "Lens 2" {
+		m, err = Read(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.ISO != 400 || m.LensModel != "Lens 2" {
 			t.Errorf("%v: Exif IFD miscounted: %d, %q, %v", o, m.ISO, m.LensModel, err)
 		}
 		// Counted past the end of the bytes.
 		put(o, b[8:], 0xffff)
-		if m, err = Read(b); err != nil || m.ISO != 400 || m.LensModel != "Lens 2" {
+		m, err = Read(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.ISO != 400 || m.LensModel != "Lens 2" {
 			t.Errorf("%v: Exif IFD counted past the end: %d, %q, %v", o, m.ISO, m.LensModel, err)
+		}
+	}
+}
+
+// A pointer to an IFD, or a count, of any unsigned type is read: TIFF has
+// a reader take BYTE, SHORT and LONG alike.
+func TestUnsignedOfAnyType(t *testing.T) {
+	for _, o := range orders {
+		b := file(o, nil, []ent{shorts(tagISO, 400), raw(tagFocalLength35mm, typByte, 1, []byte{26})}, nil)
+		// The Exif pointer, made a SHORT: its type and value both, the value
+		// in the first two of its four bytes.
+		ptr := strings.Index(string(b), string(o.AppendUint16(o.AppendUint16(nil, tagExifIFD), typLong)))
+		if ptr < 0 {
+			t.Fatal("no Exif pointer")
+		}
+		for _, typ := range []uint16{typShort, typIFD} {
+			c := append([]byte{}, b...)
+			copy(c[ptr+2:], o.AppendUint16(nil, typ))
+			if typ == typShort {
+				copy(c[ptr+8:], o.AppendUint16(o.AppendUint16(nil, 8), 0))
+			}
+			m, err := Read(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.ISO != 400 || m.FocalLength35mm != 26 {
+				t.Errorf("%v, a pointer of type %d: ISO %d, 35 mm %d; want 400, 26", o, typ, m.ISO, m.FocalLength35mm)
+			}
 		}
 	}
 }
@@ -704,17 +786,25 @@ func TestISOBySensitivityType(t *testing.T) {
 			"REI":                 {[]ent{shorts(tagSensitivityType, 2), sos, rei, speed}, 200000},
 			"ISO speed":           {[]ent{shorts(tagSensitivityType, 3), sos, rei, speed}, 300000},
 			"SOS and REI":         {[]ent{shorts(tagSensitivityType, 4), sos, rei, speed}, 100000},
-			"SOS and REI, no SOS": {[]ent{shorts(tagSensitivityType, 4), rei, speed}, 200000},
-			"SOS and ISO speed":   {[]ent{shorts(tagSensitivityType, 5), rei, speed}, 300000},
+			"SOS and REI, no SOS": {[]ent{shorts(tagSensitivityType, 4), rei, speed}, 0},
+			"SOS and ISO speed":   {[]ent{shorts(tagSensitivityType, 5), sos, rei, speed}, 100000},
+			"SOS and ISO, no SOS": {[]ent{shorts(tagSensitivityType, 5), rei, speed}, 0},
 			"REI and ISO speed":   {[]ent{shorts(tagSensitivityType, 6), sos, rei, speed}, 200000},
-			"all three":           {[]ent{shorts(tagSensitivityType, 7), speed}, 300000},
-			"unknown":             {[]ent{shorts(tagSensitivityType, 0), sos, rei, speed}, 65535},
-			"REI, not given":      {[]ent{shorts(tagSensitivityType, 2), sos, speed}, 65535},
-			"a type of 8":         {[]ent{shorts(tagSensitivityType, 8), sos, rei, speed}, 65535},
-			"a type of a LONG":    {[]ent{long(tagSensitivityType, 2), sos, rei, speed}, 65535},
+			"all three":           {[]ent{shorts(tagSensitivityType, 7), sos, rei, speed}, 100000},
+			"all three, but SOS":  {[]ent{shorts(tagSensitivityType, 7), rei, speed}, 0},
+			"no type":             {[]ent{sos, rei, speed}, 300000},
+			"unknown":             {[]ent{shorts(tagSensitivityType, 0), sos, rei, speed}, 0},
+			"REI, not given":      {[]ent{shorts(tagSensitivityType, 2), sos, speed}, 0},
+			"a type of 8":         {[]ent{shorts(tagSensitivityType, 8), sos, rei, speed}, 0},
+			"a type of a LONG":    {[]ent{long(tagSensitivityType, 2), sos, rei, speed}, 200000},
+			"a type of RATIONAL":  {[]ent{rats(tagSensitivityType, 2, 1), sos, rei, speed}, 0},
+			"a type twice":        {[]ent{shorts(tagSensitivityType, 2), shorts(tagSensitivityType, 1), sos, rei, speed}, 0},
 		} {
 			m, err := Read(file(o, nil, append([]ent{shorts(tagISO, 65535)}, c.es...), nil))
-			if err != nil || m.ISO != c.want {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.ISO != c.want {
 				t.Errorf("%v, %s: %d, %v; want %d", o, name, m.ISO, err, c.want)
 			}
 		}

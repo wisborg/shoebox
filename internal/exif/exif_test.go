@@ -53,7 +53,7 @@ func TestOrientationRefuses(t *testing.T) {
 		"no byte order":        append([]byte("XX"), good[2:]...),
 		"no 42":                append(append([]byte{}, good[:2]...), append([]byte{43, 0}, good[4:]...)...),
 		"IFD past the end":     func() []byte { b := append([]byte{}, good...); b[4] = 200; return b }(),
-		"entries past the end": good[:len(good)-10],
+		"entries past the end": good[:len(good)-10], // so none is read
 		"a LONG":               build(binary.LittleEndian, [4]uint32{tagOrientation, 4, 1, 6}),
 		"two of them":          build(binary.LittleEndian, [4]uint32{tagOrientation, 3, 2, 6}),
 		"nine":                 build(binary.LittleEndian, [4]uint32{tagOrientation, 3, 1, 9}),
@@ -84,6 +84,29 @@ func TestTwoOrientationsAreRefused(t *testing.T) {
 		tiff := build(binary.BigEndian, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{tagOrientation, 3, 1, second})
 		if got, err := Orientation(tiff); err == nil {
 			t.Errorf("orientations 6 and %d: %d", second, got)
+		}
+	}
+}
+
+// An IFD0 cut short or miscounted has its orientation read of the entries
+// within the bytes, as Read reads the rest.
+func TestOrientationOfIFDCutShort(t *testing.T) {
+	for _, order := range []binary.AppendByteOrder{binary.LittleEndian, binary.BigEndian} {
+		tiff := build(order, [4]uint32{tagOrientation, 3, 1, 6}, [4]uint32{0x010f, 2, 3, 0})
+		if order == binary.LittleEndian {
+			binary.LittleEndian.PutUint16(tiff[8:], 3)
+		} else {
+			binary.BigEndian.PutUint16(tiff[8:], 3)
+		}
+		if got, err := Orientation(tiff); err != nil || got != 6 {
+			t.Errorf("%v, miscounted: %d, %v", order, got, err)
+		}
+		// Cut into the second entry, five bytes in, and ten: either way the
+		// first is whole and the second not read.
+		for _, into := range []int{5, 10} {
+			if got, err := Orientation(tiff[: 8+2+12+into : 8+2+12+into]); err != nil || got != 6 {
+				t.Errorf("%v, cut short %d bytes into the second entry: %d, %v", order, into, got, err)
+			}
 		}
 	}
 }

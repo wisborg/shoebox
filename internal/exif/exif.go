@@ -1,10 +1,11 @@
 // Package exif reads what Shoebox needs of a photo's EXIF: the
 // orientation its pixels are to be turned to (Orientation), and what it
 // says of the photo's description, camera, time and place (Read). EXIF is
-// a TIFF structure; what is read here is bounded by the bytes given, and
-// anything that is not as the format says is refused, never guessed at --
-// the orientation whole, since a photo shown wrong is worse than one shown
-// as stored, and Read's fields each on its own.
+// a TIFF structure; what is read here is bounded by the bytes given. What
+// a writer plainly meant is taken, as from a structure cut short or
+// miscounted; what is not plain is not guessed at, but refused -- the
+// orientation whole, since a photo shown wrong is worse than one shown as
+// stored, and Read's fields each on its own (Metadata).
 package exif
 
 import (
@@ -23,11 +24,11 @@ const tagOrientation = 0x0112
 // Orientation returns the Orientation tag of IFD0 of tiff, a TIFF
 // structure as EXIF holds one: 1 to 8, as TIFF 6.0 numbers them.
 func Orientation(tiff []byte) (int, error) {
-	order, ifd, err := header(tiff)
+	order, off, err := header(tiff)
 	if err != nil {
 		return 0, err
 	}
-	n, err := entries(tiff, order, ifd)
+	n, err := entries(tiff, order, off)
 	if err != nil {
 		return 0, err
 	}
@@ -36,18 +37,18 @@ func Orientation(tiff []byte) (int, error) {
 	// guessed at.
 	found := 0
 	for i := range n {
-		entry := tiff[ifd+2+i*12:][:12]
-		if order.Uint16(entry) != tagOrientation {
+		raw := tiff[off+2+i*12:][:12]
+		if order.Uint16(raw) != tagOrientation {
 			continue
 		}
 		if found != 0 {
 			return 0, errors.New("exif: two orientations")
 		}
 		// SHORT (3), one of them, held in the entry itself.
-		if typ, count := order.Uint16(entry[2:]), order.Uint32(entry[4:]); typ != 3 || count != 1 {
+		if typ, count := order.Uint16(raw[2:]), order.Uint32(raw[4:]); typ != 3 || count != 1 {
 			return 0, fmt.Errorf("exif: an orientation of type %d and count %d, not one SHORT", typ, count)
 		}
-		v := int(order.Uint16(entry[8:]))
+		v := int(order.Uint16(raw[8:]))
 		if v < 1 || v > 8 {
 			return 0, fmt.Errorf("exif: orientation %d, not 1 to 8", v)
 		}
@@ -79,15 +80,12 @@ func header(tiff []byte) (binary.ByteOrder, uint64, error) {
 	return order, uint64(order.Uint32(tiff[4:])), nil
 }
 
-// entries is the number of entries of the IFD at off, all of which are
-// within the bytes.
+// entries is the number of entries of the IFD at off that are within the
+// bytes: all it says it has, or, of one cut short or miscounted, those
+// that fit. An IFD not within the bytes at all is an error.
 func entries(tiff []byte, order binary.ByteOrder, off uint64) (uint64, error) {
 	if off < 8 || off+2 > uint64(len(tiff)) {
 		return 0, fmt.Errorf("exif: an IFD at %d, outside the %d bytes", off, len(tiff))
 	}
-	n := uint64(order.Uint16(tiff[off:]))
-	if off+2+n*12 > uint64(len(tiff)) {
-		return 0, fmt.Errorf("exif: an IFD's %d entries run past the %d bytes", n, len(tiff))
-	}
-	return n, nil
+	return min(uint64(order.Uint16(tiff[off:])), (uint64(len(tiff))-off-2)/12), nil
 }
