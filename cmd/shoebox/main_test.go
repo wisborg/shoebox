@@ -298,6 +298,8 @@ func TestExit(t *testing.T) {
 		{nil, 0, ""},
 		{flag.ErrHelp, 0, ""},
 		{errUsage, 2, usage},
+		// What is wrong, said before the usage.
+		{usageError{`album takes an album, not 2: "a" "b"`}, 2, "shoebox: album takes an album, not 2: \"a\" \"b\"\n" + usage},
 		{errFlags, 2, ""},
 		// A file's name in an error is printed as the progress prints it.
 		{fmt.Errorf("x\x1b]0;owned\x07\r\u202e.jpg: %w", context.Canceled), 1, "shoebox: \"x\\x1b]0;owned\\a\\r\\u202e.jpg: context canceled\"\n"},
@@ -561,5 +563,103 @@ func TestServeOnLoopbackAlone(t *testing.T) {
 	err = run(ctx, []string{"serve", "-data", filepath.Join(t.TempDir(), "none"), "-addr", "127.0.0.1:0"}, &out, &errs)
 	if err == nil || !strings.Contains(err.Error(), "no Shoebox in") {
 		t.Errorf("no data: %v", err)
+	}
+}
+
+// Options go before, after or among a command's arguments, by the flag
+// package's rules: one that takes a value takes the next argument, unless
+// written -name=value; "-" alone is an argument; "--" ends the options.
+func TestParseOptionsAnywhere(t *testing.T) {
+	for _, c := range []struct {
+		args    []string
+		rest    []string
+		title   string
+		publish bool
+	}{
+		{[]string{"id", "-publish"}, []string{"id"}, "", true},
+		{[]string{"-publish", "id"}, []string{"id"}, "", true},
+		{[]string{"-title", "T", "id"}, []string{"id"}, "T", false},
+		{[]string{"id", "-title", "T", "-publish"}, []string{"id"}, "T", true},
+		{[]string{"id", "--title", "T"}, []string{"id"}, "T", false},
+		{[]string{"id", "-title=T"}, []string{"id"}, "T", false},
+		{[]string{"-title", "-publish", "id"}, []string{"id"}, "-publish", false},
+		{[]string{"-title", "id", "x"}, []string{"x"}, "id", false},
+		{[]string{"id", "-publish=false"}, []string{"id"}, "", false},
+		{[]string{"-publish", "--", "-title", "id"}, []string{"-title", "id"}, "", true},
+		{[]string{"-", "-publish"}, []string{"-"}, "", true},
+		{[]string{"a", "-publish", "b"}, []string{"a", "b"}, "", true},
+	} {
+		fs := flag.NewFlagSet("shoebox album", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		title := fs.String("title", "", "")
+		publish := fs.Bool("publish", false, "")
+		rest, err := parse(fs, c.args, len(c.rest), "an album")
+		if err != nil || !slices.Equal(rest, c.rest) || *title != c.title || *publish != c.publish {
+			t.Errorf("%q: %q, %q, %v, %v; want %q, %q, %v", c.args, rest, *title, *publish, err, c.rest, c.title, c.publish)
+		}
+	}
+	for _, c := range []struct {
+		args []string
+		want error
+	}{
+		{[]string{"id", "-title"}, errFlags}, // a value missing
+		{[]string{"id", "-nope"}, errFlags},
+		{[]string{"id", "-h"}, flag.ErrHelp},
+	} {
+		fs := flag.NewFlagSet("shoebox album", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		fs.String("title", "", "")
+		if _, err := parse(fs, c.args, 1, "an album"); !errors.Is(err, c.want) {
+			t.Errorf("%q: %v, want %v", c.args, err, c.want)
+		}
+	}
+}
+
+// A command line not as usage says is said to be, and why, before the
+// usage: what was typed quoted, in ASCII.
+func TestUsageSaysWhy(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		why  string
+	}{
+		{nil, "no command"},
+		{[]string{"nope\u202e"}, `no command "nope\u202e"`},
+		{[]string{"import"}, "import needs a folder"},
+		{[]string{"import", "a", "b"}, `import takes a folder, not 2: "a" "b"`},
+		{[]string{"album", "a", "-publish", "b"}, `album takes an album, not 2: "a" "b"`},
+		{[]string{"albums", "x\x1b"}, `albums takes no arguments: "x\x1b"`},
+		{[]string{"serve", "x"}, `serve takes no arguments: "x"`},
+		{[]string{"serve", "Cafe\u0301"}, `serve takes no arguments: "Cafe\u0301"`}, // a mark, not left to sit on the quote
+	} {
+		_, _, err := shoebox(t, c.args...)
+		var b bytes.Buffer
+		if status := exit(&b, err); status != 2 || b.String() != "shoebox: "+c.why+"\n"+usage {
+			t.Errorf("%q: %d, %q; want %q", c.args, status, b.String(), c.why)
+		}
+	}
+}
+
+// The album command takes its options after the album too, as it was
+// first tried by hand: "album <id> -publish".
+func TestAlbumOptionsAfter(t *testing.T) {
+	data := t.TempDir()
+	folder := filepath.Join(t.TempDir(), "Trip")
+	os.Mkdir(folder, 0o700)
+	writePhoto(t, filepath.Join(folder, "p.jpg"))
+	if _, _, err := shoebox(t, "import", folder, "-data", data); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := shoebox(t, "albums", "-data", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	id := strings.Fields(lines[len(lines)-1])[0]
+	if _, _, err := shoebox(t, "album", id, "-title", "Summer", "-publish", "-data", data); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = shoebox(t, "albums", "-data", data)
+	if err != nil || !strings.Contains(out, "published") || strings.Contains(out, "unpublished") || !strings.Contains(out, "Summer") {
+		t.Errorf("%q, %v", out, err)
 	}
 }

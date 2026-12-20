@@ -51,8 +51,9 @@ const usage = `usage:
   shoebox serve  [-data dir] [-addr 127.0.0.1:8080]
                                          serve the published albums, on this machine alone
 
-The data directory (-data, ./data by default) holds the database and every
-photo's files.
+Options go before or after the folder or album; -- ends them. The data
+directory (-data, ./data by default) holds the database and every photo's
+files.
 `
 
 func main() {
@@ -133,6 +134,12 @@ func exit(stderr io.Writer, err error) int {
 	case err == nil, errors.Is(err, flag.ErrHelp):
 		return 0
 	case errors.Is(err, errUsage):
+		var u usageError
+		if errors.As(err, &u) {
+			// Its reason quotes what was typed, all of it ASCII
+			// (strconv.QuoteToASCII): shown as it is.
+			fmt.Fprintln(stderr, "shoebox: "+u.reason)
+		}
 		fmt.Fprint(stderr, usage)
 		return 2
 	case errors.Is(err, errFlags):
@@ -183,6 +190,23 @@ func joined(err error) []string {
 // errUsage is a command line that is not one of usage's.
 var errUsage = errors.New("usage")
 
+// usageError is a command line that is not one of usage's, and what is
+// wrong with it (errUsage).
+type usageError struct{ reason string }
+
+func (e usageError) Error() string        { return "usage: " + e.reason }
+func (e usageError) Is(target error) bool { return target == errUsage }
+
+// typed is args as a reason quotes them: each in double quotes, all of it
+// ASCII, so that nothing typed acts on the terminal or hides there.
+func typed(args []string) string {
+	q := make([]string, len(args))
+	for i, a := range args {
+		q[i] = strconv.QuoteToASCII(a)
+	}
+	return strings.Join(q, " ")
+}
+
 // errFlags is a command line whose flags are not its command's: the flag
 // package has said so already, and shown the usage.
 var errFlags = errors.New("flags")
@@ -190,7 +214,7 @@ var errFlags = errors.New("flags")
 // run runs the command line args.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errUsage
+		return usageError{"no command"}
 	}
 	cmd, args := args[0], args[1:]
 	fs := flag.NewFlagSet("shoebox "+cmd, flag.ContinueOnError)
@@ -199,18 +223,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	data := fs.String("data", "data", "the data `directory`")
 	switch cmd {
 	case "import":
-		if err := parse(fs, args, 1); err != nil {
+		rest, err := parse(fs, args, 1, "a folder")
+		if err != nil {
 			return err
 		}
-		return runImport(ctx, *data, fs.Arg(0), stdout, stderr)
+		return runImport(ctx, *data, rest[0], stdout, stderr)
 	case "serve":
 		addr := fs.String("addr", "127.0.0.1:8080", "the `address` to serve on: a loopback one")
-		if err := parse(fs, args, 0); err != nil {
+		if _, err := parse(fs, args, 0, ""); err != nil {
 			return err
 		}
 		return runServe(ctx, *data, *addr, stdout, stderr)
 	case "albums":
-		if err := parse(fs, args, 0); err != nil {
+		if _, err := parse(fs, args, 0, ""); err != nil {
 			return err
 		}
 		return runAlbums(ctx, *data, stdout)
@@ -218,7 +243,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		title := fs.String("title", "", "give the album this `title`")
 		publish := fs.Bool("publish", false, "publish the album: shown to anyone")
 		unpublish := fs.Bool("unpublish", false, "unpublish the album: shown to no one")
-		if err := parse(fs, args, 1); err != nil {
+		rest, err := parse(fs, args, 1, "an album")
+		if err != nil {
 			return err
 		}
 		if *publish && *unpublish {
@@ -226,26 +252,64 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		titled := false
 		fs.Visit(func(f *flag.Flag) { titled = titled || f.Name == "title" })
-		return runAlbum(ctx, *data, fs.Arg(0), titled, *title, *publish, *unpublish, stdout)
+		return runAlbum(ctx, *data, rest[0], titled, *title, *publish, *unpublish, stdout)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil
 	}
-	fmt.Fprintf(stderr, "shoebox: no command %q\n", cmd)
-	return errUsage
+	return usageError{"no command " + typed([]string{cmd})}
 }
 
-// parse parses args into fs, which must leave n arguments.
-func parse(fs *flag.FlagSet, args []string, n int) error {
-	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return err
+// parse parses args into fs, its options before, after or among the
+// command's arguments, and returns the arguments, which must be n: what
+// names the one there is (a folder, an album). Go's flag package stops at
+// the first argument, so that "album <id> -publish" would be two albums;
+// so options and arguments are told apart here first, in one pass, by the
+// flag package's own rules -- an option that takes a value takes the next
+// argument, unless it is written -name=value; "-" alone is an argument;
+// "--" ends the options -- and the flag package parses the options alone,
+// so that it still says what is wrong with one.
+func parse(fs *flag.FlagSet, args []string, n int, what string) ([]string, error) {
+	var opts, rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i+1:]...)
+			break
+		}
+		if len(a) < 2 || a[0] != '-' {
+			rest = append(rest, a)
+			continue
+		}
+		opts = append(opts, a)
+		name, _, valued := strings.Cut(strings.TrimPrefix(a[1:], "-"), "=")
+		if f := fs.Lookup(name); f != nil && !valued && !isBool(f) && i+1 < len(args) {
+			i++
+			opts = append(opts, args[i])
+		}
+	}
+	if err := fs.Parse(opts); errors.Is(err, flag.ErrHelp) {
+		return nil, err
 	} else if err != nil {
-		return errFlags
+		return nil, errFlags
 	}
-	if fs.NArg() != n {
-		return errUsage
+	cmd := strings.TrimPrefix(fs.Name(), "shoebox ")
+	switch {
+	case len(rest) == n:
+		return rest, nil
+	case n == 0:
+		return nil, usageError{cmd + " takes no arguments: " + typed(rest)}
+	case len(rest) == 0:
+		return nil, usageError{cmd + " needs " + what}
 	}
-	return nil
+	return nil, usageError{fmt.Sprintf("%s takes %s, not %d: %s", cmd, what, len(rest), typed(rest))}
+}
+
+// isBool reports whether f is a boolean flag, which takes no value but
+// written -name=value.
+func isBool(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
 }
 
 // openStore opens the data directory dir's database. create: making the
