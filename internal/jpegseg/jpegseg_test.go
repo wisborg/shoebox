@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"image"
 	"image/jpeg"
+	"reflect"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // encoded is a small JPEG as Go's encoder writes one: no APP segments.
@@ -151,9 +153,23 @@ func FuzzJPEG(f *testing.F) {
 	f.Add(j)
 	f.Add(with)
 	f.Add(withSegment(j, app1, []byte("Exif\x00\x00II\x2a\x00")))
+	f.Add(withSegment(withSegment(j, app13, []byte("Photoshop 3.0\x008BIM\x04\x04\x00\x00\x00\x00\x00\x00")), app1, append(append([]byte{}, xmpHeader...), "<x/>"...)))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		Segments(b)
 		Exif(b)
+		if r, err := Read(b); err == nil {
+			// Of the bytes given, each one, and no empty run.
+			for _, p := range r.XMP() {
+				if !bytes.Contains(b, p) {
+					t.Errorf("an XMP packet not of the bytes: %q", p)
+				}
+			}
+			for _, run := range r.Photoshop() {
+				if len(run) == 0 {
+					t.Error("an empty run")
+				}
+			}
+		}
 		if at, err := ImageData(b); err == nil && (at < 4 || at > len(b)) {
 			t.Errorf("image data at %d of %d bytes", at, len(b))
 		}
@@ -169,7 +185,7 @@ func FuzzJPEG(f *testing.F) {
 }
 
 // A header of a great many empty segments costs nothing held: only those
-// read from (APP1, APP2) are kept.
+// read from (APP1, APP2, APP13) are kept, each with its place.
 func TestReadKeepsOnlyWhatItReads(t *testing.T) {
 	b := []byte{0xff, 0xd8}
 	for range 500_000 {
@@ -205,5 +221,103 @@ func TestImageData(t *testing.T) {
 	}
 	if _, err := ImageData(b[:len(b)-1]); err == nil {
 		t.Error("a start-of-scan segment cut short taken")
+	}
+}
+
+func TestXMP(t *testing.T) {
+	packet := []byte("<x:xmpmeta/>")
+	seg := append(append([]byte{}, xmpHeader...), packet...)
+	other := append(append([]byte{}, xmpHeader...), 'x')
+	for name, c := range map[string]struct {
+		segs [][]byte
+		want [][]byte
+	}{
+		"none":            {},
+		"one":             {segs: [][]byte{seg}, want: [][]byte{packet}},
+		"twice, alike":    {segs: [][]byte{seg, seg}, want: [][]byte{packet}},
+		"twice, unalike":  {segs: [][]byte{other, seg}, want: [][]byte{packet, []byte("x")}},
+		"thrice":          {segs: [][]byte{seg, other, seg}, want: [][]byte{packet, []byte("x")}},
+		"extended alone":  {segs: [][]byte{[]byte("http://ns.adobe.com/xmp/extension/\x00" + "rest")}},
+		"header unended":  {segs: [][]byte{[]byte("http://ns.adobe.com/xap/1.0/<x:xmpmeta/>")}},
+		"EXIF, not XMP":   {segs: [][]byte{append([]byte("Exif\x00\x00"), packet...)}},
+		"of no bytes, as": {segs: [][]byte{xmpHeader}, want: [][]byte{{}}},
+	} {
+		j := encoded(t)
+		for _, s := range c.segs {
+			j = withSegment(j, app1, s)
+		}
+		r, err := Read(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.XMP(); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+func TestManyXMPSegments(t *testing.T) {
+	// Packets told apart once each, not each against all before it.
+	j := encoded(t)
+	head := []byte{0xff, 0xd8}
+	for i := range 200_000 {
+		p := append(append([]byte{}, xmpHeader...), byte(i>>16), byte(i>>8), byte(i))
+		n := len(p) + 2
+		head = append(append(head, 0xff, app1, byte(n>>8), byte(n)), p...)
+	}
+	b := append(head, j[2:]...)
+	start := time.Now()
+	r, err := Read(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(r.XMP()); got != 200_000 {
+		t.Errorf("%d packets", got)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("%v", d)
+	}
+}
+
+func TestPhotoshop(t *testing.T) {
+	j := encoded(t)
+	if r, _ := Read(j); r.Photoshop() != nil {
+		t.Errorf("one of none")
+	}
+	// withSegment puts each before those put before it: in the file, they
+	// are in the order of this list's end to its start.
+	for _, seg := range []string{
+		"Photoshop 3.0\x00gh",
+		"Adobe_Photoshop2.5:\x00\x00\x00\x00\x00\x00\x00\x00ef", // 2.5's, eight bytes in
+		"Adobe_Photoshop2.5:short",                              // shorter than its header
+		"Photoshop 3.0\x00cd",
+		"Adobe_CM\x00xx", // another APP13, between two runs
+		"Photoshop 3.0\x00b",
+		"Photoshop 3.0\x00a",
+	} {
+		j = withSegment(j, app13, []byte(seg))
+	}
+	r, err := Read(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]byte{[]byte("ab"), []byte("cd"), []byte("ef"), []byte("gh")}
+	if got := r.Photoshop(); !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
+	}
+	// A run of no resources, apart from the rest by another segment (an
+	// APP4), is none.
+	j = withSegment(withSegment(j, 0xe4, nil), app13, []byte("Photoshop 3.0\x00"))
+	if r, _ := Read(j); !reflect.DeepEqual(r.Photoshop(), want) {
+		t.Errorf("of a run of nothing: %q", r.Photoshop())
+	}
+	// Of headers alone, none.
+	if r, _ := Read(withSegment(withSegment(encoded(t), app13, []byte("Photoshop 3.0\x00")), app13, []byte("Adobe_Photoshop2.5:\x00\x00\x00\x00\x00\x00\x00\x00"))); r.Photoshop() != nil {
+		t.Errorf("headers alone: %q", r.Photoshop())
+	}
+	// A segment of another marker between two makes them two runs too.
+	j = withSegment(withSegment(withSegment(encoded(t), app13, []byte("Photoshop 3.0\x00b")), 0xe4, nil), app13, []byte("Photoshop 3.0\x00a"))
+	if r, _ := Read(j); !reflect.DeepEqual(r.Photoshop(), [][]byte{[]byte("a"), []byte("b")}) {
+		t.Errorf("%q", r.Photoshop())
 	}
 }

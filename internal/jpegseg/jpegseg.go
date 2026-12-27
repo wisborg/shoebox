@@ -1,5 +1,5 @@
 // Package jpegseg reads the segments of a JPEG file's header -- where its
-// EXIF and its colour profile are -- and writes a colour profile into a
+// EXIF, XMP, IPTC and colour profile are -- and writes a colour profile into a
 // JPEG Shoebox encoded. Only the bytes given are read, and a file that is
 // not as the format says is refused.
 package jpegseg
@@ -8,15 +8,17 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Markers.
 const (
-	soi  = 0xd8
-	eoi  = 0xd9
-	sos  = 0xda
-	app1 = 0xe1
-	app2 = 0xe2
+	soi   = 0xd8
+	eoi   = 0xd9
+	sos   = 0xda
+	app1  = 0xe1
+	app2  = 0xe2
+	app13 = 0xed
 )
 
 // Segment is one marker segment: its marker, and its payload (after the
@@ -111,25 +113,30 @@ func walk(jpeg []byte, fn func(Segment, int) bool) error {
 
 var exifHeader = []byte("Exif\x00\x00")
 
-// JPEG is a JPEG's segments, read once, for its EXIF and its profile.
+// JPEG is a JPEG's segments, read once, for its metadata and its profile;
+// and each one's place among all of the JPEG's, so that one may tell
+// segments that are next to each other.
 type JPEG struct {
 	segs []Segment
+	at   []int
 }
 
-// Read reads a JPEG's segments (Segments), keeping only those its EXIF and
-// its profile are in (APP1, APP2).
+// Read reads a JPEG's segments (Segments), keeping only those its metadata
+// and its profile are in (APP1, APP2, APP13).
 func Read(jpeg []byte) (*JPEG, error) {
-	var segs []Segment
+	j := &JPEG{}
+	n := 0
 	err := Walk(jpeg, func(s Segment) bool {
-		if s.Marker == app1 || s.Marker == app2 {
-			segs = append(segs, s)
+		if s.Marker == app1 || s.Marker == app2 || s.Marker == app13 {
+			j.segs, j.at = append(j.segs, s), append(j.at, n)
 		}
+		n++
 		return true
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &JPEG{segs}, nil
+	return j, nil
 }
 
 // Exif returns the TIFF structure of a JPEG's EXIF: the first APP1
@@ -150,6 +157,76 @@ func (j *JPEG) Exif() []byte {
 		}
 	}
 	return nil
+}
+
+var xmpHeader = []byte("http://ns.adobe.com/xap/1.0/\x00")
+
+// XMP returns a JPEG's XMP packets: of each APP1 segment that begins as
+// XMP's does, the rest, but of one alike to one before it. A JPEG has one
+// at most, as XMP has it; of two that differ, xmp.ReadCopies reads them as
+// one packet of them both. nil if it has none. Extended XMP -- what did
+// not fit in the one segment, in APP1 segments of another header -- is
+// not read: Adobe's writers move to it the largest properties first
+// (thumbnails, edit histories, depth maps), and none of those Shoebox
+// reads.
+func (j *JPEG) XMP() [][]byte {
+	var packets [][]byte
+	seen := map[string]bool{}
+	for _, s := range j.segs {
+		if s.Marker != app1 || !bytes.HasPrefix(s.Data, xmpHeader) {
+			continue
+		}
+		p := s.Data[len(xmpHeader):]
+		if !seen[string(p)] {
+			seen[string(p)] = true
+			packets = append(packets, p)
+		}
+	}
+	return packets
+}
+
+// photoshopHeaders are how Photoshop's APP13 segments begin, and how far
+// in their resources begin: of 3.0 on, just after; of 2.5, eight bytes
+// after, as ExifTool reads both.
+var photoshopHeaders = []struct {
+	prefix string
+	length int
+}{
+	{"Photoshop 3.0\x00", 14},
+	{"Adobe_Photoshop2.5:", 27},
+}
+
+// Photoshop returns a JPEG's Photoshop image resources, where its IPTC is
+// (iptc.Photoshop): of each run of APP13 segments next to each other that
+// begin as Photoshop's do, alike, their resources put together in their
+// order, as a writer splits resources too long for one segment across
+// several. Runs apart are each their own, as ExifTool reads them; a run of
+// no resources, of headers alone, is none. nil if it has none. What
+// follows a header is taken to be resources, which iptc.Photoshop reads
+// only if it is.
+func (j *JPEG) Photoshop() [][]byte {
+	var runs [][]byte
+	last, lastHeader := -2, -1
+	for i, s := range j.segs {
+		if s.Marker != app13 {
+			continue
+		}
+		for h, header := range photoshopHeaders {
+			if !bytes.HasPrefix(s.Data, []byte(header.prefix)) || len(s.Data) < header.length {
+				continue
+			}
+			if j.at[i] != last+1 || h != lastHeader {
+				runs = append(runs, nil)
+			}
+			runs[len(runs)-1] = append(runs[len(runs)-1], s.Data[header.length:]...)
+			last, lastHeader = j.at[i], h
+		}
+	}
+	runs = slices.DeleteFunc(runs, func(r []byte) bool { return len(r) == 0 })
+	if len(runs) == 0 {
+		return nil
+	}
+	return runs
 }
 
 var iccHeader = []byte("ICC_PROFILE\x00")
