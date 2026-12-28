@@ -406,15 +406,21 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 	start := time.Now()
 	sum, err := importer.Folder(ctx, st, lib, folder, func(s importer.Step) {
 		left := ""
-		if s.Done < s.Total {
+		if s.Left > 0 {
 			per := time.Since(start) / time.Duration(s.Done)
-			left = fmt.Sprintf(", about %s left", (per * time.Duration(s.Total-s.Done)).Round(time.Second))
+			left = fmt.Sprintf(", about %s left", (per * time.Duration(s.Left)).Round(time.Second))
 		}
 		line := fmt.Sprintf("%d/%d  %s  %s%s", s.Done, s.Total, s.Name, s.Outcome, left)
 		if s.Err != nil {
 			line = fmt.Sprintf("%d/%d  %s  %s: %v", s.Done, s.Total, s.Name, s.Outcome, s.Err)
 		}
 		fmt.Fprintln(stderr, printable(line))
+		if s.Metadata != nil {
+			// Each on its own line, as exit writes the errors of a join.
+			for _, why := range joined(s.Metadata) {
+				fmt.Fprintln(stderr, printable(fmt.Sprintf("  some of its metadata could not be read: %s", why)))
+			}
+		}
 	})
 	report(stdout, sum, data, runtime.GOOS)
 	return err
@@ -453,6 +459,12 @@ func report(w io.Writer, sum importer.Summary, data, goos string) {
 	c := sum.Counts
 	fmt.Fprintf(w, "%d new, %d already here, %d failed, %d not photos set aside.\n",
 		c[importer.New], c[importer.Known], c[importer.Failed], c[importer.NotPhoto])
+	if n := c[importer.Sidecar]; n > 0 {
+		fmt.Fprintf(w, "%d sidecars (.xmp) read with their photos.\n", n)
+	}
+	if sum.Described > 0 {
+		fmt.Fprintf(w, "The metadata of %d already here was read now, or has changed.\n", sum.Described)
+	}
 	if sum.Folders > 0 {
 		fmt.Fprintf(w, "%d folders inside it were passed over: albums within albums come later.\n", sum.Folders)
 	}

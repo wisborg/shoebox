@@ -36,6 +36,11 @@ An album is imported unpublished, titled after its folder: a folder's name can s
 its owner meant to show, so look at the title before publishing. Importing the folder again
 adds what is new and makes nothing twice.
 
+What each photo's file says of it -- when, where and with what it was taken, its caption and
+keywords -- is kept in the database, with the `.xmp` file beside it if there is one (`IMG_1.xmp`
+for `IMG_1.HEIC`, as Photos exports one). None of it is shown yet. For photos imported before
+Shoebox kept it, import their folder again.
+
 **Shoebox is not a backup.** It keeps what it makes of each photo, not the photo's file: keep
 the originals where they are.
 

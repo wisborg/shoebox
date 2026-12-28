@@ -457,7 +457,7 @@ func TestKind(t *testing.T) {
 		if name == "a box of odd length" {
 			binary.BigEndian.PutUint32(b, 17)
 		}
-		if got := kind(b); got != c.want {
+		if got := Kind(b); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 	}
@@ -2160,7 +2160,7 @@ func TestAHugeFtypIsNoHEIC(t *testing.T) {
 	copy(b[4:], "ftypmif1")
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	got := kind(b)
+	got := Kind(b)
 	runtime.ReadMemStats(&after)
 	if got != "" || after.TotalAlloc-before.TotalAlloc > 1<<20 {
 		t.Errorf("a huge ftyp: %q, %d bytes allocated", got, after.TotalAlloc-before.TotalAlloc)
@@ -2168,7 +2168,7 @@ func TestAHugeFtypIsNoHEIC(t *testing.T) {
 	// Even of HEIC's brand: past maxFtyp, it is no ftyp a HEIC has.
 	copy(b[4:], "ftypheic")
 	binary.BigEndian.PutUint32(b, maxFtyp+4)
-	if got := kind(b); got != "" {
+	if got := Kind(b); got != "" {
 		t.Errorf("an ftyp of %d bytes taken for a %s", maxFtyp+4, got)
 	}
 }
@@ -2432,8 +2432,8 @@ func TestAJPEGGoCannotDecodeCutShortIsRefused(t *testing.T) {
 // own, is whole; its moov cut short is not, with a meta before it or not.
 func TestAHEIFSequenceIsWhole(t *testing.T) {
 	b := []byte("\x00\x00\x00\x14ftypmsf1\x00\x00\x00\x00hevc")
-	if kind(b) != "heic" {
-		t.Fatalf("a HEIF sequence's ftyp taken for %q", kind(b))
+	if Kind(b) != "heic" {
+		t.Fatalf("a HEIF sequence's ftyp taken for %q", Kind(b))
 	}
 	moov := []byte("\x00\x00\x00\x10moov\x00\x00\x00\x08mvhd")
 	mdat := []byte("\x00\x00\x00\x0cmdat\x01\x02\x03\x04")

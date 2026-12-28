@@ -2,7 +2,8 @@
 // its colour profile (iCCP) and its EXIF (eXIf), as macOS's sips writes
 // them when it decodes a photo for Shoebox -- and, of a PNG damaged
 // outside its image, whether its image is whole (ImageOf, Check), without
-// decoding it. Only the bytes given are read. Read checks the CRC of each
+// decoding it; and the metadata of a photo that is a PNG (MetadataChunks, Metadata). Only
+// the bytes given are read. Read checks the CRC of each
 // chunk it keeps, and leaves the image data's to the image decoder; ImageOf
 // and Check check those of the image's own chunks, and pass over the
 // others, damaged or not -- but a second IHDR, which the system does not
@@ -19,6 +20,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -233,6 +235,137 @@ func (p *PNG) ICC() ([]byte, error) {
 // as in a JPEG's EXIF but without its header: nil if it has none.
 func (p *PNG) Exif() []byte {
 	return p.chunk("eXIf")
+}
+
+// MetadataChunks hands fn each chunk a PNG's metadata may be in (eXIf, and
+// text: tEXt, zTXt, iTXt), whatever is in it, with its place among all of
+// the PNG's, for keeping: what Metadata does not read yet, it may later. A
+// chunk failing its CRC is given as damaged, which is not for Metadata, and
+// is an error, as chunks cut short are, past which there may have been more. (A PNG lacking only its IEND lacks no metadata.)
+//
+// Apart from Read, which refuses a PNG for any chunk it keeps being
+// damaged, as it is asked for the colour the photo is shown in.
+func MetadataChunks(png []byte, fn func(at int, c Chunk, damaged bool)) error {
+	if !bytes.HasPrefix(png, signature) {
+		return errors.New("pngchunk: not a PNG (no signature)")
+	}
+	var damaged error // the first: a file may have millions
+	for at, n := len(signature), 0; at < len(png); n++ {
+		typ, data, end, err := chunkAt(png, at)
+		if err != nil {
+			return errors.Join(damaged, err)
+		}
+		switch typ {
+		case "IEND":
+			return damaged
+		case "eXIf", "tEXt", "zTXt", "iTXt":
+			err := checked(png, at)
+			if damaged == nil {
+				damaged = err
+			}
+			fn(n, Chunk{typ, data}, err != nil)
+		}
+		at = end
+	}
+	return damaged
+}
+
+// Metadata reads the chunks of MetadataChunks, in their order: the PNG's
+// EXIF, a TIFF structure, from its first eXIf chunk, and its XMP packets,
+// from its iTXt chunks of XMP's keyword, but one alike to one before it;
+// nil for what it has none of. If one of its XMP chunks is not as the
+// format says, it gives none, and an error, as which of its packets is
+// meant is not known without it. The packets come to no more than limit
+// bytes, those compressed as inflated, and to no more than maxPackets: more
+// are none, and an error.
+//
+// Metadata written as hexadecimal text, in a text chunk named "Raw profile
+// type" and its kind, as ImageMagick writes it, and ExifTool a PNG's IPTC,
+// is not read (docs/plan.md, "Decided"); that there is some is an error.
+func Metadata(chunks []Chunk, limit int) (exif []byte, xmp [][]byte, err error) {
+	var errs []error
+	total, bad, raw := 0, false, false
+	for _, c := range chunks {
+		switch {
+		case c.Type == "eXIf" && exif == nil:
+			exif = c.Data
+		case c.Type == "iTXt" && !bad && bytes.HasPrefix(c.Data, xmpKeyword):
+			packet, err := internationalText(c.Data[len(xmpKeyword):], limit-total)
+			total += len(packet)
+			if err == nil && (len(packet) == 0 || slices.ContainsFunc(xmp, func(p []byte) bool { return bytes.Equal(p, packet) })) {
+				break
+			}
+			if err == nil && len(xmp) == maxPackets {
+				err = fmt.Errorf("pngchunk: more than %d XMP packets", maxPackets)
+			}
+			if err != nil {
+				xmp, bad = nil, true
+				errs = append(errs, err)
+				break
+			}
+			xmp = append(xmp, packet)
+		case !raw && rawProfile(c.Data):
+			raw = true
+			errs = append(errs, errors.New("pngchunk: metadata in a \"Raw profile type\" text chunk, which is not read"))
+		}
+	}
+	return exif, xmp, errors.Join(errs...)
+}
+
+// rawProfile reports whether a chunk of MetadataChunks is a text chunk of
+// metadata as hexadecimal text (Metadata); one of a colour profile is not.
+func rawProfile(data []byte) bool {
+	name, ok := bytes.CutPrefix(data, []byte("Raw profile type "))
+	name, _, ended := bytes.Cut(name, []byte{0})
+	if !ok || !ended {
+		return false
+	}
+	switch strings.ToLower(string(name)) {
+	case "exif", "app1", "xmp", "iptc", "8bim":
+		return true
+	}
+	return false
+}
+
+// maxPackets is the most XMP packets read of a PNG, which should have one:
+// each is compared with those before it, so that without a limit a small
+// file of many would take hours.
+const maxPackets = 100
+
+// xmpKeyword begins an iTXt chunk that holds an XMP packet (XMP's
+// specification, part 3), with the NUL that ends it.
+var xmpKeyword = []byte("XML:com.adobe.xmp\x00")
+
+// internationalText is the text of an iTXt chunk, data being what follows
+// its keyword: whether the text is compressed, how (0: zlib), a language
+// and a translated keyword, each ended by a NUL, and the text; of at most
+// limit bytes.
+func internationalText(data []byte, limit int) ([]byte, error) {
+	bad := errors.New("pngchunk: an iTXt chunk not as the format says")
+	if len(data) < 2 || data[0] > 1 || data[0] == 1 && data[1] != 0 {
+		return nil, bad
+	}
+	compressed, text := data[0] == 1, data[2:]
+	for range 2 {
+		_, rest, ok := bytes.Cut(text, []byte{0})
+		if !ok {
+			return nil, bad
+		}
+		text = rest
+	}
+	if compressed {
+		z, err := zlib.NewReader(bytes.NewReader(text))
+		if err == nil {
+			text, err = io.ReadAll(io.LimitReader(z, int64(limit)+1))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("pngchunk: iTXt: %w", err)
+		}
+	}
+	if len(text) > limit {
+		return nil, fmt.Errorf("pngchunk: XMP of more than the %d bytes it may be", limit)
+	}
+	return text, nil
 }
 
 // Colour is what a PNG says of its colour besides its profile.

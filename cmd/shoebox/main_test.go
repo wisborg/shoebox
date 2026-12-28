@@ -431,12 +431,45 @@ func TestReportUnread(t *testing.T) {
 		want string
 	}{
 		{importer.Summary{Unread: true}, "Whether the folder has an album could not be read.\n"},
-		{importer.Summary{Unread: true, Album: store.Album{ID: "abc"}, Added: 2, Counts: [4]int{importer.New: 2}}, "2 added to the album abc, which could not be read since.\n"},
+		{importer.Summary{Unread: true, Album: store.Album{ID: "abc"}, Added: 2, Counts: [5]int{importer.New: 2}}, "2 added to the album abc, which could not be read since.\n"},
 	} {
 		var b bytes.Buffer
 		report(&b, c.sum, "data", "darwin")
 		if !strings.HasSuffix(b.String(), c.want) || strings.Contains(b.String(), "no album was made") {
 			t.Errorf("%q, want ...%q", b.String(), c.want)
+		}
+	}
+}
+
+// An import says what it read of sidecars and of photos already here, and
+// what of a photo's metadata it could not.
+func TestImportSaysWhatItReadOfMetadata(t *testing.T) {
+	data, folder := filepath.Join(t.TempDir(), "data"), t.TempDir()
+	path := filepath.Join(folder, "p.jpg")
+	writePhoto(t, path)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two IPTC resources that differ, apart: which is meant is not plain.
+	for _, n := range []string{"1", "2"} {
+		iptc := "Photoshop 3.0\x008BIM\x04\x04\x00\x00\x00\x00\x00\x06\x1c\x02\x78\x00\x01" + n
+		seg := append([]byte{0xff, 0xed, 0, byte(len(iptc) + 2)}, iptc...)
+		b = slices.Concat(b[:2], []byte{0xff, 0xe0, 0, 3, 'x'}, seg, b[2:])
+	}
+	os.WriteFile(path, b, 0o600)
+	const rdf = `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>`
+	for _, c := range []struct {
+		sidecar          string
+		out, notOut, err string
+	}{
+		{rdf, "1 new, 0 already here, 0 failed, 0 not photos set aside.\n1 sidecars (.xmp) read with their photos.\n", "read now", "  some of its metadata could not be read: IPTC: "},
+		{rdf + " ", "The metadata of 1 already here was read now, or has changed.\n", "", "p.xmp  read with its photo\n"},
+	} {
+		os.WriteFile(filepath.Join(folder, "p.xmp"), []byte(c.sidecar), 0o600)
+		out, stderr, err := shoebox(t, "import", "-data", data, folder)
+		if err != nil || !strings.Contains(out, c.out) || c.notOut != "" && strings.Contains(out, c.notOut) || !strings.Contains(stderr, c.err) {
+			t.Errorf("%q, %q, %v; want %q, %q", out, stderr, err, c.out, c.err)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package heif
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"image"
 	"image/png"
 	"os"
@@ -510,6 +511,66 @@ func TestEmptied(t *testing.T) {
 	check(t, file(hdlr, pitm, infos, iloc(loc(3, 0, 0), loc(5, 0, 0))), "", "!an idat box, of which there is none")
 	// Extents emptied among others.
 	check(t, file(hdlr, pitm, infos, iloc(locOf(3, 0, 0, 0, 1<<20, 0, 4, 4, 1<<20, 0), locOf(5, 0, 0, 0, 1<<20, 0))), "", "ftyp")
+}
+
+// What could not be read is given as it is, with the index; of the photo's
+// alone, and of the kind that failed.
+func TestUnread(t *testing.T) {
+	infos := func(encoding string) []byte {
+		return photo(infe(2, "Exif", ""), infe(3, "mime", xmpType+encoding), infe(4, "mime", xmpType), infe(5, "mime", xmpType), infe(6, "mime", xmpType))
+	}
+	refs := full("iref", 0, ref("cdsc", 2, 1), ref("cdsc", 3, 1), ref("cdsc", 4, 2), ref("cdsc", 5, 1))
+	in := func(encoding string, exif int) []byte {
+		return file(hdlr, pitm, infos(encoding), refs, iloc(loc(2, 0, exif), loc(3, 20, 4), loc(4, 20, 3), loc(5, 20, 2), locOf(6, 0, 0, 0, 1<<20, 4)),
+			box("idat", []byte(exifA+"<x/>")))
+	}
+	for name, c := range map[string]struct {
+		b    []byte
+		want string
+	}{
+		"all read":     {in("", 20), ""},
+		"XMP encoded":  {in("deflate\x00", 20), "3 <x/> 5 <x "},
+		"EXIF of none": {in("", 7), "2 " + exifA[:7] + " "},
+	} {
+		f, err := Read(c.b)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		meta, items := f.Unread()
+		got := ""
+		for _, it := range items {
+			got += fmt.Sprintf("%d %s ", it.ID, it.Data)
+		}
+		if got != c.want || (len(meta) > 0) != (c.want != "") || !bytes.Contains(c.b, meta) {
+			t.Errorf("%s: %q, and %d bytes of meta; want %q", name, got, len(meta), c.want)
+		}
+	}
+	// Those passed over for one that says it is the photo's: one that says
+	// nothing, and one of an image no longer there; not the photo's own, nor
+	// one of another image, nor one blanked. EXIF of its own kind is not.
+	f, err := Read(file(hdlr, pitm, photo(infe(2, "Exif", ""), infe(3, "mime", xmpType), infe(4, "mime", xmpType), infe(5, "mime", xmpType), infe(6, "mime", xmpType), infe(7, "mime", xmpType)),
+		full("iref", 0, ref("cdsc", 3, 1), ref("cdsc", 5, 99), ref("cdsc", 6, 2)),
+		iloc(loc(2, 0, 20), loc(3, 20, 4), loc(4, 20, 3), loc(5, 20, 2), loc(6, 20, 1), loc(7, 24, 2)), box("idat", []byte(exifA+"<x/>  "))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta, items := f.Unread(); len(meta) == 0 || len(items) != 2 || items[0].ID != 4 || string(items[0].Data) != "<x/" || items[1].ID != 5 {
+		t.Errorf("passed over: %+v, and %d bytes of meta", items, len(meta))
+	}
+	// Those that cannot be found are looked past, but not without end.
+	for _, missing := range []int{maxFailures - 1, maxFailures} {
+		var es, ls [][]byte
+		for i := range missing {
+			es, ls = append(es, infe(i+2, "Exif", "")), append(ls, locOf(i+2, 0, 0, 0, 1<<20, 4))
+		}
+		f, err := Read(file(hdlr, pitm, photo(append(es, infe(90, "Exif", ""))...), iloc(append(ls, loc(90, 0, 2))...), box("idat", []byte("ab"))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, items := f.Unread(); (len(items) == 1) != (missing < maxFailures) {
+			t.Errorf("past %d missing: %d items", missing, len(items))
+		}
+	}
 }
 
 // What a small file can ask for is bounded by its size: items of many

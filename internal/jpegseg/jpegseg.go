@@ -16,9 +16,13 @@ const (
 	soi   = 0xd8
 	eoi   = 0xd9
 	sos   = 0xda
+	app0  = 0xe0
 	app1  = 0xe1
 	app2  = 0xe2
 	app13 = 0xed
+	app14 = 0xee
+	app15 = 0xef
+	com   = 0xfe
 )
 
 // Segment is one marker segment: its marker, and its payload (after the
@@ -111,7 +115,16 @@ func walk(jpeg []byte, fn func(Segment, int) bool) error {
 	}
 }
 
-var exifHeader = []byte("Exif\x00\x00")
+// afterExif is what follows EXIF's header in an APP1 segment that begins
+// with it: "Exif", a NUL, and a byte that is a NUL too, but of some old
+// Kodaks, and is not looked at, as ExifTool does not.
+func afterExif(app1 []byte) ([]byte, bool) {
+	rest, ok := bytes.CutPrefix(app1, []byte("Exif\x00"))
+	if !ok || len(rest) == 0 {
+		return nil, false
+	}
+	return rest[1:], true
+}
 
 // JPEG is a JPEG's segments, read once, for its metadata and its profile;
 // and each one's place among all of the JPEG's, so that one may tell
@@ -139,8 +152,60 @@ func Read(jpeg []byte) (*JPEG, error) {
 	return j, nil
 }
 
+// Placed is a segment, and its place among all of the JPEG's.
+type Placed struct {
+	At int
+	Segment
+}
+
+// Metadata hands fn the segments a JPEG's metadata may be in, whatever is
+// in them, for keeping: every APP segment and comment but those known to
+// hold none (noMetadata). EXIF and XMP are in APP1 and IPTC in APP13, but
+// cameras before them, and some since, wrote theirs in others, as APP12 or
+// APP3, and what no reader here knows yet, one may later. It keeps none, as
+// a file may have millions.
+func Metadata(jpeg []byte, fn func(Placed)) error {
+	n := 0
+	return Walk(jpeg, func(s Segment) bool {
+		if (s.Marker == com || app0 <= s.Marker && s.Marker <= app15) && !noMetadata(s) {
+			fn(Placed{n, s})
+		}
+		n++
+		return true
+	})
+}
+
+// noMetadata reports whether a segment is of how the JPEG is to be shown:
+// its density and thumbnail (JFIF), its profile, where its other pictures
+// are (MPF), its colour transform (Adobe).
+func noMetadata(s Segment) bool {
+	for _, k := range []struct {
+		marker byte
+		prefix string
+	}{{app0, "JFIF\x00"}, {app0, "JFXX\x00"}, {app2, "ICC_PROFILE\x00"}, {app2, "MPF\x00"}, {app14, "Adobe"}} {
+		if s.Marker == k.marker && bytes.HasPrefix(s.Data, []byte(k.prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+// OfMetadata is the JPEG whose Metadata segs are, in their order, for
+// reading that: it has no profile.
+func OfMetadata(segs []Placed) *JPEG {
+	j := &JPEG{}
+	for _, s := range segs {
+		j.segs, j.at = append(j.segs, s.Segment), append(j.at, s.At)
+	}
+	return j
+}
+
 // Exif returns the TIFF structure of a JPEG's EXIF: the first APP1
-// segment that begins as EXIF's does. nil if it has none.
+// segment that begins as EXIF's does and holds the head of one -- or, if
+// none does, the first that begins so, for its reader to refuse -- with those next to it that go on
+// with it, put together, as ExifTool writes and reads EXIF too long for one
+// segment: each begins as EXIF's does, but what follows is not the head of
+// a TIFF structure, which would be another EXIF. nil if it has none.
 func Exif(jpeg []byte) ([]byte, error) {
 	j, err := Read(jpeg)
 	if err != nil {
@@ -151,12 +216,29 @@ func Exif(jpeg []byte) ([]byte, error) {
 
 // Exif is Exif's, of segments read.
 func (j *JPEG) Exif() []byte {
-	for _, s := range j.segs {
-		if s.Marker == app1 && bytes.HasPrefix(s.Data, exifHeader) {
-			return s.Data[len(exifHeader):]
+	var exif []byte
+	last := -1    // the place of the last segment of it; -1 before the first
+	head := false // whether it begins as a TIFF structure does
+	for i, s := range j.segs {
+		data, ok := afterExif(s.Data)
+		if s.Marker != app1 || !ok {
+			continue
 		}
+		tiff := bytes.HasPrefix(data, []byte("II*\x00")) || bytes.HasPrefix(data, []byte("MM\x00*"))
+		if last < 0 || tiff && !head {
+			// Capped, so that what is put after it is not written over the JPEG.
+			exif, last, head = data[:len(data):len(data)], j.at[i], tiff
+			continue
+		}
+		if !head {
+			continue
+		}
+		if j.at[i] != last+1 || tiff {
+			break
+		}
+		exif, last = append(exif, data...), j.at[i]
 	}
-	return nil
+	return exif
 }
 
 var xmpHeader = []byte("http://ns.adobe.com/xap/1.0/\x00")

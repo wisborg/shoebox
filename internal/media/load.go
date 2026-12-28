@@ -75,10 +75,11 @@ const maxFtyp = 4096
 // them): HEIC. mif1 and msf1 say only "HEIF", which an AVIF is too.
 var heicBrands = []string{"heic", "heix", "heim", "heis", "hevc", "hevx"}
 
-// kind is a photo file's format, by its first bytes, not its name. A HEIF
+// Kind is a photo file's format -- "jpeg", "png" or "heic", or "" for one
+// Shoebox does not take -- by its first bytes, not its name. A HEIF
 // is a HEIC if its major brand, or one of the brands it is compatible
 // with, is HEIC's; an AVIF is not taken (docs/plan.md: AVIF, not yet).
-func kind(b []byte) string {
+func Kind(b []byte) string {
 	switch {
 	case bytes.HasPrefix(b, []byte{0xff, 0xd8, 0xff}):
 		return "jpeg"
@@ -162,6 +163,12 @@ func Read(path string) ([]byte, error) {
 	return readUpTo(path, MaxBytes, true)
 }
 
+// ReadFile reads the file at path, of any kind, as Read reads a photo: a
+// regular file, of at most limit bytes (readUpTo).
+func ReadFile(path string, limit int64) ([]byte, error) {
+	return readUpTo(path, limit, false)
+}
+
 // readUpTo reads a regular file of at most limit bytes: opened without
 // blocking, since opening a FIFO waits for a writer, and refused if it is
 // not a regular file once open; read through the limit, so that one that
@@ -171,7 +178,7 @@ func Read(path string) ([]byte, error) {
 // only its IEND to be given one (withIEND).
 //
 // photo: refused as ErrNotPhoto, before it is read, if its first bytes are
-// not a photo's (kind).
+// not a photo's (Kind).
 func readUpTo(path string, limit int64, photo bool) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -191,7 +198,7 @@ func readUpTo(path string, limit int64, photo bool) ([]byte, error) {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
-		if kind(head[:n]) == "" {
+		if Kind(head[:n]) == "" {
 			return nil, ErrNotPhoto
 		}
 	}
@@ -213,7 +220,7 @@ func readUpTo(path string, limit int64, photo bool) ([]byte, error) {
 
 // load reads the photo whose file's bytes are b.
 func load(ctx context.Context, b []byte) (*photo, error) {
-	switch kind(b) {
+	switch Kind(b) {
 	case "jpeg":
 		return loadJPEG(ctx, b)
 	case "png":

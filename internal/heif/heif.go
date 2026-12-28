@@ -32,7 +32,25 @@ type File struct {
 	exifErr error
 	xmp     [][]byte
 	xmpErr  error
+
+	meta   []byte
+	unread []Item
 }
+
+// Item is a metadata item: its id, and its bytes as the file has them.
+type Item struct {
+	ID   uint64
+	Data []byte
+}
+
+// Unread returns the items that may be the photo's and are not in what Exif
+// and XMP give, as the file has them, for keeping: of a kind that could not
+// be got at, each whose bytes could be found; of one that could, those
+// passed over for items that say they are the photo's (Read), if they hold
+// anything. With them, what another reader would need to tell what each is:
+// what the file's meta box holds, its index. nil if there are none, and
+// neither kind failed.
+func (f *File) Unread() (meta []byte, items []Item) { return f.meta, f.unread }
 
 // Exif returns the TIFF structure of the photo's EXIF, for exif.Read; nil
 // if it has none. Of two that differ, which is meant is not plain: an error.
@@ -146,6 +164,7 @@ func Read(heif []byte) (*File, error) {
 	// of returns what the photo's items of a kind hold, each once, and none
 	// of nothing. One that cannot be read is an error at once: of many, each
 	// could copy most of the file before it failed.
+	said := map[kind]bool{} // those of which some did say they are the photo's
 	of := func(k kind) ([][]byte, error) {
 		// Items may share bytes, and extents too, so that a small file could
 		// give more than any memory holds: they give no more than it has.
@@ -172,6 +191,7 @@ func Read(heif []byte) (*File, error) {
 				}
 			}
 			if all != nil {
+				said[k] = photos
 				break
 			}
 		}
@@ -187,8 +207,34 @@ func Read(heif []byte) (*File, error) {
 	case len(structures) == 1:
 		f.exif = structures[0]
 	}
+	failed := map[kind]bool{exifItem: f.exifErr != nil, xmpItem: f.xmpErr != nil}
+	left, failures := len(heif), 0
+	for _, it := range items {
+		is := describes[it.id]
+		if is == another || !failed[it.kind] && (!said[it.kind] || is == thePhoto) {
+			continue
+		}
+		b, err := wanted[it.id].read(src, left)
+		if err != nil {
+			// Each may have copied most of the file first (of).
+			if failures++; failures == maxFailures {
+				break
+			}
+			continue
+		}
+		if left -= len(b); !blank(it.kind, b) {
+			f.unread = append(f.unread, Item{it.id, b})
+		}
+	}
+	if f.unread != nil || failed[exifItem] || failed[xmpItem] {
+		f.meta = meta
+	}
 	return f, nil
 }
+
+// maxFailures is how many items whose bytes cannot be found Unread's are
+// looked for past.
+const maxFailures = 10
 
 // read returns what an item holds, at l: of EXIF, its TIFF structure. took
 // is how many bytes were got for it, which that may be only a few of.
@@ -197,10 +243,8 @@ func (it item) read(l *location, src sources, most int) (b []byte, took int, err
 	took = len(b)
 	switch {
 	case err != nil:
-	case len(bytes.Trim(b, " \t\r\n\x00")) == 0 || it.kind == xmpItem && xmp.Blank(b):
-		// One emptied, or blanked where it was, is nothing, even if what it
-		// held was not to be read. EXIF is not text, for xmp.Blank to decode:
-		// one cut short in its first bytes would be blank.
+	case blank(it.kind, b):
+		// Even if what it held was not to be read.
 		b = nil
 	case it.unread != nil:
 		b, err = nil, it.unread
@@ -208,6 +252,13 @@ func (it item) read(l *location, src sources, most int) (b []byte, took int, err
 		b, err = tiff(b)
 	}
 	return b, took, err
+}
+
+// blank reports whether an item was emptied, or blanked where it was. EXIF
+// is not text, for xmp.Blank to decode: one cut short in its first bytes
+// would be blank.
+func blank(k kind, b []byte) bool {
+	return len(bytes.Trim(b, " \t\r\n\x00")) == 0 || k == xmpItem && xmp.Blank(b)
 }
 
 // within hands fn each box of those that fill b, a box's own. None of them

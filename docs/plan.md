@@ -260,7 +260,19 @@ For each photo:
 2. **Extract metadata** with our own parser — EXIF (a TIFF structure, including GPS and the
    offset-time tags without which "taken at 09:00" has no time zone), XMP (XML, via
    `encoding/xml`; where Lightroom and others put title, caption, keywords, rating), and IPTC.
-   Into the database, as structured fields plus the raw blocks for later.
+   Into the database, as structured fields plus the raw blocks for later. So far the raw
+   blocks (`internal/metadata`): every part of a source file that metadata is in -- a JPEG's
+   APP segments and comments, but those that say how it is shown, a PNG's EXIF and text chunks, a HEIC photo's EXIF and XMP
+   items -- whether or not it can be read yet, as the file is not kept (of a HEIC whose
+   index is damaged, none is: [HEIC](#heic-and-apple-photos) has why): keeping only what was
+   found lost, in silence, each form nobody had thought of (review, 2026-12-28). At most 16 MB
+   a file, what can be read first; an import says if there was more. By the hash of the file's bytes, not by its photo,
+   as two files of the same pixels may say different things; and its sidecars', one for each
+   place one was found, as the same bytes may be in two folders. A file records which version
+   of the gathering its blocks are of, so that a photo imported before metadata was kept, or
+   before Shoebox knew to keep some part, has it kept when its folder is imported again,
+   without being decoded. The raw blocks are never served: they hold serial numbers and
+   thumbnails.
 3. **Apply orientation.** Browsers rotate by the EXIF orientation tag; once that tag is
    stripped, an unrotated portrait shows sideways. The pixels are rotated before anything else.
 4. **Keep the colour.** The ICC profile is the one piece of metadata that must survive:
@@ -417,7 +429,10 @@ structure only; nothing from the files is committed.
 - **"Export Unmodified Original"** writes, for each photo, the original HEIC, an `.xmp` sidecar
   when "Export IPTC as XMP" is ticked (title, caption, keywords), and for a Live Photo its
   `.mov`. The importer reads the sidecar and lets it take precedence over the metadata embedded
-  in the photo, since it is the newer of the two; it pairs files by name. The `.mov` is set
+  in the photo, since it is the newer of the two; it pairs files by name (`a.xmp`, and
+  `a.heic.xmp` as darktable names one, both kept), and reads the sidecar at each
+  import, known photo or not, so that a caption given since is found. One that is gone, or
+  cannot be read, leaves what was kept. The `.mov` is set
   aside for now — a Live Photo is imported as its still — and the importer says how many it
   set aside, rather than dropping them silently.
 - **Later: a PhotoKit helper** (Swift, with the user's permission prompt) that imports a named
@@ -841,7 +856,8 @@ parallel import, duplicates, albums within albums, site themes.*
 | an EXIF comment in UTF-16 with no byte-order mark | not read: its byte order cannot be told from its bytes without showing some captions as garbage (Windows writes little-endian into big-endian camera EXIF); such captions are in the XP tags and XMP too (2026-12-20) | `internal/exif` (`userComment`) |
 | IPTC text with no encoding named (no dataset 1:90) | read as UTF-8 if all its text is valid UTF-8, and as Windows-1252 if not, judged of all the text read at once (a writer wrote it in one encoding; datasets not read are not judged, as some are not text), as ExifTool reads it: the writers of old that named none wrote Windows-1252 on a PC and Mac Roman on a Mac, which is read wrongly so (å as Œ), but the one cannot be told from the other, and such captions are often in XMP or EXIF too. A character cut short at the very end of a dataset of just its most bytes (IIM's 64 of a keyword, 32 of a city), as writers cut text, is UTF-8 cut, and dropped, not Windows-1252: only there, as Windows-1252's letters end its text often in UTF-8's first bytes ("p\xe5"). Windows-1252's five bytes of nothing are U+FFFD; a dataset 1:90 of no bytes names none; a record naming another encoding than UTF-8 has its text not read, and its dates, of digits alone, read (decided with the user, 2026-12-26) | `internal/iptc` (`encoding`) |
 | a property given twice | XMP has a property once, IIM most datasets once, but writers give them twice: read only if every copy is alike as it would be stored, and otherwise not at all, as which copy is meant is not plain. As stored: lists as sets of their texts (keywords and creators without languages, titles and captions with them, none as x-default's), text trimmed and cut at a NUL as it is read, a copy of nothing as if not given; a copy that cannot be read is a difference. Two XMP packets in one JPEG are read as one packet of them both, each one's properties copies of the other's, so the rule is the one rule; two IPTC resources only if they are the same but for the NULs that pad them, and otherwise neither, as no writer is known to write two and every finer rule tried for whole records was found wrong in review (decided with the user, 2026-12-26, after three review rounds each found new cases of a looser rule for properties) | `internal/xmp` (`copies`, `ReadCopies`), `internal/iptc` (`Read`, `Photoshop`) |
-| Extended XMP | not read: a JPEG's XMP is its one standard packet; what did not fit is in APP1 segments of another header, to which Adobe's writers move the largest properties first (thumbnails, edit histories, depth maps), none of which Shoebox reads. To read if a photo is found with a caption or keywords there | `internal/jpegseg` (`XMP`) |
+| a PNG's metadata as text | EXIF, XMP and IPTC in text chunks named "Raw profile type" and their kind, as hexadecimal, as ImageMagick writes them, and ExifTool a PNG's IPTC, are not read: the collection is JPEG and HEIC, and a PNG has chunks of its own for the first two, which are. An import says when a photo has one, and reads its other metadata. They are kept, so they can be read once such a photo turns up, without its file | `internal/pngchunk` (`Metadata`) |
+| Extended XMP | not read: a JPEG's XMP is its one standard packet; what did not fit is in APP1 segments of another header, to which Adobe's writers move the largest properties first (thumbnails, edit histories, depth maps), none of which Shoebox reads. It is kept with a JPEG's other APP1 segments, to read if a photo is found with a caption or keywords there | `internal/jpegseg` (`XMP`) |
 | album titles' order | Unicode's default collation (CLDR's root), numbers by their value, emoji as one symbol (before digits and letters) but for the few shown as text and drawn as Latin letters (ℹ, Ⓜ, ™, 🅰), which stay with them unless an emoji is asked for (U+FE0F directly after one, or a pictograph that is an emoji joined to it), until site settings choose a language | `internal/store` (`byTitle`) |
 
 Still to be settled by measurement rather than preference: the SQLite driver (phase 2), whether

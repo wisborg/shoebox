@@ -2,10 +2,12 @@ package jpegseg
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -88,6 +90,42 @@ func TestExif(t *testing.T) {
 	j = withSegment(j, app1, []byte("http://ns.adobe.com/xap/1.0/\x00<x/>"))
 	if got, err := Exif(j); err != nil || string(got) != "MM\x00\x2a" {
 		t.Errorf("%q, %v", got, err)
+	}
+}
+
+// EXIF too long for a segment goes on in those next to it, and no others.
+func TestExifAcrossSegments(t *testing.T) {
+	const head, first = "Exif\x00\x00", "II*\x00one"
+	for name, c := range map[string]struct {
+		segs []string // of APP1; "" for one of another marker
+		want string
+	}{
+		"a Kodak's":              {[]string{"Exif\x00\xff" + first}, first},
+		"after what is none":     {[]string{"Exif\x00\x01junk", head + "junk", head + first, head + "two"}, first + "two"},
+		"after it, apart":        {[]string{head + "junk", "", head + "MM\x00*"}, "MM\x00*"},
+		"none with a head":       {[]string{head + "junk", head + "more"}, "junk"},
+		"a header cut short":     {[]string{"Exif\x00"}, ""},
+		"in three":               {[]string{head + first, head + "two", head + "three"}, first + "twothree"},
+		"another EXIF":           {[]string{head + first, head + "II*\x00two"}, first},
+		"another, of Motorola's": {[]string{head + first, head + "MM\x00*two", head + "three"}, first},
+		"apart":                  {[]string{head + first, "", head + "two"}, first},
+		"apart by XMP":           {[]string{head + first, "http://ns.adobe.com/xap/1.0/\x00", head + "two"}, first},
+	} {
+		j := encoded(t)
+		for i := len(c.segs) - 1; i >= 0; i-- {
+			if c.segs[i] == "" {
+				j = withSegment(j, 0xfe, []byte("x"))
+			} else {
+				j = withSegment(j, app1, []byte(c.segs[i]))
+			}
+		}
+		was := bytes.Clone(j)
+		if got, err := Exif(j); err != nil || string(got) != c.want {
+			t.Errorf("%s: %q, %v; want %q", name, got, err, c.want)
+		}
+		if !bytes.Equal(j, was) {
+			t.Errorf("%s: the JPEG was written over", name)
+		}
 	}
 }
 
@@ -189,12 +227,13 @@ func FuzzJPEG(f *testing.F) {
 func TestReadKeepsOnlyWhatItReads(t *testing.T) {
 	b := []byte{0xff, 0xd8}
 	for range 500_000 {
-		b = append(b, 0xff, 0xe0, 0, 2) // an empty APP0
+		b = append(b, 0xff, 0xe0, 0, 2, 0xff, 0xfe, 0, 2) // an empty APP0, and comment
 	}
 	b = append(b, 0xff, 0xda, 0, 2)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	j, err := Read(b)
+	Metadata(b, func(Placed) {})
 	runtime.ReadMemStats(&after)
 	if err != nil {
 		t.Fatal(err)
@@ -204,6 +243,43 @@ func TestReadKeepsOnlyWhatItReads(t *testing.T) {
 	}
 	if j.Exif() != nil {
 		t.Error("EXIF where there is none")
+	}
+}
+
+// What a JPEG's metadata is in is given whole, whatever it is, each with
+// its place, and read from that as from the JPEG.
+func TestMetadata(t *testing.T) {
+	j := []byte{0xff, soi}
+	for _, s := range []Segment{{app1, []byte("Exif\x00\x00II*\x00one")}, {app1, []byte("Exif\x00\x00two")}, {0xe0, []byte("JFIF\x00")},
+		{app1, []byte("anything")}, {app2, []byte("ICC_PROFILE\x00\x01\x01p")}, {app13, []byte("Photoshop 3.0\x00a")},
+		{app13, []byte("Photoshop 3.0\x00b")}, {com, []byte("hello")}, {app13, []byte("Photoshop 3.0\x00c")},
+		{app0, []byte("JFXX\x00")}, {app2, []byte("MPF\x00")}, {app14, []byte("Adobe\x00")}, {0xdb, []byte("a table")},
+		{app0, []byte("II\x1a")}, {app2, []byte("FPXR\x00")}, {0xec, []byte("old")}, {app14, []byte("x")}, {app15, []byte("JFIF\x00")}, {sos, []byte("x")}} {
+		j = append(append(j, 0xff, s.Marker, 0, byte(len(s.Data)+2)), s.Data...)
+	}
+	var kept []Placed
+	if err := Metadata(j, func(s Placed) { kept = append(kept, s) }); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range kept {
+		got = append(got, fmt.Sprintf("%d %x %d", s.At, s.Marker, len(s.Data)))
+	}
+	if want := []string{"0 e1 13", "1 e1 9", "3 e1 8", "5 ed 15", "6 ed 15", "7 fe 5", "8 ed 15", "13 e0 3", "14 e2 5", "15 ec 3", "16 ee 1", "17 ef 5"}; !slices.Equal(got, want) {
+		t.Errorf("%q, want %q", got, want)
+	}
+	again := OfMetadata(kept)
+	if e := again.Exif(); string(e) != "II*\x00onetwo" {
+		t.Errorf("EXIF %q", e)
+	}
+	if p := again.Photoshop(); len(p) != 2 || string(p[0]) != "ab" || string(p[1]) != "c" {
+		t.Errorf("Photoshop %q", p)
+	}
+	// By their places in the JPEG, not among those kept; and a comment that
+	// begins as EXIF does is none.
+	apart := OfMetadata([]Placed{{0, Segment{com, []byte("Exif\x00\x00MM")}}, {1, Segment{app1, []byte("Exif\x00\x00II")}}, {3, Segment{app1, []byte("Exif\x00\x00two")}}})
+	if e := apart.Exif(); string(e) != "II" {
+		t.Errorf("EXIF apart %q", e)
 	}
 }
 

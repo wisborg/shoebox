@@ -9,6 +9,11 @@
 // being decoded, or once decoded by its pixels, so importing a folder
 // again -- after an interruption, or with photos added -- makes only what
 // it has not made before.
+//
+// What a photo's file says of it, and what the XMP file beside it does
+// (its sidecar), is kept too (package metadata), and shown nowhere yet. A
+// sidecar is looked at each time, whether its photo is known or not: it is
+// where Photos and Lightroom write a caption given to a photo since.
 package importer
 
 import (
@@ -27,6 +32,7 @@ import (
 
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/media"
+	"github.com/wisborg/shoebox/internal/metadata"
 	"github.com/wisborg/shoebox/internal/realpath"
 	"github.com/wisborg/shoebox/internal/store"
 )
@@ -43,8 +49,12 @@ const (
 	// Failed is a photo that could not be imported.
 	Failed
 	// NotPhoto is a file that is not a photo Shoebox takes, by its
-	// contents: a Live Photo's video, a sidecar. It is set aside.
+	// contents: a Live Photo's video, a sidecar of no photo here. It is set
+	// aside.
 	NotPhoto
+	// Sidecar is an XMP file read with the photo, or photos, it is of.
+	Sidecar
+	outcomes // how many there are
 )
 
 func (o Outcome) String() string {
@@ -57,6 +67,8 @@ func (o Outcome) String() string {
 		return "failed"
 	case NotPhoto:
 		return "not a photo"
+	case Sidecar:
+		return "read with its photo"
 	}
 	return fmt.Sprintf("Outcome(%d)", int(o))
 }
@@ -65,10 +77,16 @@ func (o Outcome) String() string {
 // named Name (its name in the folder).
 type Step struct {
 	Done, Total int
-	Name        string
-	Outcome     Outcome
+	// Left is how many of those to come may be photos, for telling how long
+	// is left: not the XMP files, which are last and take no time.
+	Left    int
+	Name    string
+	Outcome Outcome
 	// Err is why it failed, or why it is not a photo.
 	Err error
+	// Metadata is why some of what a photo's file says of it could not be
+	// got at, if any could not: the photo is imported all the same.
+	Metadata error
 }
 
 // Summary is what an import did.
@@ -88,7 +106,11 @@ type Summary struct {
 	// it was made now, and since unless it has been given another.
 	Proposed string
 	// Counts of each Outcome, by Outcome.
-	Counts [4]int
+	Counts [outcomes]int
+	// Described is how many photos Shoebox had already whose metadata was
+	// read now, for the first time or anew, or whose sidecar was new or
+	// changed.
+	Described int
 	// Added is how many photos were put in the album now, new or known.
 	Added int
 	// Folders is how many folders inside the folder were passed over.
@@ -97,8 +119,9 @@ type Summary struct {
 
 // Folder imports the photos in the folder dir as an album, reporting each
 // file to progress as it is done with. Files are taken in the order of
-// their names, and put in the album in that order after those it holds
-// already. A file whose name begins with a dot is passed over, unreported:
+// their names, but for XMP files, which are last, as what became of one is
+// known once the photos have been; and photos are put in the album in that
+// order after those it holds already. A file whose name begins with a dot is passed over, unreported:
 // macOS's own (.DS_Store, a ._ file's resource fork) are not the user's.
 //
 // An error is returned only for what stops the import: the folder cannot
@@ -125,7 +148,7 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 	if err != nil {
 		return sum, err
 	}
-	var files []string
+	var files, xmps []string
 	for _, e := range entries {
 		switch {
 		case strings.HasPrefix(e.Name(), "."):
@@ -133,6 +156,8 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 			sum.Folders++
 		case e.Type()&fs.ModeSymlink != 0 && isDir(filepath.Join(abs, e.Name())):
 			sum.Folders++
+		case isXMP(abs, e.Name()):
+			xmps = append(xmps, e.Name())
 		default:
 			files = append(files, e.Name())
 		}
@@ -160,26 +185,104 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		}
 		sum.Album = a
 	}()
+	done := func(s Step) {
+		sum.Counts[s.Outcome]++
+		s.Done, s.Total = s.Done+1, len(files)+len(xmps)
+		if progress != nil {
+			progress(s)
+		}
+	}
+	// The sidecars of the photos imported, and why each could not be read,
+	// if it could not.
+	read := map[string]error{}
 	for i, name := range files {
 		if err := ctx.Err(); err != nil {
 			return sum, err
 		}
-		o, id, perr, err := file(ctx, st, lib, filepath.Join(abs, name))
-		if err == nil && id != "" {
+		f, perr, err := file(ctx, st, lib, filepath.Join(abs, name))
+		if err == nil && f.id != "" {
 			var added bool
-			if added, err = sum.put(ctx, st, abs, id); added {
+			if added, err = sum.put(ctx, st, abs, f.id); added {
 				sum.Added++
+			}
+			for _, sidecar := range sidecarsOf(name, xmps) {
+				if err != nil {
+					break
+				}
+				var changed bool
+				if changed, read[sidecar], err = keepSidecar(ctx, st, f.hash, filepath.Join(abs, sidecar)); changed {
+					f.described = true
+				}
 			}
 		}
 		if err != nil {
 			return sum, fmt.Errorf("%s: %w", name, err)
 		}
-		sum.Counts[o]++
-		if progress != nil {
-			progress(Step{Done: i + 1, Total: len(files), Name: name, Outcome: o, Err: perr})
+		if f.outcome == Known && f.described {
+			sum.Described++
 		}
+		done(Step{Done: i, Left: len(files) - i - 1, Name: name, Outcome: f.outcome, Err: perr, Metadata: f.metadata})
+	}
+	for i, name := range xmps {
+		s := Step{Done: len(files) + i, Name: name, Outcome: Sidecar}
+		if err, ok := read[name]; !ok {
+			s.Outcome, s.Err = NotPhoto, errNoPhoto
+		} else if err != nil {
+			s.Outcome, s.Err = Failed, err
+		}
+		done(s)
 	}
 	return sum, nil
+}
+
+// errNoPhoto is an XMP file that is no imported photo's sidecar.
+var errNoPhoto = errors.New("the sidecar of no photo imported from this folder")
+
+// isXMP reports whether the file name in the folder dir is an XMP file, by
+// its name, and is not a photo misnamed, by its contents: of a file that is
+// none, media.Read reads only its first bytes.
+func isXMP(dir, name string) bool {
+	if !strings.EqualFold(filepath.Ext(name), ".xmp") {
+		return false
+	}
+	_, err := media.Read(filepath.Join(dir, name))
+	return err != nil
+}
+
+// sidecarsOf are which of a folder's XMP files are sidecars of the photo
+// name, by their names: that of its name without its extension, as Photos
+// and Lightroom name one (a.xmp), then that of its whole name, as darktable
+// does (a.jpg.xmp), which is last, as the one kept latest (store.Metadata),
+// for being of this photo alone. Both, as each may say what the other does
+// not. The first is of each photo of that name (a.heic and a.jpg), as
+// nothing says which it is of, and they are of one shot.
+func sidecarsOf(name string, xmps []string) []string {
+	var short, whole []string
+	for _, x := range xmps {
+		switch strings.TrimSuffix(x, filepath.Ext(x)) {
+		case name:
+			whole = append(whole, x)
+		case strings.TrimSuffix(name, filepath.Ext(name)):
+			short = append(short, x)
+		}
+	}
+	return append(short, whole...)
+}
+
+// keepSidecar reads the XMP file at path, and keeps it as the sidecar of
+// the file whose bytes' hash is fileHash; changed reports whether it is
+// another than was kept. perr is why it could not be read; err is what
+// stops the import. What was kept of one no longer there is kept still, as
+// a caption is not to be lost with the file it came in. It is kept by its
+// path, hashed, as a path can say when or where a photo was taken.
+func keepSidecar(ctx context.Context, st *store.Store, fileHash, path string) (changed bool, perr, err error) {
+	b, perr := metadata.Sidecar(path)
+	if perr != nil {
+		return false, perr, nil
+	}
+	place := sha256.Sum256([]byte(path))
+	changed, err = st.SetSidecar(ctx, fileHash, hex.EncodeToString(place[:]), b)
+	return changed, nil, err
 }
 
 // readDir is os.ReadDir of a folder, opened without waiting: a named pipe
@@ -262,37 +365,79 @@ func listed(dir, name string) string {
 	return name
 }
 
-// file imports the file at path, returning the photo's id. perr is why it
-// was not imported (Failed, NotPhoto); err is what stops the import.
-func file(ctx context.Context, st *store.Store, lib *library.Library, path string) (o Outcome, id string, perr, err error) {
+// imported is what became of a file.
+type imported struct {
+	outcome Outcome
+	id      string // its photo's; "" if it was not imported
+	hash    string // its bytes' SHA-256, if it was
+	// described is whether its own metadata was read now, and metadata why
+	// some of it could not be got at.
+	described bool
+	metadata  error
+}
+
+// file imports the file at path. perr is why it was not imported (Failed,
+// NotPhoto); err is what stops the import.
+func file(ctx context.Context, st *store.Store, lib *library.Library, path string) (f imported, perr, err error) {
 	b, perr := media.Read(path)
 	switch {
 	case errors.Is(perr, media.ErrNotPhoto):
-		return NotPhoto, "", perr, nil
+		return imported{outcome: NotPhoto}, perr, nil
 	case perr != nil:
-		return Failed, "", perr, nil
+		return imported{outcome: Failed}, perr, nil
 	}
 	sum := sha256.Sum256(b)
-	fileHash := hex.EncodeToString(sum[:])
-	id, err = st.PhotoOfFile(ctx, fileHash)
+	f.hash = hex.EncodeToString(sum[:])
+	f.id, err = st.PhotoOfFile(ctx, f.hash)
 	switch {
 	case err == nil:
-		return Known, id, nil, nil
+		f.outcome = Known
+		// Its own metadata is read if it was not when it was imported: by a
+		// Shoebox that read none, or less, or one stopped before it was kept.
+		at, err := st.MetadataVersion(ctx, f.hash)
+		if err != nil || at >= metadata.Version {
+			return f, nil, err
+		}
+		own, merr := gather(b)
+		return f, nil, f.describe(ctx, st, own, merr)
 	case !errors.Is(err, store.ErrNotFound):
-		return 0, "", nil, err
+		return imported{}, nil, err
 	}
 	r, perr := media.ProcessBytes(ctx, b)
-	b = nil
 	switch {
 	case ctx.Err() != nil:
-		return 0, "", nil, ctx.Err()
+		return imported{}, nil, ctx.Err()
 	case errors.Is(perr, media.ErrNotPhoto):
-		return NotPhoto, "", perr, nil
+		return imported{outcome: NotPhoto}, perr, nil
 	case perr != nil:
-		return Failed, "", perr, nil
+		return imported{outcome: Failed}, perr, nil
 	}
-	id, o, err = keep(ctx, st, lib, r, fileHash)
-	return o, id, nil, err
+	own, merr := gather(b)
+	b = nil
+	if f.id, f.outcome, err = keep(ctx, st, lib, r, f.hash); err != nil {
+		return imported{}, nil, err
+	}
+	return f, nil, f.describe(ctx, st, own, merr)
+}
+
+// gather is the own metadata of the photo whose file's bytes are b, to be
+// kept, and why some of it cannot be got at, now or in what is kept.
+func gather(b []byte) (store.Metadata, error) {
+	blocks, err := metadata.Of(b)
+	_, rerr := metadata.Read(blocks)
+	m := store.Metadata{Version: metadata.Version}
+	for _, b := range blocks {
+		m.Blocks = append(m.Blocks, store.Block(b))
+	}
+	return m, errors.Join(err, rerr)
+}
+
+// describe keeps f's own metadata, and merr, why some of it could not be
+// got at. After the photo is recorded, not with it: an import stopped in
+// between leaves a file known to have had none read, which the next reads.
+func (f *imported) describe(ctx context.Context, st *store.Store, own store.Metadata, merr error) error {
+	f.described, f.metadata = true, merr
+	return st.SetMetadata(ctx, f.hash, own)
 }
 
 // keep writes r's renditions and records the photo, unless a photo of the

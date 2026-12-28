@@ -138,7 +138,7 @@ func TestFolder(t *testing.T) {
 	}
 
 	if sum.Album.Title != "Trip to Rome" || sum.Proposed != "Trip to Rome" || sum.Album.Published || !sum.Made || sum.Added != 2 || sum.Folders != 1 || sum.Album.Photos != 2 ||
-		sum.Counts != [4]int{New: 2, Known: 2, Failed: 2, NotPhoto: 2} {
+		sum.Counts != [outcomes]int{New: 2, Known: 2, Failed: 2, NotPhoto: 2} {
 		t.Errorf("summary %+v", sum)
 	}
 
@@ -194,7 +194,7 @@ func TestFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if again.Album.ID != sum.Album.ID || again.Made || again.Added != 1 || again.Album.Photos != 3 ||
-		again.Counts != [4]int{New: 1, Known: 4, Failed: 2, NotPhoto: 2} {
+		again.Counts != [outcomes]int{New: 1, Known: 4, Failed: 2, NotPhoto: 2} {
 		t.Errorf("again: %+v", again)
 	}
 	ids2, _ := st.AlbumPhotos(ctx, sum.Album.ID)
@@ -221,7 +221,7 @@ func TestFolderWithLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Folders != 1 || sum.Counts != [4]int{New: 1} || sum.Album.Photos != 1 {
+	if sum.Folders != 1 || sum.Counts != [outcomes]int{New: 1} || sum.Album.Photos != 1 {
 		t.Errorf("summary %+v", sum)
 	}
 }
@@ -360,7 +360,7 @@ func TestFolderOfNoPhotos(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Album.ID != "" || sum.Made || sum.Counts != [4]int{Failed: 1, NotPhoto: 1} {
+	if sum.Album.ID != "" || sum.Made || sum.Counts != [outcomes]int{Failed: 1, NotPhoto: 1} {
 		t.Errorf("summary %+v", sum)
 	}
 	if albums, _ := st.Albums(t.Context()); len(albums) != 0 {
