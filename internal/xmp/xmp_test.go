@@ -389,6 +389,30 @@ func TestWhatXMLCannotHold(t *testing.T) {
 	}
 }
 
+func TestBlank(t *testing.T) {
+	for packet, want := range map[string]bool{
+		"":                             true,
+		" \t\r\n\x00\x01":              true,
+		"\xef\xbb\xbf  ":               true,
+		"\xff\xfe \x00 \x00":           true,
+		"\xc2\xa0":                     true,
+		"\x00   ":                      true,
+		" \x00  ":                      true,
+		"\x00\x00\x00  ":               true,
+		"<x/>":                         false,
+		"\xff":                         false,
+		strings.Repeat(" ", MaxSize+1): false,
+	} {
+		if got := Blank([]byte(packet)); got != want {
+			t.Errorf("%.20q: %v", packet, got)
+		}
+		// ReadCopies passes over the same: beside another, it costs nothing.
+		if m, err := ReadCopies([][]byte{[]byte(packet)}); want && (m != nil || err != nil) {
+			t.Errorf("%.20q read: %v, %v", packet, m, err)
+		}
+	}
+}
+
 func TestLanguageOfTheRDF(t *testing.T) {
 	p := head + `<rdf:Description ` + decls + ` dc:title="T"/>` + tail
 	for name, q := range map[string]string{

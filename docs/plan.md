@@ -348,7 +348,16 @@ a portrait matte, and an HDR gain map.
   dimensions and the rotation without decoding a pixel, and goes through the same fuzzed-parser
   regime as EXIF. In HEIF the rotation and mirroring are container properties (`irot`, `imir`)
   that take precedence over the EXIF orientation tag; getting this wrong is the classic cause
-  of sideways iPhone photos.
+  of sideways iPhone photos. Read so far: the EXIF and the XMP (`internal/heif`), of the
+  photo itself: what the file says describes the primary item, or, where nothing does, what is
+  not said to describe anything (what describes only an image the file no longer has may be of
+  either, and is an error); never what describes only another of its images, as a gain
+  map's own XMP; size, rotation and profile are still `sips`'s to read. An
+  item that cannot be read (compressed, protected, past the end) costs its own kind
+  of metadata and not the other; a fault in the file's index, the boxes that say what items
+  there are, what each describes and where it is, costs both, and is an error, not a photo with
+  none (decided with the user, 2026-12-27: finer rules each took a gain map's XMP for the
+  photo's, or lost metadata in silence); two EXIF items that differ are not read, two XMP packets are read as one.
 - **The decoding is the operating system's.** HEVC is a very large codec, and it is covered by
   patent pools; writing a decoder, or bundling one (libde265, via libheif), would put licence
   questions into an Apache-2.0 project that we cannot answer cheaply. macOS ships a licensed

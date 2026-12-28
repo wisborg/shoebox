@@ -362,12 +362,26 @@ func xmlChar(r rune) bool {
 	return true
 }
 
+// Blank reports whether a packet is of nothing, as one blanked where it was
+// is, and ReadCopies passes over: White_Space alone, after the byte-order
+// mark that decode drops and the controls that legal drops; or bytes of
+// ASCII's White_Space and NULs in any mix, which may decode as other than
+// they are.
+func Blank(packet []byte) bool {
+	text, err := decoded(packet)
+	return err == nil && blank(packet, text)
+}
+
+// blank is Blank's, of a packet and what it decodes to.
+func blank(packet, text []byte) bool {
+	return len(bytes.Trim(packet, " \t\r\n\x00")) == 0 || len(bytes.TrimFunc(text, unicode.IsSpace)) == 0
+}
+
 // ReadCopies reads the XMP packets a JPEG gives (jpegseg), of which there
 // should be one: none, nil. Of more, each one's properties are copies of
 // the others', read as a property given twice in one packet is (copies):
 // as if all were one packet, so that the rule for copies is the one rule.
-// A packet of nothing -- White_Space alone, after the byte-order mark
-// that decode drops and the controls that legal drops -- is none; one
+// A packet of nothing (Blank) is none; one
 // refused, or larger than MaxSize, refuses them all, as what it gives is
 // not known.
 func ReadCopies(packets [][]byte) (*Metadata, error) {
@@ -378,7 +392,7 @@ func ReadCopies(packets [][]byte) (*Metadata, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(bytes.TrimFunc(text, unicode.IsSpace)) == 0 {
+		if blank(packet, text) {
 			continue
 		}
 		if err := p.parse(text); err != nil {
