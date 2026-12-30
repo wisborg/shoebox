@@ -11,7 +11,8 @@
 // it has not made before.
 //
 // What a photo's file says of it, and what the XMP file beside it does
-// (its sidecar), is kept too (package metadata), and shown nowhere yet. A
+// (its sidecar), is kept too (package metadata), and the photo's title and
+// caption chosen from it (package caption). A
 // sidecar is looked at each time, whether its photo is known or not: it is
 // where Photos and Lightroom write a caption given to a photo since.
 package importer
@@ -28,13 +29,16 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
+	"github.com/wisborg/shoebox/internal/caption"
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/media"
 	"github.com/wisborg/shoebox/internal/metadata"
 	"github.com/wisborg/shoebox/internal/realpath"
 	"github.com/wisborg/shoebox/internal/store"
+	"github.com/wisborg/shoebox/internal/text"
 )
 
 // Outcome is what became of one file.
@@ -89,11 +93,14 @@ type Step struct {
 	Metadata error
 }
 
+// Photo is a photo found in the folder, and the name of its first file there.
+type Photo struct{ ID, Name string }
+
 // Summary is what an import did.
 type Summary struct {
 	// Album is the folder's album, as it is after the import, or none (ID
 	// "") if it has none: no album is made of a folder until a photo is
-	// found in it. Unless Unread.
+	// put in it (Waiting). Unless Unread.
 	Album store.Album
 	// Unread is an album that could not be read as the import ended (the
 	// error says why): Album has only its ID, if this import put a photo in
@@ -111,8 +118,14 @@ type Summary struct {
 	// read now, for the first time or anew, or whose sidecar was new or
 	// changed.
 	Described int
+	// Public are the photos here already that are in a published album, and
+	// whose title or caption anyone sees now and did not before.
+	Public []Photo
 	// Added is how many photos were put in the album now, new or known.
 	Added int
+	// Waiting is how many are still to be put there, though imported, as the
+	// import was stopped before: the next puts them there.
+	Waiting int
 	// Folders is how many folders inside the folder were passed over.
 	Folders int
 }
@@ -163,6 +176,25 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 		}
 	}
 	sum.Proposed = Title(filepath.Base(abs))
+	of := map[string]*said{}        // by photo
+	unreadable := map[string]bool{} // caption.Record's
+	waiting := false                // to put photos in the album: said.waits
+	in := map[string]bool{}         // the photos in the album before
+	var ids []string                // the photos found, in order
+	// However it ends, after what follows: whose text is public now and was
+	// not. Not that of a photo new to Shoebox, which is shown with its text
+	// as a whole.
+	defer func() {
+		for _, id := range ids {
+			p := of[id]
+			if p.waits && !in[id] {
+				sum.Waiting++
+			}
+			if !p.isNew && (p.public || p.added && p.says && sum.Album.Published) {
+				sum.Public = append(sum.Public, Photo{ID: id, Name: p.name})
+			}
+		}
+	}()
 	// However the import ends, the folder's album as it is now: one stopped
 	// part-way has photos it had not, and it may have been published or
 	// retitled meanwhile. If no photo was put in it now, it is found by its
@@ -195,25 +227,70 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 	// The sidecars of the photos imported, and why each could not be read,
 	// if it could not.
 	read := map[string]error{}
+	// The photos in the folder's album as the import began.
+	if a, err := st.AlbumOf(ctx, abs); err == nil {
+		photos, err := st.AlbumPhotos(ctx, a.ID)
+		if err != nil {
+			return sum, err
+		}
+		for _, id := range photos {
+			in[id] = true
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return sum, err
+	}
+	folder := store.HashPath(abs)
 	for i, name := range files {
 		if err := ctx.Err(); err != nil {
 			return sum, err
 		}
-		f, perr, err := file(ctx, st, lib, filepath.Join(abs, name))
+		path := filepath.Join(abs, name)
+		f, perr, err := file(ctx, st, lib, path)
+		if f.id == "" {
+			unreadable[store.HashPath(path)] = true
+		}
 		if err == nil && f.id != "" {
-			var added bool
-			if added, err = sum.put(ctx, st, abs, f.id); added {
-				sum.Added++
-			}
+			var sidecars []caption.Sidecar
+			unread := ""
 			for _, sidecar := range sidecarsOf(name, xmps) {
 				if err != nil {
 					break
 				}
+				var s caption.Sidecar
 				var changed bool
-				if changed, read[sidecar], err = keepSidecar(ctx, st, f.hash, filepath.Join(abs, sidecar)); changed {
-					f.described = true
+				s, changed, read[sidecar], err = keepSidecar(ctx, st, f.hash, filepath.Join(abs, sidecar))
+				if read[sidecar] != nil {
+					unread = store.HashPath(filepath.Join(abs, sidecar))
+				} else {
+					sidecars = append(sidecars, s)
 				}
+				f.described = f.described || changed
 			}
+			var m store.Metadata
+			if err == nil {
+				m, err = st.Metadata(ctx, f.hash)
+			}
+			if err != nil {
+				return sum, fmt.Errorf("%s: %w", name, err)
+			}
+			found := caption.Of(m, folder, written(path), sidecars, beside(abs, name), unread)
+			found.Path = store.HashPath(path)
+			p := of[f.id]
+			if p == nil {
+				p = &said{Found: found, name: name}
+				of[f.id] = p
+				ids = append(ids, f.id)
+				if !waiting {
+					waiting, err = taken(ctx, st, f.id, in)
+				}
+				p.waits = waiting
+				if err == nil && !waiting {
+					err = p.put(ctx, st, &sum, abs, f.id)
+				}
+			} else {
+				p.Found = caption.Later(p.Found, found)
+			}
+			p.isNew = p.isNew || f.outcome == New
 		}
 		if err != nil {
 			return sum, fmt.Errorf("%s: %w", name, err)
@@ -222,6 +299,23 @@ func Folder(ctx context.Context, st *store.Store, lib *library.Library, dir stri
 			sum.Described++
 		}
 		done(Step{Done: i, Left: len(files) - i - 1, Name: name, Outcome: f.outcome, Err: perr, Metadata: f.metadata})
+	}
+	// What the folder says of each photo, once all of it is found: several
+	// files may be of one. A photo of an import stopped before has no text
+	// until the next, not one that a sidecar not come to takes back.
+	for _, id := range ids {
+		p := of[id]
+		d, err := caption.Record(ctx, st, id, p.Found, unreadable)
+		if err != nil {
+			return sum, fmt.Errorf("%s: %w", p.name, err)
+		}
+		p.public, p.says = d.Changed && d.Published, d.Texts != store.Texts{}
+		if p.waits {
+			if err := p.put(ctx, st, &sum, abs, id); err != nil {
+				return sum, fmt.Errorf("%s: %w", p.name, err)
+			}
+			p.waits = false
+		}
 	}
 	for i, name := range xmps {
 		s := Step{Done: len(files) + i, Name: name, Outcome: Sidecar}
@@ -254,7 +348,7 @@ func isXMP(dir, name string) bool {
 // and Lightroom name one (a.xmp), then that of its whole name, as darktable
 // does (a.jpg.xmp), which is last, as the one kept latest (store.Metadata),
 // for being of this photo alone. Both, as each may say what the other does
-// not. The first is of each photo of that name (a.heic and a.jpg), as
+// not (caption.Later). The first is of each photo of that name (a.heic and a.jpg), as
 // nothing says which it is of, and they are of one shot.
 func sidecarsOf(name string, xmps []string) []string {
 	var short, whole []string
@@ -269,20 +363,77 @@ func sidecarsOf(name string, xmps []string) []string {
 	return append(short, whole...)
 }
 
+// said is what a folder says of a photo.
+type said struct {
+	caption.Found
+	name   string // of the first file of it found
+	isNew  bool   // to Shoebox
+	added  bool   // to the folder's album now
+	waits  bool   // to be put there, until what the folder says is recorded (taken)
+	says   bool   // it has a title or caption, as shown
+	public bool   // they changed, and are in a published album
+}
+
+// taken reports whether the photo id has a title or caption that the folder
+// may take back, and is not in its album, the photos of which are in. It
+// waits to be put there, as the album may be published, until all the folder
+// says of it is recorded; and so do the photos found after it, so that all
+// are put there in their order.
+func taken(ctx context.Context, st *store.Store, id string, in map[string]bool) (bool, error) {
+	if in[id] {
+		return false, nil
+	}
+	s, err := st.SaidOf(ctx, id)
+	return s.Shown != store.Texts{}, err
+}
+
+// put puts the photo id in the album of the folder source.
+func (p *said) put(ctx context.Context, st *store.Store, sum *Summary, source, id string) (err error) {
+	if p.added, err = sum.put(ctx, st, source, id); p.added {
+		sum.Added++
+	}
+	return err
+}
+
+// written is when the file at path was last written, for telling which of
+// two was later; the zero time if that is not known.
+func written(path string) time.Time {
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
+}
+
 // keepSidecar reads the XMP file at path, and keeps it as the sidecar of
 // the file whose bytes' hash is fileHash; changed reports whether it is
 // another than was kept. perr is why it could not be read; err is what
 // stops the import. What was kept of one no longer there is kept still, as
 // a caption is not to be lost with the file it came in. It is kept by its
-// path, hashed, as a path can say when or where a photo was taken.
-func keepSidecar(ctx context.Context, st *store.Store, fileHash, path string) (changed bool, perr, err error) {
+// path, hashed.
+func keepSidecar(ctx context.Context, st *store.Store, fileHash, path string) (s caption.Sidecar, changed bool, perr, err error) {
 	b, perr := metadata.Sidecar(path)
 	if perr != nil {
-		return false, perr, nil
+		return s, false, perr, nil
 	}
-	place := sha256.Sum256([]byte(path))
-	changed, err = st.SetSidecar(ctx, fileHash, hex.EncodeToString(place[:]), b)
-	return changed, nil, err
+	s = caption.Sidecar{Place: store.HashPath(path), Data: b, When: written(path)}
+	changed, err = st.SetSidecar(ctx, fileHash, s.Place, b)
+	return s, changed, nil, err
+}
+
+// beside are the places a sidecar of the photo name in the folder dir may be
+// at (sidecarsOf, caption.Of): each spelling of its extension that isXMP
+// takes, as a.xmp may be written anew where a.XMP was.
+func beside(dir, name string) [][]string {
+	var out [][]string
+	for _, base := range []string{strings.TrimSuffix(name, filepath.Ext(name)), name} {
+		var spellings []string
+		for _, ext := range []string{".xmp", ".XMP", ".Xmp", ".xMP", ".XMp", ".xmP", ".XmP", ".xMp"} {
+			spellings = append(spellings, store.HashPath(filepath.Join(dir, base+ext)))
+		}
+		out = append(out, spellings)
+	}
+	return out
 }
 
 // readDir is os.ReadDir of a folder, opened without waiting: a named pipe
@@ -424,7 +575,7 @@ func file(ctx context.Context, st *store.Store, lib *library.Library, path strin
 // kept, and why some of it cannot be got at, now or in what is kept.
 func gather(b []byte) (store.Metadata, error) {
 	blocks, err := metadata.Of(b)
-	_, rerr := metadata.Read(blocks)
+	_, rerr := metadata.Parse(blocks)
 	m := store.Metadata{Version: metadata.Version}
 	for _, b := range blocks {
 		m.Blocks = append(m.Blocks, store.Block(b))
@@ -475,7 +626,7 @@ func keep(ctx context.Context, st *store.Store, lib *library.Library, r *media.R
 // name: the name, as text a title may be (store.CheckTitle) -- each run of
 // spaces (line and paragraph separators among them), control characters
 // and direction marks one space, and no more than a
-// title may hold, cut where a character ends (cut) -- or "Untitled" if
+// title may hold, cut where a character ends (text.Cut) -- or "Untitled" if
 // nothing is left of it to see. It is only proposed: the album is
 // unpublished until its title has been looked at, since a folder's name can
 // say more than its owner meant to show.
@@ -494,56 +645,9 @@ func Title(name string) string {
 		space = false
 		rs = append(rs, r)
 	}
-	t := strings.TrimRightFunc(string(cut(rs, store.MaxTitle)), unicode.IsSpace)
+	t := strings.TrimRightFunc(string(text.Cut(rs, store.MaxTitle)), unicode.IsSpace)
 	if t == "." || t == string(filepath.Separator) || store.CheckTitle(t) != nil {
 		return "Untitled"
 	}
 	return t
 }
-
-// zwj is the zero-width joiner, which joins emoji into one.
-const zwj = '\u200d'
-
-// cut is rs cut to at most n runes, and short of that where a cut would
-// split what is seen as one character: never before a combining mark, a
-// joiner, a variation selector, an emoji's skin tone or tag, or a Hangul
-// syllable's vowel or final (as a Mac's file names hold them, decomposed);
-// never after a joiner; never between the two halves of a flag. Not the
-// whole of Unicode's rules for where characters end (UAX #29), which the
-// standard library has not, but each way a folder's name is likely to be
-// cut badly.
-func cut(rs []rune, n int) []rune {
-	if len(rs) <= n {
-		return rs
-	}
-	i := n
-	for i > 0 && !boundary(rs[:i], rs[i]) {
-		i--
-	}
-	return rs[:i]
-}
-
-// boundary reports whether a character ends between before and next.
-func boundary(before []rune, next rune) bool {
-	last := before[len(before)-1]
-	switch {
-	case unicode.In(next, unicode.Mn, unicode.Me, unicode.Mc), next == zwj, last == zwj,
-		'\U0001F3FB' <= next && next <= '\U0001F3FF', // skin tones
-		'\U000E0020' <= next && next <= '\U000E007F', // tags
-		'\u1160' <= next && next <= '\u11FF',         // Hangul vowels and finals
-		'\uD7B0' <= next && next <= '\uD7FF':
-		return false
-	case regional(last) && regional(next):
-		// Flags are pairs: next is the second half of one if an odd number
-		// of halves run up to it.
-		k := 0
-		for j := len(before) - 1; j >= 0 && regional(before[j]); j-- {
-			k++
-		}
-		return k%2 == 0
-	}
-	return true
-}
-
-// regional reports whether r is a regional indicator, half of a flag.
-func regional(r rune) bool { return '\U0001F1E6' <= r && r <= '\U0001F1FF' }

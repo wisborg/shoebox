@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
@@ -339,6 +340,77 @@ func TestPhotoPage(t *testing.T) {
 		}
 		if want := fmt.Sprintf("<title>Photo %d of 3 · ", i+1); !strings.Contains(body, want) {
 			t.Errorf("photo %d: no title %q", i, want)
+		}
+	}
+}
+
+// A photo's title and caption are shown on its page, as text; its title, or
+// else its caption, on one line, names it in the grid, the page's title and
+// the slideshow; and one with neither is as it was.
+func TestCaptions(t *testing.T) {
+	f := setUp(t)
+	ctx := t.Context()
+	say := func(i int, title, caption string) {
+		if _, err := f.st.Describe(ctx, f.pubPhotos[i], 1, func(*store.Said, func() ([]store.Metadata, error)) (store.Texts, error) {
+			return store.Texts{Title: title, Caption: caption}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	long := strings.Repeat("long ", 100)
+	say(0, "A <b>title</b>", "Two\nlines & \"more\"")
+	say(1, "", "A caption\nalone "+long)
+	const fsi, pdi = "\u2068", "\u2069"
+	_, page := f.get(t, "/albums/"+f.pub+"/photos/"+f.pubPhotos[0])
+	_, alone := f.get(t, "/albums/"+f.pub+"/photos/"+f.pubPhotos[1])
+	_, none := f.get(t, "/albums/"+f.pub+"/photos/"+f.pubPhotos[2])
+	_, album := f.get(t, "/albums/"+f.pub)
+	_, show := f.get(t, "/albums/"+f.pub+"/slideshow")
+	_, manifest := f.get(t, "/albums/"+f.pub+"/manifest.json")
+	for _, c := range []struct{ name, body, want string }{
+		{"title", page, `<figcaption><p class="title" dir="auto">A &lt;b&gt;title&lt;/b&gt;</p><p class="caption" dir="auto">Two` + "\n" + `lines &amp; &#34;more&#34;</p></figcaption>`},
+		{"page title", page, "<title>" + fsi + "A &lt;b&gt;title&lt;/b&gt;" + pdi + " · Trip"},
+		{"page alt", page, `alt="Photo 1 of 3"`},
+		{"caption alone", alone, `<figcaption><p class="caption" dir="auto">A caption` + "\n" + `alone long`},
+		{"its page's title", alone, "<title>" + fsi + "A caption alone long long"},
+		{"none's title", none, "<title>Photo 3 of 3 · "},
+		{"grid", album, `alt="` + fsi + `A &lt;b&gt;title&lt;/b&gt;` + pdi + `"`},
+		{"grid of none", album, `alt="Photo 3 of 3"`},
+		{"slideshow", show, `<figcaption dir="auto">A &lt;b&gt;title&lt;/b&gt;</figcaption></figure>`},
+	} {
+		if !strings.Contains(c.body, c.want) {
+			t.Errorf("%s: no %q in\n%s", c.name, c.want, c.body)
+		}
+	}
+	if strings.Contains(none, "<figcaption") || strings.Count(show, "<figcaption") != 2 || strings.Contains(show+manifest+album, "more") {
+		t.Error("a caption where there is none, or a longer one than is shown")
+	}
+	var m struct {
+		Slides []struct {
+			Alt         string
+			Description *struct{ Title string }
+		}
+	}
+	if err := json.Unmarshal([]byte(manifest), &m); err != nil || len(m.Slides) != 3 {
+		t.Fatal(err, manifest)
+	}
+	if d := m.Slides[0].Description; d == nil || d.Title != fsi+"A <b>title</b>"+pdi || m.Slides[0].Alt != "Photo 1 of 3" {
+		t.Errorf("slide 1: %+v", m.Slides[0])
+	}
+	if d := m.Slides[1].Description; d == nil || !strings.HasPrefix(d.Title, fsi+"A caption alone long") || utf8.RuneCountInString(d.Title) > 202 || !strings.HasSuffix(d.Title, "…"+pdi) {
+		t.Errorf("slide 2: %+v", d)
+	}
+	if m.Slides[2].Description != nil {
+		t.Errorf("slide 3: %+v", m.Slides[2].Description)
+	}
+	// One that begins more isolates than it ends has each ended, or, past
+	// what a manifest's title may hold, all left out.
+	for _, c := range []struct{ title, want string }{
+		{"a\u2067b", fsi + "a\u2067b" + pdi + pdi},
+		{strings.Repeat("\u2067", 199) + "b", fsi + "b" + pdi},
+	} {
+		if got := manifestTitle(c.title); got != c.want {
+			t.Errorf("%q: %q, want %q", c.title, got, c.want)
 		}
 	}
 }

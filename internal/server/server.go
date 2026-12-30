@@ -32,9 +32,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wisborg/shoebox/internal/library"
 	"github.com/wisborg/shoebox/internal/store"
+	"github.com/wisborg/shoebox/internal/text"
 	"github.com/wisborg/shoebox/web"
 )
 
@@ -198,6 +200,40 @@ type photoView struct {
 	// drawn larger than it is).
 	CoverSizes, TileSizes, PageSizes string
 	Alt                              string
+	// Its title and caption, "" for none, and Label, what it is called where
+	// there is room for a line: its title, or its caption if it has none.
+	Title, Caption, Label string
+}
+
+// Name is what the photo is called in text with no markup: its label, its
+// direction kept to itself, or else its Alt, its place in its album.
+func (v photoView) Name() string {
+	if v.Label == "" {
+		return v.Alt
+	}
+	return text.Isolate(v.Label)
+}
+
+// maxLabel is the most characters of a label: a caption may be pages long,
+// and a clack-manifest/1's title is at most 300.
+const maxLabel = 200
+
+// manifestTitle is a label as a slide's title in a manifest: its direction
+// kept to itself (Clack puts it on the page as it is), in the 300 characters
+// a title may have, as one longer has Clack refuse the whole manifest. A
+// label with so many isolates left open that ending each would be too much
+// has none.
+func manifestTitle(label string) string {
+	t := text.Isolate(label)
+	if utf8.RuneCountInString(t) > 300 {
+		t = text.Isolate(strings.Map(func(r rune) rune {
+			if '\u2066' <= r && r <= '\u2069' {
+				return -1
+			}
+			return r
+		}, label))
+	}
+	return t
 }
 
 // mediaURL is the URL of the photo id's rendition of w by h.
@@ -261,9 +297,15 @@ func view(p store.Shown, n, total int) photoView {
 		return fmt.Sprintf("min(calc(100vw - %s), calc((100vh - 10rem) * %.4f), %dpx)", margins, ratio, size.Width)
 	}
 	v.PageSizes = "(min-width: 40rem) " + page("9rem") + ", " + page("2rem")
-	// No caption yet (the metadata parsers are to come): its place in its
-	// album, so that a screen reader says which photo it is. Not the album's
-	// title: the page says that, as does a manifest, once.
+	v.Title, v.Caption = p.Title, p.Caption
+	if v.Label = p.Title; v.Label == "" {
+		v.Label = text.Line(p.Caption)
+	}
+	v.Label = text.Shorten(v.Label, maxLabel)
+	// Its place in its album, so that a screen reader says which photo it
+	// is; not its caption, which it reads beside it, but where there is none
+	// beside it (Name). Not the album's title: the page says that, as does a
+	// manifest, once.
 	v.Alt = fmt.Sprintf("Photo %d of %d", n, total)
 	return v
 }
@@ -462,10 +504,11 @@ func (s *Server) photo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	v := view(pl.Photo, pl.Position, pl.Total)
 	// Previous and Next are "" at either end, which the page takes for none.
 	s.render(w, http.StatusOK, "photo", map[string]any{
-		"Title": fmt.Sprintf("Photo %d of %d · %s", pl.Position, pl.Total, a.Title), "Album": a,
-		"Photo": view(pl.Photo, pl.Position, pl.Total), "Position": pl.Position, "Total": pl.Total,
+		"Title": v.Name() + " · " + a.Title, "Album": a,
+		"Photo": v, "Position": pl.Position, "Total": pl.Total,
 		"Previous": pl.Previous, "Next": pl.Next,
 	})
 }
@@ -484,9 +527,9 @@ func (s *Server) slideshow(w http.ResponseWriter, r *http.Request) {
 }
 
 // manifest is an album's slides, as Clack reads them (clack-manifest/1,
-// Clack's docs/manifest.md): each photo's renditions, its size and its
-// placeholder, and nothing of where, when or with what it was taken --
-// there is nothing of that in Shoebox yet to leave out.
+// Clack's docs/manifest.md): each photo's renditions, its size, its
+// placeholder and its label, which Clack shows as its caption; and nothing
+// of where, when or with what it was taken, nor its keywords.
 func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 	a, photos, ok := s.published(w, r)
 	if !ok {
@@ -501,6 +544,9 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 	type placeholder struct {
 		ThumbHash string `json:"thumbhash"`
 	}
+	type description struct {
+		Title string `json:"title"`
+	}
 	type slide struct {
 		ID          string       `json:"id"`
 		Alt         string       `json:"alt"`
@@ -509,6 +555,7 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 		Sources     []source     `json:"sources"`
 		Page        string       `json:"page"`
 		Placeholder *placeholder `json:"placeholder,omitempty"`
+		Description *description `json:"description,omitempty"`
 	}
 	m := struct {
 		Format string  `json:"format"`
@@ -524,6 +571,9 @@ func (s *Server) manifest(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(p.ThumbHash) > 0 {
 			sl.Placeholder = &placeholder{base64.StdEncoding.EncodeToString(p.ThumbHash)}
+		}
+		if v.Label != "" {
+			sl.Description = &description{manifestTitle(v.Label)}
 		}
 		m.Slides = append(m.Slides, sl)
 	}

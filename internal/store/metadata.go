@@ -10,6 +10,8 @@ import (
 // Metadata is what a file a photo was imported from says of it, as the file
 // holds it, not read (package metadata).
 type Metadata struct {
+	// File is the SHA-256 of the file's bytes.
+	File string
 	// Version is which gathering of the file's own metadata this is
 	// (metadata.Version); 0 if there has been none.
 	Version int
@@ -18,7 +20,13 @@ type Metadata struct {
 	// Sidecars are the XMP files found beside it, each as it was when last
 	// it was there, one for each place: the latest to be new or to change is
 	// last.
-	Sidecars [][]byte
+	Sidecars []Sidecar
+}
+
+// Sidecar is an XMP file found beside a photo's, at a path hashed.
+type Sidecar struct {
+	Place string
+	Data  []byte
 }
 
 // Block is one part of a file that metadata is in (metadata.Block): of
@@ -112,15 +120,19 @@ func (s *Store) SetSidecar(ctx context.Context, fileHash, place string, data []b
 // SHA-256 is fileHash, or ErrNotFound if no photo was imported from it. In
 // one query, so that it is all of one gathering.
 func (s *Store) Metadata(ctx context.Context, fileHash string) (Metadata, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT 0 AS part, metadata_version AS n, '' AS kind, NULL AS data FROM sources WHERE file_hash = ?
+	return metadata(ctx, s.db, fileHash)
+}
+
+func metadata(ctx context.Context, q querier, fileHash string) (Metadata, error) {
+	rows, err := q.QueryContext(ctx, `SELECT 0 AS part, metadata_version AS n, '' AS kind, NULL AS data FROM sources WHERE file_hash = ?
 		UNION ALL SELECT 1, n, kind, data FROM metadata WHERE file_hash = ?
-		UNION ALL SELECT 2, changed, '', data FROM sidecars WHERE file_hash = ?
+		UNION ALL SELECT 2, changed, place, data FROM sidecars WHERE file_hash = ?
 		ORDER BY part, n`, fileHash, fileHash, fileHash)
 	if err != nil {
 		return Metadata{}, err
 	}
 	defer rows.Close()
-	var out Metadata
+	out := Metadata{File: fileHash}
 	found := false
 	for rows.Next() {
 		var part int
@@ -134,7 +146,7 @@ func (s *Store) Metadata(ctx context.Context, fileHash string) (Metadata, error)
 		case 1:
 			out.Blocks = append(out.Blocks, b)
 		case 2:
-			out.Sidecars = append(out.Sidecars, b.Data)
+			out.Sidecars = append(out.Sidecars, Sidecar{b.Kind, b.Data})
 		}
 	}
 	if err := rows.Err(); err != nil {

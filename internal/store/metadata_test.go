@@ -20,6 +20,7 @@ func TestMetadata(t *testing.T) {
 	kept := func(file string, want Metadata) {
 		t.Helper()
 		got, err := s.Metadata(ctx, file)
+		want.File = file
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: %+v, %v; want %+v", file, got, err, want)
 		}
@@ -39,7 +40,7 @@ func TestMetadata(t *testing.T) {
 		}
 	}
 	// Each place's own, the last to change last.
-	sidecars := [][]byte{[]byte("b's"), []byte("side 2"), []byte("b's")}
+	sidecars := []Sidecar{{"b", []byte("b's")}, {"a", []byte("side 2")}, {"c", []byte("b's")}}
 	kept("f1", Metadata{Sidecars: sidecars})
 
 	one := Metadata{Version: 1, Blocks: []Block{{"k", 2, []byte("two")}, {"j", 10, []byte("ten")}}}
@@ -51,7 +52,7 @@ func TestMetadata(t *testing.T) {
 	// the sidecar, which is not the file's own.
 	noErr(t, s.SetMetadata(ctx, "f1", Metadata{Version: 1, Blocks: []Block{{"k", 0, []byte("other")}}}))
 	kept("f1", one)
-	noErr(t, s.SetMetadata(ctx, "f1", Metadata{Version: 2, Blocks: []Block{{"k", 3, []byte("y")}}, Sidecars: [][]byte{[]byte("not looked at")}}))
+	noErr(t, s.SetMetadata(ctx, "f1", Metadata{Version: 2, Blocks: []Block{{"k", 3, []byte("y")}}, Sidecars: []Sidecar{{"z", []byte("not looked at")}}}))
 	kept("f1", Metadata{Version: 2, Blocks: []Block{{"k", 3, []byte("y")}}, Sidecars: sidecars})
 
 	// Another file of the same photo has its own; one of none was read.
@@ -102,7 +103,7 @@ func TestMigrateFromTheFirst(t *testing.T) {
 	if id, err := s.PhotoOfFile(t.Context(), "f1"); err != nil || id != "p1" {
 		t.Errorf("%s, %v", id, err)
 	}
-	if m, err := s.Metadata(t.Context(), "f1"); err != nil || !reflect.DeepEqual(m, Metadata{}) {
+	if m, err := s.Metadata(t.Context(), "f1"); err != nil || !reflect.DeepEqual(m, Metadata{File: "f1"}) {
 		t.Errorf("%+v, %v", m, err)
 	}
 	noErr(t, s.SetMetadata(t.Context(), "f1", Metadata{Version: 1, Blocks: []Block{{"k", 0, []byte("e")}}}))

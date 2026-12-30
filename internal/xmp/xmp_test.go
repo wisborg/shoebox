@@ -1056,3 +1056,28 @@ func FuzzRead(f *testing.F) {
 		}
 	})
 }
+
+// A title, description or headline given that cannot be read is said to be
+// lost: not one that is none, nor one read in part.
+func TestLost(t *testing.T) {
+	const dc, ps = `xmlns:dc="http://purl.org/dc/elements/1.1/" `, `xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" `
+	for props, want := range map[string]bool{
+		dc + `>`:                    false,
+		dc + `dc:title="">`:         false,
+		dc + `dc:title="a">`:        false,
+		dc + "dc:title=\"a\xf8\">":  true,
+		dc + "dc:rights=\"a\xf8\">": false,
+		dc + `dc:description="a"><dc:description>b</dc:description>`:                            true,
+		dc + `dc:description="a"><dc:description>a</dc:description>`:                            false,
+		ps + "photoshop:Headline=\"\xf8\">":                                                     true,
+		dc + ps + "dc:title=\"a\" photoshop:Headline=\"\xf8\">":                                 false,
+		dc + `><dc:title><rdf:Alt><rdf:li></rdf:li></rdf:Alt></dc:title>`:                       false,
+		dc + "><dc:title><rdf:Alt><rdf:li>\xf8</rdf:li></rdf:Alt></dc:title>":                   true,
+		dc + "><dc:title><rdf:Alt><rdf:li>a</rdf:li><rdf:li>\xf8</rdf:li></rdf:Alt></dc:title>": false,
+	} {
+		m, err := Read([]byte(`<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description ` + props + `</rdf:Description></rdf:RDF>`))
+		if err != nil || m.Lost != want {
+			t.Errorf("%q: %+v, %v; want lost %v", props, m, err, want)
+		}
+	}
+}

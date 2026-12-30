@@ -140,7 +140,7 @@ func TestImportThenPublish(t *testing.T) {
 	}
 	// Again, retitled: not said to be its folder's name.
 	out, _, err = shoebox(t, "import", "-data", data, folder)
-	if err != nil || strings.Contains(out, "folder's name") || strings.Contains(out, "-title") || !strings.Contains(out, "The album is unpublished.") {
+	if err != nil || strings.Contains(out, "folder's name") || strings.Contains(out, "-title") || !strings.Contains(out, "The album is unpublished; published, it shows its photos' titles and captions too.") {
 		t.Errorf("again: %q, %v", out, err)
 	}
 	if out, _, err = shoebox(t, "album", "-data", data, "-publish", id); err != nil {
@@ -328,7 +328,7 @@ func TestReportOnWindows(t *testing.T) {
 	report(&b, sum, `C:\Users\x\data`, "windows")
 	want := "0 new, 0 already here, 0 failed, 0 not photos set aside.\n" +
 		"1 added to the album 'Bob''s', which holds 1.\n" +
-		"The album is unpublished. Its title is its folder's name: look at it before publishing it. In PowerShell:\n" +
+		"The album is unpublished; published, it shows its photos' titles and captions too. Its title is its folder's name: look at it before publishing it. In PowerShell:\n" +
 		"  shoebox album -data 'C:\\Users\\x\\data' -title 'Bob''s' abc\n" +
 		"  shoebox album -data 'C:\\Users\\x\\data' -publish abc\n"
 	if b.String() != want {
@@ -337,13 +337,27 @@ func TestReportOnWindows(t *testing.T) {
 	b.Reset()
 	sum.Album.Title = "Holiday"
 	report(&b, sum, "data", "windows")
-	if !strings.Contains(b.String(), "The album is unpublished. In PowerShell:\n  shoebox album -publish abc\n") {
+	if !strings.Contains(b.String(), "The album is unpublished; published, it shows its photos' titles and captions too. In PowerShell:\n  shoebox album -publish abc\n") {
+		t.Errorf("%q", b.String())
+	}
+	// What is public that was not is said, before the album.
+	sum.Public = []importer.Photo{{ID: "p1", Name: "a.jpg"}, {ID: "p2", Name: "b\n.jpg"}}
+	b.Reset()
+	report(&b, sum, "data", "darwin")
+	if !strings.Contains(b.String(), "Photos in published albums whose title or caption is not what it was there: 2. Anyone sees it now.\n  p1  a.jpg\n  p2  \"b\\n.jpg\"\n1 added") {
+		t.Errorf("%q", b.String())
+	}
+	sum.Public = nil
+	// Of one stopped, what is still to be put in an album, if there is none.
+	b.Reset()
+	report(&b, importer.Summary{Waiting: 3}, "data", "darwin")
+	if !strings.HasSuffix(b.String(), "set aside.\n3 imported, but not in the album yet: import the folder again to put them there.\n") {
 		t.Errorf("%q", b.String())
 	}
 	// Elsewhere, a POSIX shell's, and nothing said of it.
 	b.Reset()
 	report(&b, sum, "data", "darwin")
-	if !strings.Contains(b.String(), "The album is unpublished.\n  shoebox album -publish abc\n") {
+	if !strings.Contains(b.String(), "The album is unpublished; published, it shows its photos' titles and captions too.\n  shoebox album -publish abc\n") {
 		t.Errorf("%q", b.String())
 	}
 }
@@ -543,6 +557,129 @@ func TestServe(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("did not stop")
+	}
+}
+
+// Photos whose captions an older Shoebox chose have them chosen again, by an
+// import, though it is of other photos, and before any page is served.
+func TestCaptionsChosenAgain(t *testing.T) {
+	data := imported(t)
+	open := func(use func(*store.Store)) {
+		t.Helper()
+		st, err := store.Open(t.Context(), filepath.Join(data, "shoebox.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		use(st)
+	}
+	var id string
+	open(func(st *store.Store) {
+		albums, err := st.Albums(t.Context())
+		if err != nil || len(albums) != 1 {
+			t.Fatal(albums, err)
+		}
+		ids, err := st.AlbumPhotos(t.Context(), albums[0].ID)
+		if err != nil || len(ids) == 0 {
+			t.Fatal(ids, err)
+		}
+		id = ids[0]
+		if err := st.SetPublished(t.Context(), albums[0].ID, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, how := range []string{"import", "serve"} {
+		open(func(st *store.Store) {
+			if _, err := st.Describe(t.Context(), id, 0, func(s *store.Said, _ func() ([]store.Metadata, error)) (store.Texts, error) {
+				if len(s.Readings) != 1 {
+					t.Errorf("readings: %+v", s.Readings)
+				}
+				return store.Texts{Title: "old"}, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		var errs syncBuffer
+		if how == "import" {
+			var out bytes.Buffer
+			run(t.Context(), []string{"import", "-data", data, t.TempDir()}, &out, &errs)
+		} else {
+			ctx, cancel := context.WithCancel(t.Context())
+			var out syncBuffer
+			done := make(chan error, 1)
+			go func() { done <- run(ctx, []string{"serve", "-data", data, "-addr", "127.0.0.1:0"}, &out, &errs) }()
+			for deadline := time.Now().Add(10 * time.Second); !strings.Contains(out.String(), "Serving") && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !strings.Contains(errs.String(), "Choosing the captions of the photos already here (1).\nPhotos in published albums whose title or caption is not what it was there: 1. Anyone sees it now.\n") {
+			t.Errorf("%s said %q", how, errs.String())
+		}
+		open(func(st *store.Store) {
+			if ids, err := st.Undescribed(t.Context(), 1); err != nil || len(ids) != 0 {
+				t.Errorf("%s left %q, %v", how, ids, err)
+			}
+		})
+	}
+}
+
+// A photo's title and caption are set by hand, by its id or its address,
+// said, and set back.
+func TestPhoto(t *testing.T) {
+	data := imported(t)
+	st, err := store.Open(t.Context(), filepath.Join(data, "shoebox.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	albums, _ := st.Albums(t.Context())
+	ids, _ := st.AlbumPhotos(t.Context(), albums[0].ID)
+	id := ids[0]
+	if err := st.SetPublished(t.Context(), albums[0].ID, false); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{id}, "No title.\nNo caption.\n"},
+		{[]string{"-title", "T", id, "-caption", "a\nb\x1b"}, "Its title (set by hand):\n  T\nIts caption (set by hand):\n  a\n  b\n"},
+		{[]string{"http://127.0.0.1:8080/albums/x/photos/" + id, "-title", ""}, "No title (set by hand).\nIts caption (set by hand):\n  a\n  b\n"},
+		{[]string{id, "-reset"}, "No title.\nNo caption.\n"},
+		{[]string{id, "-title", "P"}, "Its title (set by hand):\n  P\nNo caption.\nIt is in a published album: anyone sees this now.\n"},
+	} {
+		if i == 4 {
+			if err := st.SetPublished(t.Context(), albums[0].ID, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if out, _, err := shoebox(t, append([]string{"photo", "-data", data}, c.args...)...); err != nil || out != c.want {
+			t.Errorf("%q: %q, %v; want %q", c.args, out, err, c.want)
+		}
+	}
+	// The album says it all, before it is published too.
+	if err := st.SetPublished(t.Context(), albums[0].ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if out, _, err := shoebox(t, "album", "-data", data, "-photos", albums[0].ID); err != nil || !strings.HasSuffix(out, "    title:\n      P\n") {
+		t.Errorf("%q, %v; want its title alone", out, err)
+	}
+	if _, _, err := shoebox(t, "photo", "-data", data, "-caption", "a\nb\u202e", id); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := shoebox(t, "album", "-data", data, "-photos", albums[0].ID)
+	if want := "\n1  " + id + "\n    title:\n      P\n    caption:\n      a\n      \"b\\u202e\"\n"; err != nil || !strings.HasSuffix(out, want) {
+		t.Errorf("%q, %v; want at its end %q", out, err, want)
+	}
+	if out, _, err := shoebox(t, "album", "-data", data, albums[0].ID); err != nil || strings.Contains(out, id) {
+		t.Errorf("%q, %v", out, err)
+	}
+	if _, _, err := shoebox(t, "photo", "-data", data, "none"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("no photo: %v", err)
 	}
 }
 

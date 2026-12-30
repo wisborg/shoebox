@@ -28,6 +28,7 @@ import (
 
 	"github.com/wisborg/shoebox/internal/emoji"
 	"github.com/wisborg/shoebox/internal/fsync"
+	"github.com/wisborg/shoebox/internal/text"
 	"golang.org/x/text/collate"
 	"golang.org/x/text/language"
 	"modernc.org/sqlite" // the "sqlite" driver
@@ -245,7 +246,7 @@ const MaxTitle = 200
 // CheckTitle reports what is wrong with t as an album's title, if anything.
 // A title is shown to every visitor of the album, as text: one line of
 // valid UTF-8, with something in it to see -- not only spaces, nor only
-// characters that are not drawn (blank) -- and no control
+// characters that are not drawn (text.Blank) -- and no control
 // characters, line or paragraph separators, or marks that turn the
 // direction text is shown in, which could make it read as something it is
 // not.
@@ -261,21 +262,12 @@ func CheckTitle(t string) error {
 		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || unicode.In(r, unicode.Zl, unicode.Zp) {
 			return fmt.Errorf("a title must not hold the control character %U", r)
 		}
-		seen = seen || !blank(r)
+		seen = seen || !text.Blank(r)
 	}
 	if !seen {
 		return errors.New("a title must have something in it to see")
 	}
 	return nil
-}
-
-// blank reports whether r draws nothing: a space; a character of format
-// (Cf: U+200B and the like); one Unicode says to show as nothing where it
-// is not understood (Other_Default_Ignorable_Code_Point: the Hangul
-// fillers, U+034F, U+180B-180F...) or a variation selector; or U+2800, the
-// braille pattern of no dots.
-func blank(r rune) bool {
-	return unicode.IsSpace(r) || unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) || r == '\u2800'
 }
 
 // Album is an album, with the number of photos it holds.
@@ -717,19 +709,26 @@ func (s *Store) PublishedAlbums(ctx context.Context) ([]Published, error) {
 // PhotoPublished reports whether the photo id is in a published album:
 // whether its files may be served to anyone.
 func (s *Store) PhotoPublished(ctx context.Context, id string) (bool, error) {
+	return photoPublished(ctx, s.db, id)
+}
+
+func photoPublished(ctx context.Context, q querier, id string) (bool, error) {
 	var yes bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM album_photos ap JOIN albums a ON a.id = ap.album_id
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM album_photos ap JOIN albums a ON a.id = ap.album_id
 		WHERE ap.photo_id = ? AND a.published = 1)`, id).Scan(&yes)
 	return yes, err
 }
 
-// Shown is a photo as a page shows it: its size, its renditions, and its
-// ThumbHash; not the rest of what is kept of it (its profile, its pixel
+// Shown is a photo as a page shows it: its size, its renditions, its
+// ThumbHash, and its title and caption ("" for none), which are not markup;
+// not the rest of what is kept of it (its profile, its pixel
 // hash), which a page has no use for.
 type Shown struct {
 	ID            string
 	Width, Height int
 	ThumbHash     []byte
+	Title         string
+	Caption       string
 	Renditions    []Size
 }
 
@@ -739,7 +738,7 @@ func (s *Store) AlbumShown(ctx context.Context, id string) ([]Shown, error) {
 	if _, err := s.Album(ctx, id); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.width, p.height, p.thumbhash, r.width, r.height
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.width, p.height, p.thumbhash, p.title, p.caption, r.width, r.height
 		FROM album_photos ap JOIN photos p ON p.id = ap.photo_id JOIN renditions r ON r.photo_id = p.id
 		WHERE ap.album_id = ? ORDER BY ap.position, r.width, r.height`, id)
 	if err != nil {
@@ -750,7 +749,7 @@ func (s *Store) AlbumShown(ctx context.Context, id string) ([]Shown, error) {
 	for rows.Next() {
 		var p Shown
 		var r Size
-		if err := rows.Scan(&p.ID, &p.Width, &p.Height, &p.ThumbHash, &r.Width, &r.Height); err != nil {
+		if err := rows.Scan(&p.ID, &p.Width, &p.Height, &p.ThumbHash, &p.Title, &p.Caption, &r.Width, &r.Height); err != nil {
 			return nil, err
 		}
 		if n := len(out); n > 0 && out[n-1].ID == p.ID {
@@ -797,5 +796,8 @@ func (s *Store) PhotoIn(ctx context.Context, albumID, photoID string) (Place, er
 		return Place{}, err
 	}
 	pl.Photo = Shown{ID: p.ID, Width: p.Width, Height: p.Height, ThumbHash: p.ThumbHash, Renditions: p.Renditions}
+	if err := s.db.QueryRowContext(ctx, `SELECT title, caption FROM photos WHERE id = ?`, photoID).Scan(&pl.Photo.Title, &pl.Photo.Caption); err != nil {
+		return Place{}, err
+	}
 	return pl, nil
 }

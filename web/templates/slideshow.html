@@ -5,7 +5,7 @@
 <h1 class="unseen">Slideshow of {{.Album}}</h1>
 {{with .Of}}<p class="meta">{{.}}</p>{{end}}
 <clack-show src="/albums/{{.ID}}/manifest.json" label="{{.Album}}">
-{{range .Photos}}<figure id="{{.ID}}"><img src="{{.Src}}" srcset="{{.Srcset}}" width="{{.Width}}" height="{{.Height}}" alt="{{.Alt}}" loading="lazy"></figure>
+{{range .Photos}}<figure id="{{.ID}}"><img src="{{.Src}}" srcset="{{.Srcset}}" width="{{.Width}}" height="{{.Height}}" alt="{{.Alt}}" loading="lazy">{{with .Label}}<figcaption dir="auto">{{.}}</figcaption>{{end}}</figure>
 {{end}}</clack-show>
 </div>
 {{end}}

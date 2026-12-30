@@ -73,6 +73,11 @@ type Metadata struct {
 	State       string // photoshop:State
 	Country     string // photoshop:Country
 	CountryCode string // Iptc4xmpCore:CountryCode
+
+	// Lost is whether a title or description is given of which nothing could
+	// be read, or, where there is no title, a headline: not that there is
+	// none.
+	Lost bool
 }
 
 // LangText is a text in a language, as an rdf:Alt gives each; Lang is its
@@ -1032,6 +1037,14 @@ func (p *parser) texts(n xml.Name) []string {
 	return out
 }
 
+// holds reports whether a property is given with something in it, read or
+// not.
+func (p *parser) holds(n xml.Name) bool {
+	return slices.ContainsFunc(p.copies(n), func(v value) bool {
+		return v.kind == other || hasBad(v) || len(listOf(v)) > 0
+	})
+}
+
 func (p *parser) metadata() *Metadata {
 	m := &Metadata{
 		Title:            p.list(dcTitle, true),
@@ -1051,6 +1064,7 @@ func (p *parser) metadata() *Metadata {
 		Country:          p.simple(psCountry),
 		CountryCode:      p.simple(coreCountry),
 	}
+	m.Lost = m.Title == nil && p.holds(dcTitle) || m.Description == nil && p.holds(dcDescription) || m.Title == nil && m.Headline == "" && p.holds(psHeadline)
 	// -1, rejected, of any decimal digits; or 0 to 5.
 	if r, minus := strings.CutPrefix(p.by(xmpRating, asRating), "-"); minus {
 		if v, ok := decimal(r); ok && v == 1 {

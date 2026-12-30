@@ -2,10 +2,11 @@
 //
 //	shoebox import [-data dir] <folder>
 //	shoebox albums [-data dir]
-//	shoebox album  [-data dir] [-title title] [-publish | -unpublish] <album>
+//	shoebox album  [-data dir] [-title title] [-publish | -unpublish] [-photos] <album>
+//	shoebox photo  [-data dir] [-title title] [-caption caption] [-reset] <photo>
 //	shoebox serve  [-data dir] [-addr 127.0.0.1:8080]
 //
-// The standard library's flag package, not a CLI framework: four commands
+// The standard library's flag package, not a CLI framework: five commands
 // of a few flags each need none, and every dependency of the binary is one
 // more to hold to account (DEPENDENCIES.md).
 package main
@@ -33,6 +34,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/wisborg/shoebox/internal/caption"
 	"github.com/wisborg/shoebox/internal/fsync"
 	"github.com/wisborg/shoebox/internal/importer"
 	"github.com/wisborg/shoebox/internal/library"
@@ -44,14 +46,21 @@ import (
 const usage = `usage:
   shoebox import [-data dir] <folder>    import a folder's photos as an album, unpublished
   shoebox albums [-data dir]             list the albums
-  shoebox album  [-data dir] [-title title] [-publish | -unpublish] <album>
+  shoebox album  [-data dir] [-title title] [-publish | -unpublish] [-photos] <album>
                                          retitle, publish or unpublish an album
                                          (unpublished, its photos are no longer served;
-                                         what a browser has kept of them, it keeps)
+                                         what a browser has kept of them, it keeps);
+                                         -photos lists its photos, with all their text
+  shoebox photo  [-data dir] [-title title] [-caption caption] [-reset] <photo>
+                                         say a photo's title and caption, or set them by
+                                         hand, "" for none: they stay whatever is imported,
+                                         until -reset has them be what its files say again
+                                         (<photo> is its page's address, or its id, as
+                                         album -photos lists it)
   shoebox serve  [-data dir] [-addr 127.0.0.1:8080]
                                          serve the published albums, on this machine alone
 
-Options go before or after the folder or album; -- ends them. The data
+Options go before or after the folder, album or photo; -- ends them. The data
 directory (-data, ./data by default) holds the database and every photo's
 files.
 `
@@ -190,7 +199,7 @@ func joined(err error) []string {
 }
 
 // options is the name of every option a command has.
-var options = []string{"data", "addr", "title", "publish", "unpublish"}
+var options = []string{"data", "addr", "title", "publish", "unpublish", "caption", "reset", "photos"}
 
 // errUsage is a command line that is not one of usage's.
 var errUsage = errors.New("usage")
@@ -247,6 +256,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		title := fs.String("title", "", "give the album this `title`")
 		publish := fs.Bool("publish", false, "publish the album: shown to anyone")
 		unpublish := fs.Bool("unpublish", false, "unpublish the album: shown to no one")
+		photos := fs.Bool("photos", false, "list the album's photos")
 		rest, err := parse(fs, args, 1, "an album")
 		if err != nil {
 			return err
@@ -256,7 +266,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		titled := false
 		fs.Visit(func(f *flag.Flag) { titled = titled || f.Name == "title" })
-		return runAlbum(ctx, *data, rest[0], titled, *title, *publish, *unpublish, stdout)
+		return runAlbum(ctx, *data, rest[0], titled, *title, *publish, *unpublish, *photos, stdout)
+	case "photo":
+		title := fs.String("title", "", "give the photo this `title`")
+		text := fs.String("caption", "", "give the photo this `caption`")
+		reset := fs.Bool("reset", false, "have its title and caption be what its files say again")
+		rest, err := parse(fs, args, 1, "a photo")
+		if err != nil {
+			return err
+		}
+		var set struct{ title, caption *string }
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "title":
+				set.title = title
+			case "caption":
+				set.caption = text
+			}
+		})
+		return runPhoto(ctx, *data, rest[0], set.title, set.caption, *reset, stdout)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil
@@ -403,6 +431,9 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 		return err
 	}
 	defer lib.Close()
+	if err := describe(ctx, st, stderr); err != nil {
+		return err
+	}
 	start := time.Now()
 	sum, err := importer.Folder(ctx, st, lib, folder, func(s importer.Step) {
 		left := ""
@@ -424,6 +455,50 @@ func runImport(ctx context.Context, data, folder string, stdout, stderr io.Write
 	})
 	report(stdout, sum, data, runtime.GOOS)
 	return err
+}
+
+// madePublic says that the titles or captions of n photos are shown in
+// published albums and were not.
+func madePublic(n int) string {
+	return fmt.Sprintf("Photos in published albums whose title or caption is not what it was there: %d. Anyone sees it now.\n", n)
+}
+
+// describe chooses the title and caption of each photo that has none chosen
+// as this Shoebox chooses them: after an upgrade, of every photo.
+func describe(ctx context.Context, st *store.Store, stderr io.Writer) error {
+	ids, err := st.Undescribed(ctx, caption.Version)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	fmt.Fprintf(stderr, "Choosing the captions of the photos already here (%d).\n", len(ids))
+	public := 0
+	defer func() {
+		if public > 0 {
+			fmt.Fprint(stderr, madePublic(public))
+		}
+	}()
+	since := time.Now()
+	for _, id := range ids {
+		d, err := caption.Remake(ctx, st, id)
+		if err != nil {
+			return err
+		}
+		if d.Changed && d.Published {
+			public++
+		}
+		// Another shoebox that waits to write looks every 100 ms at most
+		// whether it may (SQLite's busy handler), for 10 s: let it find that
+		// it may, as each photo here takes the database again at once.
+		if time.Since(since) > 2*time.Second {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+			since = time.Now()
+		}
+	}
+	return nil
 }
 
 // readable reports why the folder dir cannot be imported from, if it
@@ -465,11 +540,22 @@ func report(w io.Writer, sum importer.Summary, data, goos string) {
 	if sum.Described > 0 {
 		fmt.Fprintf(w, "The metadata of %d already here was read now, or has changed.\n", sum.Described)
 	}
+	if n := len(sum.Public); n > 0 {
+		fmt.Fprint(w, madePublic(n))
+		for _, p := range sum.Public {
+			fmt.Fprintf(w, "  %s  %s\n", p.ID, printable(p.Name))
+		}
+	}
 	if sum.Folders > 0 {
 		fmt.Fprintf(w, "%d folders inside it were passed over: albums within albums come later.\n", sum.Folders)
 	}
+	if sum.Waiting > 0 {
+		fmt.Fprintf(w, "%d imported, but not in the album yet: import the folder again to put them there.\n", sum.Waiting)
+	}
 	quote := quoter(goos)
 	switch {
+	case sum.Waiting > 0 && !sum.Unread && sum.Album.ID == "":
+		return
 	case sum.Unread && sum.Album.ID == "":
 		fmt.Fprintln(w, "Whether the folder has an album could not be read.")
 		return
@@ -502,10 +588,10 @@ func report(w io.Writer, sum importer.Summary, data, goos string) {
 		shell = " In PowerShell:"
 	}
 	if sum.Album.Title == sum.Proposed {
-		fmt.Fprintf(w, "The album is unpublished. Its title is its folder's name: look at it before publishing it.%s\n"+
+		fmt.Fprintf(w, "The album is unpublished; published, it shows its photos' titles and captions too. Its title is its folder's name: look at it before publishing it.%s\n"+
 			"  %s -title %s %s\n", shell, cmd, quote(sum.Album.Title), sum.Album.ID)
 	} else {
-		fmt.Fprintf(w, "The album is unpublished.%s\n", shell)
+		fmt.Fprintf(w, "The album is unpublished; published, it shows its photos' titles and captions too.%s\n", shell)
 	}
 	fmt.Fprintf(w, "  %s -publish %s\n", cmd, sum.Album.ID)
 }
@@ -649,6 +735,9 @@ func runServe(ctx context.Context, data, addr string, stdout, stderr io.Writer) 
 		return err
 	}
 	defer lib.Close()
+	if err := describe(ctx, st, stderr); err != nil {
+		return err
+	}
 	logger := log.New(stderr, "shoebox: ", log.LstdFlags)
 	srv, err := server.New(st, lib, logger)
 	if err != nil {
@@ -687,7 +776,7 @@ func runAlbums(ctx context.Context, data string, stdout io.Writer) error {
 	return tw.Flush()
 }
 
-func runAlbum(ctx context.Context, data, id string, titled bool, title string, publish, unpublish bool, stdout io.Writer) error {
+func runAlbum(ctx context.Context, data, id string, titled bool, title string, publish, unpublish, photos bool, stdout io.Writer) error {
 	st, _, err := openStore(ctx, data, false)
 	if err != nil {
 		return err
@@ -712,6 +801,82 @@ func runAlbum(ctx context.Context, data, id string, titled bool, title string, p
 		state = "published"
 	}
 	fmt.Fprintf(stdout, "%s  %d photos  %s  %s\n", a.ID, a.Photos, state, a.Title)
+	if !photos {
+		return nil
+	}
+	shown, err := st.AlbumShown(ctx, id)
+	if err != nil {
+		return fmt.Errorf("album %s: %w", id, err)
+	}
+	for i, p := range shown {
+		// All that would be shown of it, so that it can be looked over
+		// before the album is published.
+		fmt.Fprintf(stdout, "%d  %s\n", i+1, p.ID)
+		for _, t := range []struct{ what, text string }{{"title", p.Title}, {"caption", p.Caption}} {
+			if t.text == "" {
+				continue
+			}
+			fmt.Fprintf(stdout, "    %s:\n", t.what)
+			sayLines(stdout, "      ", t.text)
+		}
+	}
+	return nil
+}
+
+// sayLines writes the lines of text, each after indent.
+func sayLines(w io.Writer, indent, text string) {
+	for line := range strings.SplitSeq(text, "\n") {
+		fmt.Fprintf(w, "%s%s\n", indent, printable(line))
+	}
+}
+
+// runPhoto sets the title and caption of a photo by hand, if either is
+// given or reset is, and says what they are. photo is its id, or its page's
+// address, which ends with it.
+func runPhoto(ctx context.Context, data, photo string, title, text *string, reset bool, stdout io.Writer) error {
+	st, _, err := openStore(ctx, data, false)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	id := photo
+	if i := strings.LastIndex(photo, "/photos/"); i >= 0 {
+		id = photo[i+len("/photos/"):]
+	}
+	public := false
+	if title != nil || text != nil || reset {
+		d, err := caption.Set(ctx, st, id, title, text, reset)
+		if err != nil {
+			return fmt.Errorf("photo %s: %w", id, err)
+		}
+		public = d.Changed && d.Published
+	} else if d, err := caption.Remake(ctx, st, id); err != nil {
+		return fmt.Errorf("photo %s: %w", id, err)
+	} else {
+		public = d.Changed && d.Published
+	}
+	said, err := st.SaidOf(ctx, id)
+	if err != nil {
+		return fmt.Errorf("photo %s: %w", id, err)
+	}
+	for _, t := range []struct {
+		what, text string
+		set        bool
+	}{{"title", said.Shown.Title, said.Title != nil}, {"caption", said.Shown.Caption, said.Caption != nil}} {
+		how := ""
+		if t.set {
+			how = " (set by hand)"
+		}
+		if t.text == "" {
+			fmt.Fprintf(stdout, "No %s%s.\n", t.what, how)
+			continue
+		}
+		fmt.Fprintf(stdout, "Its %s%s:\n", t.what, how)
+		sayLines(stdout, "  ", t.text)
+	}
+	if public {
+		fmt.Fprintln(stdout, "It is in a published album: anyone sees this now.")
+	}
 	return nil
 }
 

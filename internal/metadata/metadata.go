@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/wisborg/shoebox/internal/exif"
 	"github.com/wisborg/shoebox/internal/heif"
 	"github.com/wisborg/shoebox/internal/iptc"
 	"github.com/wisborg/shoebox/internal/jpegseg"
@@ -219,15 +220,51 @@ func Read(blocks []Block) (Own, error) {
 	return own, err
 }
 
+// Parsed is a photo file's own metadata, read: nil for what it has none of,
+// or that could not be read.
+type Parsed struct {
+	Exif *exif.Metadata
+	XMP  *xmp.Metadata
+	IPTC *iptc.Metadata
+}
+
+// Parse reads the metadata in a photo's blocks (Read). A kind that cannot
+// be read does not cost the others, and is said in the error.
+func Parse(blocks []Block) (Parsed, error) {
+	own, err := Read(blocks)
+	var p Parsed
+	var eerr, xerr, ierr error
+	if own.Exif != nil {
+		p.Exif, eerr = exif.Read(own.Exif)
+	}
+	p.XMP, xerr = xmp.ReadCopies(own.XMP)
+	if own.IPTC != nil {
+		p.IPTC, ierr = iptc.Read(own.IPTC)
+	}
+	return p, errors.Join(err, named("EXIF", eerr), named("XMP", xerr), named("IPTC", ierr))
+}
+
 // Sidecar reads the XMP file at path. One that is not XMP, or of nothing,
-// is refused, so that it does not take the place of one kept before.
+// is refused, so that it does not take the place of one kept before; and so
+// is one ParseSidecar refuses.
 func Sidecar(path string) ([]byte, error) {
 	b, err := media.ReadFile(path, MaxSize)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := xmp.Read(b); err != nil {
+	if _, err := ParseSidecar(b); err != nil {
 		return nil, err
 	}
 	return b, nil
+}
+
+// ParseSidecar reads a sidecar's XMP. One with a title or caption that
+// cannot be read is refused, as it would pass for one that has none, which
+// is how one is taken back.
+func ParseSidecar(data []byte) (*xmp.Metadata, error) {
+	x, err := xmp.Read(data)
+	if err == nil && x.Lost {
+		return nil, errors.New("its title or caption cannot be read")
+	}
+	return x, err
 }

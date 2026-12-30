@@ -51,8 +51,14 @@ img { display: block; max-width: 100%; }
    shape; its height follows, so that its box has its size before it
    arrives, and fits it at any window's shape. No minimum of its own, as a
    flex item's would be its content's, wider than a phone. */
-.photo { margin: 0; display: flex; justify-content: center; }
+.photo { margin: 0; display: flex; flex-direction: column; align-items: center; }
 .photo img { height: auto; min-width: 0; max-width: 100%; }
+/* Its title and caption, beneath it: of as many lines as were written, and
+   clear of the arrows, which may be beside it on a phone. */
+.photo figcaption { max-width: 40rem; padding-inline: 3rem; margin-top: 0.75rem; overflow-wrap: anywhere; }
+.photo figcaption p { margin: 0 0 0.5rem; line-height: 1.4; }
+.photo .title { font-size: 1.1rem; }
+.photo .caption { white-space: pre-line; color: var(--muted); }
 .steps { display: flex; justify-content: center; padding: 1rem; color: var(--muted);
   font-variant-numeric: tabular-nums; }
 /* Previous and next: arrows fixed at the window's sides, halfway down, so
@@ -74,6 +80,7 @@ img { display: block; max-width: 100%; }
 .step:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .step svg { width: 1.5rem; height: 1.5rem; }
 @media (min-width: 40rem) { .photo { padding-inline: 3.5rem; } }
+@media (min-width: 40rem) { .photo figcaption { padding-inline: 0; } }
 
 /* A slideshow: as high as the window allows under the header, less a line
    saying it holds only so many, if it says so. Its photos, without script,
